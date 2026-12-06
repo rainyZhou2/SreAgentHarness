@@ -58,6 +58,7 @@ func (m MetricSourceMap) Metric(name string) (MetricSource, bool) { s, ok := m[n
 type FactValue struct {
 	Value      string
 	ObservedAt time.Time
+	ValidFrom  time.Time
 	Ref        string
 }
 
@@ -69,6 +70,13 @@ type StateSource interface {
 // EventSource counts committed events.
 type EventSource interface {
 	CountEvents(ctx context.Context, tenantID, eventType, subjectRef string, since, until time.Time) (int, error)
+}
+
+// CoveredEventSource proves full delivery and retention for the counted window.
+// The count and coverage must describe the same snapshot.
+type CoveredEventSource interface {
+	EventSource
+	CountEventsWithCoverage(ctx context.Context, tenantID, eventType, subjectRef string, since, until time.Time) (count int, complete bool, err error)
 }
 
 // Input carries everything an evaluation depends on besides the spec.
@@ -121,10 +129,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, spec Spec, in Input) Evaluatio
 	}
 	all, any := eval(spec.AllOf), eval(spec.AnyOf)
 	ev.Objectives = append(append(ev.Objectives, all...), any...)
-	raw := combineAll(all)
-	if len(spec.AnyOf) > 0 {
-		raw = combineAll2(raw, combineAny(any))
-	}
+	raw := combinedVerdict(all, any)
 	ev.RawVerdict, ev.Verdict = raw, raw
 	for _, r := range ev.Objectives {
 		if r.Verdict != Satisfied && r.Reason != "" {
@@ -133,33 +138,80 @@ func (e *Evaluator) Evaluate(ctx context.Context, spec Spec, in Input) Evaluatio
 	}
 	if raw == Satisfied {
 		since := now
-		if p := in.Previous; p != nil && p.TenantID == ev.TenantID && p.WorkID == ev.WorkID &&
+		through := observedThrough(all, any, now, nil)
+		p := in.Previous
+		if p != nil && p.TenantID == ev.TenantID && p.WorkID == ev.WorkID &&
 			p.SpecHash == ev.SpecHash && p.RawVerdict == Satisfied && p.SatisfiedSince != nil && !p.SatisfiedSince.IsZero() &&
-			!p.EvaluatedAt.IsZero() && !p.EvaluatedAt.After(now) &&
-			!p.SatisfiedSince.After(p.EvaluatedAt) && observationCovers(ev.Objectives, p.EvaluatedAt) {
-			since = *p.SatisfiedSince
+			p.ObservedThrough != nil && !p.EvaluatedAt.IsZero() && !p.EvaluatedAt.After(now) &&
+			!p.SatisfiedSince.After(p.EvaluatedAt) && !p.ObservedThrough.After(p.EvaluatedAt) {
+			if end := observedThrough(all, any, now, p); !end.IsZero() && !end.Before(*p.ObservedThrough) {
+				since, through = *p.SatisfiedSince, end
+			}
 		}
 		ev.SatisfiedSince = &since
-		if held := now.Sub(since); held < spec.StableFor.D() {
-			ev.Verdict = Inconclusive
-			ev.Reasons = append(ev.Reasons, fmt.Sprintf("stabilizing: satisfied for %s of required %s",
-				held.Truncate(time.Second), spec.StableFor.D()))
+		if !through.IsZero() {
+			ev.ObservedThrough = &through
 		}
+		if held, stable := max(0, through.Sub(since)), spec.StableFor.D(); held < stable {
+			ev.Verdict = Inconclusive
+			ev.Reasons = append(ev.Reasons, fmt.Sprintf("stabilizing: observed satisfaction for %s of required %s",
+				held.Truncate(time.Second), stable))
+		}
+	} else if len(required(ev.Objectives)) == 0 {
+		ev.Reasons = append(ev.Reasons, "no required objectives")
 	}
 	sort.Strings(ev.Missing)
 	return ev
 }
 
-// observationCovers prevents a previous success from bridging an interval
-// that none of the current observations cover. Any-of choices may change,
-// so every currently satisfied required objective must cover the interval.
-func observationCovers(rs []ObjectiveResult, previous time.Time) bool {
-	for _, r := range rs {
-		if !r.Optional && r.Verdict == Satisfied && (r.ObservedFrom == nil || r.ObservedFrom.After(previous)) {
-			return false
+// observedThrough returns the end of the interval proven by every required
+// all-of objective and a continuous witness from the required any-of group.
+func observedThrough(all, any []ObjectiveResult, now time.Time, previous *Evaluation) time.Time {
+	prior := make(map[string]ObjectiveResult)
+	if previous != nil {
+		for _, r := range previous.Objectives {
+			prior[r.ID] = r
 		}
 	}
-	return true
+	end := func(r ObjectiveResult) time.Time {
+		if r.Verdict != Satisfied || r.ObservedFrom == nil || r.ObservedThrough == nil ||
+			r.ObservedFrom.After(*r.ObservedThrough) || r.ObservedThrough.After(now) {
+			return time.Time{}
+		}
+		if previous != nil {
+			p := prior[r.ID]
+			if p.Verdict != Satisfied || p.ObservedThrough == nil || p.ObservedThrough.After(previous.EvaluatedAt) ||
+				r.ObservedFrom.After(*p.ObservedThrough) || r.ObservedThrough.Before(*p.ObservedThrough) {
+				return time.Time{}
+			}
+		}
+		return *r.ObservedThrough
+	}
+	through := now
+	for _, r := range required(all) {
+		if t := end(r); t.Before(through) {
+			through = t
+		}
+	}
+	if rs := required(any); len(rs) > 0 {
+		var latest time.Time
+		for _, r := range rs {
+			t := end(r)
+			if !t.IsZero() && previous != nil && r.ObservedFrom.After(*previous.ObservedThrough) {
+				p := prior[r.ID]
+				if p.ObservedFrom == nil || p.ObservedFrom.After(*previous.ObservedThrough) {
+					continue
+				}
+			}
+			if latest.Before(t) {
+				latest = t
+			}
+		}
+		if latest.Before(through) {
+			through = latest
+		}
+	}
+	return through
 }
 
 func required(rs []ObjectiveResult) []ObjectiveResult {
@@ -172,9 +224,16 @@ func required(rs []ObjectiveResult) []ObjectiveResult {
 	return out
 }
 
+func combinedVerdict(all, any []ObjectiveResult) Verdict {
+	all, any = required(all), required(any)
+	if len(all)+len(any) == 0 {
+		return Inconclusive
+	}
+	return combineAll2(combineAll(all), combineAny(any))
+}
+
 // combineAll: any NOT_SATISFIED fails; any missing data is inconclusive.
 func combineAll(rs []ObjectiveResult) Verdict {
-	rs = required(rs)
 	v := Satisfied
 	for _, r := range rs {
 		switch r.Verdict {
@@ -199,7 +258,6 @@ func combineAll2(a, b Verdict) Verdict {
 
 // combineAny: one SATISFIED suffices; otherwise inconclusive if any is.
 func combineAny(rs []ObjectiveResult) Verdict {
-	rs = required(rs)
 	if len(rs) == 0 {
 		return Satisfied
 	}
@@ -222,6 +280,13 @@ func (e *Evaluator) timeout() time.Duration {
 	return 15 * time.Second
 }
 
+func freshness(o Objective) time.Duration {
+	if age := o.Freshness.D(); age > 0 {
+		return age
+	}
+	return time.Minute
+}
+
 func (e *Evaluator) objective(ctx context.Context, o Objective, in Input, now time.Time) ObjectiveResult {
 	r := ObjectiveResult{ID: o.ID, Kind: o.Kind, Verdict: Inconclusive}
 	target := o.TargetRef
@@ -231,7 +296,7 @@ func (e *Evaluator) objective(ctx context.Context, o Objective, in Input, now ti
 	switch o.Kind {
 	case KindHuman:
 		from := now.Add(-time.Minute)
-		r.ObservedFrom = &from
+		r.ObservedFrom, r.ObservedThrough = &from, &now
 		v, ok := in.Human[o.ID]
 		switch {
 		case !ok:
@@ -269,18 +334,20 @@ func (e *Evaluator) objective(ctx context.Context, o Objective, in Input, now ti
 			r.Reason = "fact observation time is missing or in the future"
 			return r
 		}
-		// State snapshots are point observations. Bound polling continuity by
-		// the declared freshness, with a one-minute default when unspecified.
-		gap := o.Freshness.D()
-		if gap <= 0 {
-			gap = time.Minute
-		}
-		from := now.Add(-gap)
-		r.ObservedFrom = &from
-		if f := o.Freshness.D(); f > 0 && now.Sub(fv.ObservedAt) > f {
-			r.Reason = fmt.Sprintf("fact is stale (observed %s ago, freshness %s)", now.Sub(fv.ObservedAt).Truncate(time.Second), f)
+		if fv.ValidFrom.After(fv.ObservedAt) {
+			r.Reason = "fact was observed before it became valid"
 			return r
 		}
+		gap := freshness(o)
+		if age := now.Sub(fv.ObservedAt); age > gap {
+			r.Reason = fmt.Sprintf("fact is stale (observed %s ago, freshness %s)", age.Truncate(time.Second), gap)
+			return r
+		}
+		from := fv.ObservedAt.Add(-gap)
+		if fv.ValidFrom.After(from) {
+			from = fv.ValidFrom
+		}
+		r.ObservedFrom, r.ObservedThrough = &from, &fv.ObservedAt
 		s := o.State
 		pass := false
 		switch {
@@ -308,14 +375,27 @@ func (e *Evaluator) objective(ctx context.Context, o Objective, in Input, now ti
 		}
 		cctx, cancel := context.WithTimeout(ctx, e.timeout())
 		defer cancel()
-		n, err := e.Events.CountEvents(cctx, in.TenantID, o.Event.Type, target, now.Add(-o.Window.D()), now)
+		from := now.Add(-o.Window.D())
+		var n int
+		var complete bool
+		var err error
+		if source, ok := e.Events.(CoveredEventSource); ok {
+			n, complete, err = source.CountEventsWithCoverage(cctx, in.TenantID, o.Event.Type, target, from, now)
+		} else {
+			n, err = e.Events.CountEvents(cctx, in.TenantID, o.Event.Type, target, from, now)
+		}
 		if err != nil {
 			r.Reason = "event query failed: " + cpkit.Truncate(err.Error(), 200)
 			return r
 		}
 		r.Samples = n
-		from := now.Add(-o.Window.D())
-		r.ObservedFrom = &from
+		if n == 0 && !complete {
+			r.Reason = "event coverage is unknown for the requested window"
+			return r
+		}
+		if n == 0 {
+			r.ObservedFrom, r.ObservedThrough = &from, &now
+		}
 		if (n > 0) != o.Event.Absent {
 			r.Verdict = Satisfied
 		} else if o.Event.Absent {
@@ -360,6 +440,18 @@ func (e *Evaluator) metric(ctx context.Context, o Objective, in Input, target st
 		samples = append(samples, s)
 	}
 	sort.Slice(samples, func(i, j int) bool { return samples[i].T.Before(samples[j].T) })
+	distinct := samples[:0]
+	for _, sample := range samples {
+		if n := len(distinct); n > 0 && sample.T.Equal(distinct[n-1].T) {
+			if sample.V != distinct[n-1].V {
+				r.Reason = "conflicting metric samples at the same timestamp"
+				return r
+			}
+			continue
+		}
+		distinct = append(distinct, sample)
+	}
+	samples = distinct
 	r.Samples = len(samples)
 	if len(samples) == 0 {
 		r.Reason = "no data in window"
@@ -372,21 +464,18 @@ func (e *Evaluator) metric(ctx context.Context, o Objective, in Input, target st
 	from := samples[0].T
 	// Only the contiguous tail can carry the stabilization clock. A lone
 	// older point must not conceal an observation outage between samples.
-	gap := o.Freshness.D()
-	if gap <= 0 {
-		gap = time.Minute
-	}
+	gap := freshness(o)
 	for i := 1; i < len(samples); i++ {
 		if samples[i].T.Sub(samples[i-1].T) > gap {
 			from = samples[i].T
 		}
 	}
-	r.ObservedFrom = &from
 	newest := samples[len(samples)-1].T
-	if f := o.Freshness.D(); f > 0 && now.Sub(newest) > f {
-		r.Reason = fmt.Sprintf("newest sample is %s old, freshness %s", now.Sub(newest).Truncate(time.Second), f)
+	if age := now.Sub(newest); age > gap {
+		r.Reason = fmt.Sprintf("newest sample is %s old, freshness %s", age.Truncate(time.Second), gap)
 		return r
 	}
+	r.ObservedFrom, r.ObservedThrough = &from, &newest
 	pass := func(v float64) bool { return compare(m.Operator, v, m.Threshold) }
 	var value float64
 	ok := true
@@ -486,12 +575,15 @@ func (ev Evaluation) ValidateSpec(spec Spec) error {
 	if err != nil {
 		return err
 	}
-	raw := combineAll(all)
-	if len(spec.AnyOf) > 0 {
-		raw = combineAll2(raw, combineAny(any))
-	}
-	if raw != ev.RawVerdict {
+	if raw := combinedVerdict(all, any); raw != ev.RawVerdict || (ev.Verdict == Satisfied && raw != Satisfied) {
 		return fmt.Errorf("outcome raw verdict contradicts its objectives")
+	}
+	if ev.Verdict == Satisfied && spec.StableFor > 0 {
+		through := observedThrough(all, any, ev.EvaluatedAt, nil)
+		if ev.SatisfiedSince == nil || ev.SatisfiedSince.IsZero() || ev.ObservedThrough == nil ||
+			ev.ObservedThrough.After(through) || ev.ObservedThrough.Sub(*ev.SatisfiedSince) < spec.StableFor.D() {
+			return fmt.Errorf("outcome observations do not cover the stabilization interval")
+		}
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ package orchestration
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go-sre-harness/internal/outcome"
@@ -60,8 +61,25 @@ type WorldFacts struct{ World *world.Service }
 
 // CurrentFact implements outcome.StateSource.
 func (w WorldFacts) CurrentFact(ctx context.Context, tenantID, subject, predicate string, at time.Time) (outcome.FactValue, bool, error) {
-	v, obs, ref, ok, err := w.World.CurrentFact(ctx, tenantID, subject, predicate, at)
-	return outcome.FactValue{Value: v, ObservedAt: obs, Ref: ref}, ok, err
+	if w.World == nil || w.World.Store == nil {
+		return outcome.FactValue{}, false, errors.New("world store unavailable")
+	}
+	facts, err := w.World.Store.FactsAt(ctx, tenantID, []string{subject}, []string{predicate}, at, at)
+	if err != nil {
+		return outcome.FactValue{}, false, err
+	}
+	snapshot := world.Snapshot{Facts: facts}
+	fact, ok, conflict := snapshot.Value(subject, predicate)
+	if conflict {
+		return outcome.FactValue{}, false, errors.New("conflicting world facts")
+	}
+	if !ok {
+		return outcome.FactValue{}, false, nil
+	}
+	if fact.ExpiresAt != nil && !fact.ExpiresAt.After(at) {
+		return outcome.FactValue{}, false, errors.New("world fact expired")
+	}
+	return outcome.FactValue{Value: fact.Value, ObservedAt: fact.SeenBy(at), ValidFrom: fact.ValidFrom, Ref: "fact:" + fact.ID}, true, nil
 }
 
 // WorkRun identifies reservation provenance, not the current Work authority.

@@ -154,6 +154,7 @@ func (s *Spec) Normalize() error {
 		return invalid("stable_for out of range")
 	}
 	seen := map[string]bool{}
+	hasRequired := false
 	for _, list := range [][]Objective{s.AllOf, s.AnyOf} {
 		for i := range list {
 			o := &list[i]
@@ -164,7 +165,11 @@ func (s *Spec) Normalize() error {
 				return invalid("objective id %q is duplicated", o.ID)
 			}
 			seen[o.ID] = true
+			hasRequired = hasRequired || !o.Optional
 		}
+	}
+	if !hasRequired {
+		return invalid("at least one non-optional objective is required")
 	}
 	return nil
 }
@@ -273,8 +278,9 @@ type ObjectiveResult struct {
 	Samples     int      `json:"samples,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
 	EvidenceRef string   `json:"evidence_ref,omitempty"`
-	// ObservedFrom bounds the evidence interval used for stabilization.
-	ObservedFrom *time.Time `json:"observed_from,omitempty"`
+	// ObservedFrom and ObservedThrough bound evidence used for stabilization.
+	ObservedFrom    *time.Time `json:"observed_from,omitempty"`
+	ObservedThrough *time.Time `json:"observed_through,omitempty"`
 }
 
 // Evaluation is the verdict of a spec at one time.
@@ -287,12 +293,14 @@ type Evaluation struct {
 	// RawVerdict is the verdict before the stabilization rule.
 	RawVerdict Verdict `json:"raw_verdict"`
 	// SatisfiedSince is when the raw verdict became SATISFIED (continuously).
-	SatisfiedSince *time.Time        `json:"satisfied_since,omitempty"`
-	EvaluatedAt    time.Time         `json:"evaluated_at"`
-	Objectives     []ObjectiveResult `json:"objectives"`
-	Reasons        []string          `json:"reasons,omitempty"`
-	Missing        []string          `json:"missing,omitempty"`
-	EvidenceRefs   []string          `json:"evidence_refs,omitempty"`
-	Stage          string            `json:"stage,omitempty"`
-	Generation     int               `json:"generation,omitempty"`
+	SatisfiedSince *time.Time `json:"satisfied_since,omitempty"`
+	// ObservedThrough is the latest point covered by the stabilization evidence.
+	ObservedThrough *time.Time        `json:"observed_through,omitempty"`
+	EvaluatedAt     time.Time         `json:"evaluated_at"`
+	Objectives      []ObjectiveResult `json:"objectives"`
+	Reasons         []string          `json:"reasons,omitempty"`
+	Missing         []string          `json:"missing,omitempty"`
+	EvidenceRefs    []string          `json:"evidence_refs,omitempty"`
+	Stage           string            `json:"stage,omitempty"`
+	Generation      int               `json:"generation,omitempty"`
 }

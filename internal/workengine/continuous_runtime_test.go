@@ -338,6 +338,18 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 						break
 					}
 					now = now.Add(5 * time.Second)
+					if w.Status == work.StatusVerifying {
+						value, _, _, ok, err := ws.CurrentFact(ctx, tenant, target, "healthy", now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if ok {
+							if _, _, err := ws.Store.AssertFact(ctx, world.Fact{TenantID: tenant, SubjectRef: target,
+								Predicate: "healthy", Value: value, Source: "serving-probe", TrustTier: world.TrustFirstParty}); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
 				}
 				if w.Generation != cycle+1 || w.Status != work.StatusWaiting {
 					t.Fatalf("cycle %d: %+v", cycle, w)

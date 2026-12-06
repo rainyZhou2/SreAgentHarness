@@ -172,7 +172,7 @@ func TestStateEventHumanAndAnyOf(t *testing.T) {
 	}
 	e := &Evaluator{
 		States: fakeState{"k8s://c/ns/Deployment/search|image.version": {Value: "v1", ObservedAt: t0.Add(-10 * time.Second)}},
-		Events: fakeEvents(0),
+		Events: coveredEvents{},
 	}
 	ev := e.Evaluate(context.Background(), spec, Input{Now: t0, Human: map[string]bool{"ack": true}})
 	if ev.Verdict != Inconclusive {
@@ -187,7 +187,7 @@ func TestStateEventHumanAndAnyOf(t *testing.T) {
 	if ev.Verdict != NotSatisfied {
 		t.Fatalf("alert still firing: %+v", ev)
 	}
-	e.Events = fakeEvents(0)
+	e.Events = coveredEvents{}
 	e.States = fakeState{"k8s://c/ns/Deployment/search|image.version": {Value: "v1", ObservedAt: t0.Add(-10 * time.Minute)}}
 	ev = e.Evaluate(context.Background(), spec, Input{Now: t0, Human: map[string]bool{"ack": true, "a": true}})
 	if ev.Verdict != Inconclusive {

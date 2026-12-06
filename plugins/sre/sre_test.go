@@ -24,6 +24,44 @@ import (
 
 var ctx = context.Background()
 
+type recoverySamples map[string]float64
+
+func (s recoverySamples) QueryRange(_ context.Context, q outcome.MetricQuery) (outcome.MetricResult, error) {
+	value, ok := s[q.Query]
+	if !ok {
+		return outcome.MetricResult{}, nil
+	}
+	return outcome.MetricResult{Samples: []outcome.Sample{
+		{T: q.End.Add(-time.Minute), V: value},
+		{T: q.End.Add(-30 * time.Second), V: value},
+		{T: q.End, V: value},
+	}}, nil
+}
+
+func TestTTFTRecoveryRequiresTrafficAndQueueEvidence(t *testing.T) {
+	spec := TTFTSuccess("deployment://prod/llama", 1.5)
+	if err := spec.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name    string
+		samples recoverySamples
+		want    outcome.Verdict
+	}{
+		{"no traffic", recoverySamples{"ttft_p95": 1, "queue_depth": 0, "ttft_request_rate": 0}, outcome.NotSatisfied},
+		{"queue unavailable", recoverySamples{"ttft_p95": 1, "ttft_request_rate": 3}, outcome.Inconclusive},
+		{"queue backlog", recoverySamples{"ttft_p95": 1, "queue_depth": 7, "ttft_request_rate": 3}, outcome.NotSatisfied},
+		{"healthy", recoverySamples{"ttft_p95": 1, "queue_depth": 0, "ttft_request_rate": 3}, outcome.Satisfied},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			evaluator := outcome.Evaluator{Metrics: outcome.MetricSourceMap{"inference": test.samples}}
+			if result := evaluator.Evaluate(ctx, spec, outcome.Input{Now: time.Now()}); result.RawVerdict != test.want {
+				t.Fatalf("recovery verdict: %s, want %s (%v)", result.RawVerdict, test.want, result.Reasons)
+			}
+		})
+	}
+}
+
 func serve(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	s := httptest.NewServer(h)

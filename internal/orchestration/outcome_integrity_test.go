@@ -58,7 +58,7 @@ func TestLastStageCannotBypassMachineGoal(t *testing.T) {
 			h := newHarness(t, domain.RiskR1)
 			stage := work.Stage{ID: "last", Type: kind}
 			if kind == work.StageVerify {
-				stage.Verify = &work.VerifySpec{Spec: &outcome.Spec{AllOf: []outcome.Objective{{ID: "quiet", Kind: outcome.KindEvent, Event: &outcome.EventExpr{Type: "alert.firing", Absent: true}, Window: 60000000000}}}}
+				stage.Verify = &work.VerifySpec{Spec: &outcome.Spec{AllOf: []outcome.Objective{{ID: "observed", Kind: outcome.KindEvent, Event: &outcome.EventExpr{Type: "verification.recorded"}, Window: 60000000000}}}}
 			}
 			cat, err := NewCatalog([]work.Template{{ID: "last", Stages: []work.Stage{stage}}})
 			if err != nil {
@@ -71,6 +71,8 @@ func TestLastStageCannotBypassMachineGoal(t *testing.T) {
 				if _, err := h.command(w.ID, work.CmdConfirm, CommandPayload{Verdict: "satisfied"}); err != nil {
 					t.Fatal(err)
 				}
+			} else {
+				h.event("verification.recorded", w.Goal.PrimarySubject(), h.clock.Now(), nil)
 			}
 			w = h.settle(w.ID, work.StatusSucceeded, work.StatusBlocked, work.StatusFailed)
 			if w.Status == work.StatusSucceeded || w.Stage != len(w.Template.Stages) {
