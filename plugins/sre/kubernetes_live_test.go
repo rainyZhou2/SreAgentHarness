@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,54 +26,105 @@ import (
 	"go-sre-harness/internal/world"
 )
 
-func kubeIntegrationHTTPClient(caFile string) (*http.Client, error) {
+func kubeLiveConfig(t *testing.T) (string, capability.HTTPConfig) {
+	t.Helper()
+	endpoint, namespace := os.Getenv("HARNESS_KUBE_TEST_URL"), os.Getenv("HARNESS_KUBE_TEST_NAMESPACE")
+	socket := os.Getenv("HARNESS_KUBE_TEST_SOCKET")
+	if endpoint != "" && socket != "" {
+		t.Fatal("set one of HARNESS_KUBE_TEST_URL and HARNESS_KUBE_TEST_SOCKET")
+	}
+	if namespace == "" || (endpoint == "" && socket == "") {
+		const missing = "Kubernetes API endpoint and test namespace are required"
+		if os.Getenv("HARNESS_KUBE_TEST_REQUIRED") == "1" {
+			t.Fatal(missing)
+		}
+		t.Skip(missing)
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if caFile != "" {
+	cfg := capability.HTTPConfig{URL: endpoint, TokenFile: os.Getenv("HARNESS_KUBE_TEST_TOKEN_FILE"),
+		CAFile: os.Getenv("HARNESS_KUBE_TEST_CA_FILE"), HTTP: &http.Client{Transport: transport, Timeout: 15 * time.Second}}
+	if socket != "" {
+		cfg.URL = "http://localhost"
+		cfg.TokenFile, cfg.CAFile = "", ""
+		transport.Proxy = nil
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socket)
+		}
+	}
+	if caFile := cfg.CAFile; caFile != "" {
 		cert, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, err
+			t.Fatal(err)
 		}
 		ca := x509.NewCertPool()
 		if !ca.AppendCertsFromPEM(cert) {
-			return nil, errors.New("Kubernetes test CA file has no certificate")
+			t.Fatal("Kubernetes test CA file has no certificate")
 		}
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: ca}
 	}
-	return &http.Client{Transport: transport}, nil
+	t.Cleanup(transport.CloseIdleConnections)
+	return namespace, cfg
 }
 
-func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
-	endpoint, namespace := os.Getenv("HARNESS_KUBE_TEST_URL"), os.Getenv("HARNESS_KUBE_TEST_NAMESPACE")
-	if endpoint == "" || namespace == "" {
-		t.Skip("HARNESS_KUBE_TEST_URL and HARNESS_KUBE_TEST_NAMESPACE are required")
+func TestKubernetesAcceptanceScopeAgainstAPIServer(t *testing.T) {
+	if os.Getenv("HARNESS_KUBE_TEST_SOCKET") == "" {
+		t.Skip("acceptance proxy scope requires the acceptance runner")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	cfg := capability.HTTPConfig{URL: endpoint, TokenFile: os.Getenv("HARNESS_KUBE_TEST_TOKEN_FILE"),
-		CAFile: os.Getenv("HARNESS_KUBE_TEST_CA_FILE")}
+	namespace, cfg := kubeLiveConfig(t)
 	base, err := capability.NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Reuse the same TLS configuration at the HTTP transport boundary.
-	httpClient, err := kubeIntegrationHTTPClient(cfg.CAFile)
+	otherNamespace := "default"
+	if namespace == otherNamespace {
+		otherNamespace = "kube-system"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, path := range []string{
+		deploymentPath(namespace, "unrelated-workload"),
+		deploymentPath(otherNamespace, "harness-p0-unrelated"),
+		"/api/v1/namespaces/" + namespace + "/secrets",
+	} {
+		if err := base.Get(ctx, path, nil, nil); !capability.IsStatus(err, http.StatusForbidden) {
+			t.Errorf("proxy must reject %s: %v", path, err)
+		}
+	}
+}
+
+func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
+	namespace, cfg := kubeLiveConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	base, err := capability.NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	image, rollbackImage := os.Getenv("HARNESS_KUBE_TEST_IMAGE"), os.Getenv("HARNESS_KUBE_TEST_ROLLBACK_IMAGE")
+	if image == "" {
+		image = "registry.k8s.io/pause:3.9"
+	}
+	if rollbackImage == "" {
+		rollbackImage = "registry.k8s.io/pause:3.10"
+	}
+	convergence := os.Getenv("HARNESS_KUBE_TEST_CONVERGENCE") == "1"
+	transport := cfg.HTTP.Transport
 	for _, scenario := range []struct{ action, change string }{
 		{"scale", "version"}, {"rollback", "uid"}, {"scale", "dry-run"}, {"rollback", "lost-reply"},
+		{"scale", "controller-convergence"},
 	} {
 		t.Run(scenario.action+"/"+scenario.change, func(t *testing.T) {
-			name := "harness-p0-" + cpkit.NewID()[:12]
+			scheduled := scenario.change == "controller-convergence"
+			if scheduled && !convergence {
+				t.Skip("deployment controller convergence requires a cluster with worker nodes")
+			}
+			name := "harness-p0-" + cpkit.NewID()
+			collection := "/apis/apps/v1/namespaces/" + namespace + "/deployments"
 			path := deploymentPath(namespace, name)
 			create := func(ctx context.Context) (d k8sDeployment, err error) {
-				err = base.Do(ctx, capability.Request{Method: http.MethodPost, Path: path[:len(path)-len(name)-1], Body: map[string]any{
-					"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]string{"name": name},
-					"spec": map[string]any{"replicas": 1, "selector": map[string]any{"matchLabels": map[string]string{"app": name}},
-						"template": map[string]any{"metadata": map[string]any{"labels": map[string]string{"app": name}},
-							"spec": map[string]any{"nodeSelector": map[string]string{"sre-harness.io/review": name},
-								"containers": []map[string]string{{"name": "app", "image": "registry.k8s.io/pause:3.9"}}}}},
-				}}, &d)
+				err = base.Do(ctx, capability.Request{Method: http.MethodPost, Path: collection,
+					Body: kubeAcceptanceDeployment(name, image, scheduled)}, &d)
 				return d, err
 			}
 			remove := func(ctx context.Context, uid string) error {
@@ -95,7 +147,7 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 			writes := 0
 			inject := kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodPatch || r.URL.Path != path {
-					return httpClient.Transport.RoundTrip(r)
+					return transport.RoundTrip(r)
 				}
 				writes++
 				switch scenario.change {
@@ -115,7 +167,7 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 					}
 					activeUID = replacement.Metadata.UID
 				}
-				resp, err := httpClient.Transport.RoundTrip(r)
+				resp, err := transport.RoundTrip(r)
 				if err == nil && scenario.change == "lost-reply" && resp.StatusCode == http.StatusOK {
 					_ = resp.Body.Close()
 					return nil, io.ErrUnexpectedEOF
@@ -129,15 +181,25 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if convergence {
+				original = waitForDeploymentObserved(t, ctx, k.k, namespace, name, scheduled)
+				if original.Metadata.UID != activeUID {
+					t.Fatal("deployment was replaced during controller observation")
+				}
+			}
 			var ex action.Executor = &k8sScale{k}
 			args := json.RawMessage(`{"replicas":2}`)
 			if scenario.action == "rollback" {
-				ex, args = &k8sRollback{k}, json.RawMessage(`{"to_image":"registry.k8s.io/pause:3.10"}`)
+				ex = &k8sRollback{k}
+				args, err = json.Marshal(rollbackArgs{ToImage: rollbackImage})
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			p := action.Plan{TargetRef: "deployment://" + namespace + "/" + name, TargetUID: original.Metadata.UID,
 				TargetVersion: strconv.FormatInt(original.Metadata.Generation, 10), EffectKey: "review-effect", Args: args}
 			if scenario.change == "lost-reply" {
-				p = recoverLiveKubeEffect(t, ctx, ex, p)
+				p = recoverLiveKubeEffect(t, ctx, ex, p, image)
 			} else {
 				_, err = ex.Execute(ctx, p, p.EffectKey)
 			}
@@ -151,18 +213,23 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 			switch scenario.change {
 			case "lost-reply":
 				ir, inspectErr := ex.Inspect(ctx, p)
-				_, image := d.image("app")
+				_, observedImage := d.image("app")
 				if inspectErr != nil || ir.Applied == nil || !*ir.Applied ||
-					ir.Ready == nil || *ir.Ready || image != "registry.k8s.io/pause:3.10" || writes != 1 {
-					t.Fatalf("lost response: err=%v inspect=%+v (%v) image=%q writes=%d", err, ir, inspectErr, image, writes)
+					ir.Ready == nil || *ir.Ready || observedImage != rollbackImage || writes != 1 {
+					t.Fatalf("lost response: err=%v inspect=%+v (%v) image=%q writes=%d", err, ir, inspectErr, observedImage, writes)
 				}
 			case "dry-run":
 				if !errors.Is(err, action.ErrSimulated) || d.replicas() != 1 || annotated(d.Metadata, p.EffectKey) {
 					t.Fatalf("dry-run wrote state: err=%v deployment=%+v", err, d)
 				}
+			case "controller-convergence":
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForVerifiedDeployment(t, ctx, ex, p)
 			default:
-				_, image := d.image("app")
-				if !errors.Is(err, action.ErrNotApplied) || d.replicas() != 1 || image != "registry.k8s.io/pause:3.9" || annotated(d.Metadata, p.EffectKey) {
+				_, observedImage := d.image("app")
+				if !errors.Is(err, action.ErrNotApplied) || d.replicas() != 1 || observedImage != image || annotated(d.Metadata, p.EffectKey) {
 					t.Fatalf("stale request mutated the Deployment: err=%v deployment=%+v", err, d)
 				}
 			}
@@ -170,7 +237,73 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 	}
 }
 
-func recoverLiveKubeEffect(t *testing.T, ctx context.Context, ex action.Executor, p action.Plan) action.Plan {
+func kubeAcceptanceDeployment(name, image string, scheduled bool) map[string]any {
+	labels := map[string]string{"app": name}
+	pod := map[string]any{
+		"automountServiceAccountToken": false,
+		"securityContext": map[string]any{
+			"runAsNonRoot":   true,
+			"runAsUser":      65534,
+			"seccompProfile": map[string]string{"type": "RuntimeDefault"},
+		},
+		"containers": []map[string]any{{"name": "app", "image": image, "securityContext": map[string]any{
+			"allowPrivilegeEscalation": false,
+			"capabilities":             map[string][]string{"drop": {"ALL"}},
+		}}},
+	}
+	if !scheduled {
+		pod["nodeSelector"] = map[string]string{"sre-harness.io/review": name}
+	}
+	return map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]string{"name": name},
+		"spec": map[string]any{"replicas": 1, "selector": map[string]any{"matchLabels": labels},
+			"template": map[string]any{"metadata": map[string]any{"labels": labels}, "spec": pod}}}
+}
+
+func waitForDeploymentObserved(t *testing.T, ctx context.Context, kube *kube, namespace, name string, ready bool) k8sDeployment {
+	t.Helper()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		d, err := kube.deployment(ctx, namespace, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Status.ObservedGeneration >= d.Metadata.Generation && d.Status.UpdatedReplicas == d.replicas() &&
+			(!ready || d.Status.AvailableReplicas >= d.replicas()) {
+			return d
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("initial deployment failed to converge: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func waitForVerifiedDeployment(t *testing.T, ctx context.Context, ex action.Executor, p action.Plan) {
+	t.Helper()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		ir, err := ex.Inspect(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ir.Applied == nil || !*ir.Applied {
+			t.Fatal("provider no longer reports the accepted scale effect")
+		}
+		if ir.Ready != nil && *ir.Ready {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("deployment failed to converge: %v", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func recoverLiveKubeEffect(t *testing.T, ctx context.Context, ex action.Executor, p action.Plan, previousImage string) action.Plan {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "actions.db")
 	open := func() *cpsql.Store {
@@ -199,7 +332,7 @@ func recoverLiveKubeEffect(t *testing.T, ctx context.Context, ex action.Executor
 		Source: "kubernetes", Attributes: map[string]string{action.AttrUID: p.TargetUID}}, now); err != nil {
 		t.Fatal(err)
 	}
-	for predicate, value := range map[string]string{"generation": p.TargetVersion, "image": "registry.k8s.io/pause:3.9"} {
+	for predicate, value := range map[string]string{"generation": p.TargetVersion, "image": previousImage} {
 		if _, _, err := db.AssertFact(ctx, world.Fact{TenantID: tenant, SubjectRef: p.TargetRef, Predicate: predicate, Value: value,
 			Source: "kubernetes", TrustTier: world.TrustFirstParty, ObservedAt: now, ValidFrom: now}); err != nil {
 			t.Fatal(err)

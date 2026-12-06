@@ -122,6 +122,37 @@ jobs:
       - name: policy and security cases
         run: go test -race ./internal/workapi ./internal/governance ./internal/provenance ./internal/eventing -count=1
 
+  kubernetes:
+    name: Kubernetes API and controller acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa
+        with:
+          version: v0.30.0
+          kubectl_version: v1.34.1
+          cluster_name: harness-acceptance
+          node_image: kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a
+          wait: 120s
+      - name: Configure the acceptance identity
+        run: |
+          admin=(kubectl --context=kind-harness-acceptance)
+          "${admin[@]}" create namespace harness-acceptance
+          "${admin[@]}" label namespace harness-acceptance pod-security.kubernetes.io/enforce=restricted
+          scoped=("${admin[@]}" --namespace=harness-acceptance)
+          "${scoped[@]}" create serviceaccount acceptance
+          "${scoped[@]}" create role acceptance --verb=get,create,patch,delete --resource=deployments.apps
+          "${scoped[@]}" create rolebinding acceptance --role=acceptance --serviceaccount=harness-acceptance:acceptance
+          token=$("${scoped[@]}" create token acceptance --duration=20m)
+          kubectl config set-credentials harness-acceptance --token="$token"
+          kubectl config set-context harness-acceptance --cluster=kind-harness-acceptance --user=harness-acceptance
+      - name: Conditional writes, recovery, and controller convergence
+        run: scripts/kubernetes-acceptance.sh --context harness-acceptance --namespace harness-acceptance
+
   bench:
     name: work-bench cases + load budget
     runs-on: ubuntu-latest

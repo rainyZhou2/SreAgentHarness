@@ -346,6 +346,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 - 角色：`api` / `worker` / `scheduler`；单机可用 `all`，跨进程需要 NATS。
 - Kubernetes 清单：`deploy/k8s/harness.yaml`。
+- Kubernetes 预生产验收通过 `scripts/kubernetes-acceptance.sh --context CONTEXT --namespace NAMESPACE` 在指定集群验证条件写入、断点恢复、补偿及 Deployment 控制器收敛。预先准备独立命名空间，授予验收身份该命名空间中 `deployments.apps` 的 `get`、`create`、`patch`、`delete`。`HARNESS_KUBE_TEST_IMAGE` 与 `HARNESS_KUBE_TEST_ROLLBACK_IMAGE` 可指定允许的镜像，`--api-only` 用于只有 API Server 的隔离环境。
 - 完整插件与配置示例：`deploy/harness.example.yaml`。
 - 生产环境使用非 superuser 数据库角色，RLS 才会生效。
 
