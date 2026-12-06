@@ -15,13 +15,15 @@ type SourceRecoveryStore interface {
 	ClaimSourceCheckpoint(ctx context.Context, tenantID, source, owner string, now time.Time, lease time.Duration) (eventing.SourceCheckpoint, bool, error)
 	HeartbeatSourceCheckpoint(ctx context.Context, cp eventing.SourceCheckpoint, until time.Time) error
 	CommitSourceCheckpoint(ctx context.Context, cp eventing.SourceCheckpoint, cursor string) error
+	CommitSourceCoverage(ctx context.Context, cp eventing.SourceCheckpoint, cursor string, window eventing.ClosedWindow) error
 	FailSourceCheckpoint(ctx context.Context, cp eventing.SourceCheckpoint, retryAt time.Time, message string) error
 	ReleaseSourceCheckpoint(ctx context.Context, cp eventing.SourceCheckpoint) error
 }
 
 type SourceTarget struct {
-	TenantID string
-	Source   string
+	TenantID  string
+	Source    string
+	Authority string
 }
 
 type SourceRecovery struct {
@@ -98,33 +100,53 @@ func (r *SourceRecovery) reconcileOne(ctx context.Context, target SourceTarget, 
 		}
 		return r.fail(ctx, cp, err)
 	}
-	if err := validateSourcePage(cp.Cursor, page); err != nil {
+	if err := validateSourcePage(cp.Cursor, page, r.Clock.Now(), r.Batch); err != nil {
 		return r.fail(ctx, cp, err)
 	}
 	for _, env := range page.Events {
+		if env.OccurredAt.IsZero() || env.TenantID != "" && env.TenantID != target.TenantID || env.Source != "" && env.Source != target.Source {
+			return r.fail(ctx, cp, fmt.Errorf("%w: event has an invalid scope or occurrence time", eventing.ErrInvalidReconcilePage))
+		}
 		env.TenantID = target.TenantID
 		env.Source = target.Source
-		env.ReceivedAt = time.Time{}
-		if _, _, err := r.Ingestor.Ingest(opCtx, env); err != nil {
+		if err := env.Normalize(r.Clock.Now()); err != nil {
+			return r.fail(ctx, cp, err)
+		}
+		if policy, ok := r.Ingestor.Sources[target.Source]; ok && !policy.AllowsType(env.Type) {
+			return r.fail(ctx, cp, fmt.Errorf("%w: event type is outside source policy", eventing.ErrInvalidReconcilePage))
+		}
+		rec, _, err := r.Ingestor.Ingest(opCtx, env)
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return r.fail(ctx, cp, fmt.Errorf("ingest %s: %w", env.ID, err))
+		}
+		if got := rec.Envelope; got.Type != env.Type || got.SubjectRef != env.SubjectRef || !got.OccurredAt.Equal(env.OccurredAt) {
+			return r.fail(ctx, cp, fmt.Errorf("%w: event ID %s already identifies another occurrence", eventing.ErrInvalidReconcilePage, env.ID))
 		}
 	}
 	next := cp.Cursor
 	if len(page.Events) > 0 || page.HighWatermark {
 		next = page.NextCursor
 	}
-	if err := r.Store.CommitSourceCheckpoint(ctx, cp, next); err != nil {
-		return err
+	if page.ClosedWindow != nil {
+		window := *page.ClosedWindow
+		window.Authority = target.Authority
+		return r.Store.CommitSourceCoverage(ctx, cp, next, window)
 	}
-	return nil
+	return r.Store.CommitSourceCheckpoint(ctx, cp, next)
 }
 
-func validateSourcePage(current string, page eventing.SourceReconcilePage) error {
+func validateSourcePage(current string, page eventing.SourceReconcilePage, now time.Time, limit int) error {
 	if err := eventing.ValidateSourceCheckpoint(page.NextCursor); err != nil {
 		return errors.Join(eventing.ErrInvalidReconcilePage, err)
+	}
+	if len(page.Events) > limit {
+		return fmt.Errorf("%w: page exceeds the requested limit", eventing.ErrInvalidReconcilePage)
+	}
+	if page.ClosedWindow != nil && (!page.HighWatermark || !page.ClosedWindow.ValidAt(now)) {
+		return fmt.Errorf("%w: only a high watermark can attest a valid past window", eventing.ErrInvalidReconcilePage)
 	}
 	if len(page.Events) > 0 {
 		if page.NextCursor == "" || page.NextCursor == current {

@@ -361,7 +361,7 @@ func New(o Options) (*Engine, error) {
 		authority[pred] = srcs
 	}
 	o.Store.Fairness = o.Config.Scheduling.fairness()
-	ev := &outcome.Evaluator{Metrics: metricSources, States: orchestration.WorldFacts{World: ws}, Events: o.Store}
+	ev := &outcome.Evaluator{Metrics: metricSources, States: orchestration.WorldFacts{World: ws}}
 	var m *orchestration.Metrics
 	if o.Metrics != nil {
 		m = orchestration.NewMetrics(o.Metrics, o.Store)
@@ -399,6 +399,11 @@ func New(o Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	var recoveryTargets []orchestration.SourceTarget
+	if sourceRecovery != nil {
+		recoveryTargets = sourceRecovery.Targets
+	}
+	ev.Events = newEventWindows(o.Store, recoveryTargets, sources2)
 	e := &Engine{
 		Service:        svc,
 		Ingestor:       ing,

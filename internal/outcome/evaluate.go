@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/eventing"
 )
 
 // Sample is one metric point.
@@ -77,6 +78,11 @@ type EventSource interface {
 type CoveredEventSource interface {
 	EventSource
 	CountEventsWithCoverage(ctx context.Context, tenantID, eventType, subjectRef string, since, until time.Time) (count int, complete bool, err error)
+}
+
+type WindowedEventSource interface {
+	EventSource
+	CountEventWindow(context.Context, eventing.WindowQuery) (eventing.WindowCount, error)
 }
 
 // Input carries everything an evaluation depends on besides the spec.
@@ -379,7 +385,20 @@ func (e *Evaluator) objective(ctx context.Context, o Objective, in Input, now ti
 		var n int
 		var complete bool
 		var err error
-		if source, ok := e.Events.(CoveredEventSource); ok {
+		if len(o.Event.Sources) != 0 {
+			source, ok := e.Events.(WindowedEventSource)
+			if !ok {
+				r.Reason = "scoped event query unavailable"
+				return r
+			}
+			count, queryErr := source.CountEventWindow(cctx, eventing.WindowQuery{TenantID: in.TenantID, EventType: o.Event.Type,
+				SubjectRef: target, Sources: o.Event.Sources, At: now, Window: o.Window.D(), Freshness: freshness(o),
+				AllowLag: o.Event.Absent})
+			n, complete, err = count.Count, count.Complete, queryErr
+			if complete {
+				from, now = count.Window.From, count.Window.Through
+			}
+		} else if source, ok := e.Events.(CoveredEventSource); ok {
 			n, complete, err = source.CountEventsWithCoverage(cctx, in.TenantID, o.Event.Type, target, from, now)
 		} else {
 			n, err = e.Events.CountEvents(cctx, in.TenantID, o.Event.Type, target, from, now)

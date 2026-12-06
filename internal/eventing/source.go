@@ -30,8 +30,16 @@ type SourcePolicy struct {
 	// never opens a new one and never restarts a closed generation.
 	MaxLateness cpkit.Duration `json:"max_lateness,omitempty"`
 	// Tenants restricts which tenants may use the source (empty: any).
-	Tenants  []string `json:"tenants,omitempty"`
-	Disabled bool     `json:"disabled,omitempty"`
+	Tenants  []string       `json:"tenants,omitempty"`
+	Disabled bool           `json:"disabled,omitempty"`
+	History  *HistoryConfig `json:"history,omitempty"`
+}
+
+type HistoryConfig struct {
+	URL       string `json:"url"`
+	TokenEnv  string `json:"token_env,omitempty"`
+	TokenFile string `json:"token_file,omitempty"`
+	CAFile    string `json:"ca_file,omitempty"`
 }
 
 // DefaultMaxLateness applies to sources without their own.

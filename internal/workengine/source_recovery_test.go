@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/api"
@@ -99,4 +100,50 @@ func TestSourceRecoveryAssembly(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "registered twice") {
 		t.Fatalf("duplicate reconciler err=%v", err)
 	}
+}
+
+func TestHistoryCoverageRequiresTheCurrentSourceAuthority(t *testing.T) {
+	ctx := context.Background()
+	store, err := cpsql.OpenSQLite(filepath.Join(t.TempDir(), "cp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	store.Clock = func() time.Time { return now }
+	const tenant, source, typ = "t1", "archive", "alert.firing"
+	policies := map[string]eventing.SourcePolicy{
+		source: {Tenants: []string{tenant}, EventTypes: []string{typ},
+			History: &eventing.HistoryConfig{URL: "https://events.internal/history", TokenEnv: "EVENT_HISTORY_TOKEN"}},
+	}
+	r, err := newSourceRecovery(Options{Store: store, Config: Config{EventSources: policies}}, nil)
+	if err != nil || r == nil || len(r.Targets) != 1 || r.Targets[0].Authority == "" {
+		t.Fatalf("source recovery: %+v %v", r, err)
+	}
+	cp, claimed, err := store.ClaimSourceCheckpoint(ctx, tenant, source, "worker", now, time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	if err := store.CommitSourceCoverage(ctx, cp, "closed", eventing.ClosedWindow{
+		From: now.Add(-time.Minute), Through: now, Authority: r.Targets[0].Authority,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader := newEventWindows(store, r.Targets, policies)
+	q := eventing.WindowQuery{TenantID: tenant, EventType: typ, Sources: []string{source}, At: now,
+		Window: time.Minute, Freshness: time.Minute}
+	check := func(want bool) {
+		t.Helper()
+		result, err := reader.CountEventWindow(ctx, q)
+		if err != nil || result.Complete != want {
+			t.Fatalf("current source, complete=%v want=%v: %v", result.Complete, want, err)
+		}
+	}
+	check(true)
+	other := r.Targets[0]
+	other.Authority = "old-endpoint"
+	reader = newEventWindows(store, []orchestration.SourceTarget{other}, policies)
+	check(false)
+	reader = newEventWindows(store, nil, policies)
+	check(false)
 }

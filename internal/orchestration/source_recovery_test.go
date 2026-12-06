@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/store/cpsql"
 )
 
@@ -113,6 +115,67 @@ func TestSourceRecoveryEmptyPageRequiresHighWatermark(t *testing.T) {
 	if state.Cursor != "high-water-10" {
 		t.Fatalf("high watermark state=%+v", state)
 	}
+}
+
+func TestSourceRecoveryPublishesOnlyFreshCompleteWindows(t *testing.T) {
+	h := newHarness(t, domain.RiskR1, alertRule())
+	now := h.clock.Now()
+	window := eventing.ClosedWindow{From: now.Add(-2 * time.Minute), Through: now.Add(-10 * time.Second)}
+	page := eventing.SourceReconcilePage{NextCursor: "page-1", Events: []eventing.Envelope{recoveryEvent("event-outside-window")}}
+	r := newSourceRecovery(h, map[string]eventing.SourceReconciler{"alerts": sourceReconcilerFunc(func(_ context.Context, req eventing.SourceReconcileRequest) (eventing.SourceReconcilePage, error) {
+		if page.ClosedWindow != nil && req.Cursor != "page-1" {
+			t.Fatalf("sealed page started from %q", req.Cursor)
+		}
+		return page, nil
+	})})
+	eval := outcome.Evaluator{Events: h.store}
+	check := func(tenant string, sources []string, absent bool, want outcome.Verdict) outcome.ObjectiveResult {
+		t.Helper()
+		spec := outcome.Spec{AllOf: []outcome.Objective{{ID: "quiet", Kind: outcome.KindEvent, Window: cpkit.Duration(time.Minute),
+			Event: &outcome.EventExpr{Type: "alert.firing", Sources: sources, Absent: absent}}}}
+		if err := spec.Normalize(); err != nil {
+			t.Fatal(err)
+		}
+		got := eval.Evaluate(h.ctx, spec, outcome.Input{TenantID: tenant, Now: h.clock.Now(), DefaultTarget: "service://prod/api"})
+		if got.Verdict != want {
+			t.Fatalf("tenant=%s sources=%v verdict=%s want=%s reasons=%v", tenant, sources, got.Verdict, want, got.Reasons)
+		}
+		return got.Objectives[0]
+	}
+
+	if err := r.Tick(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("t1", []string{"alerts"}, true, outcome.Inconclusive)
+	page = eventing.SourceReconcilePage{NextCursor: "sealed", ClosedWindow: &window}
+	if err := r.Tick(h.ctx); !errors.Is(err, eventing.ErrInvalidReconcilePage) {
+		t.Fatalf("non-terminal page purported to seal a window: %v", err)
+	}
+	check("t1", []string{"alerts"}, true, outcome.Inconclusive)
+	h.clock.Add(r.Retry)
+	now = h.clock.Now()
+	window = eventing.ClosedWindow{From: now.Add(-2 * time.Minute), Through: now.Add(-10 * time.Second)}
+	page = eventing.SourceReconcilePage{NextCursor: "sealed", HighWatermark: true, ClosedWindow: &window}
+	if err := r.Tick(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := check("t1", []string{"alerts"}, true, outcome.Satisfied)
+	if got.ObservedThrough == nil || !got.ObservedThrough.Equal(window.Through) {
+		t.Fatalf("observation ended at %v, want %v", got.ObservedThrough, window.Through)
+	}
+	check("t1", []string{"alerts", "other"}, true, outcome.Inconclusive)
+	check("t1", nil, true, outcome.Inconclusive)
+	check("other-tenant", []string{"alerts"}, true, outcome.Inconclusive)
+	env := recoveryEvent("recent-outside-sealed-window")
+	env.TenantID, env.Source = "t1", "alerts"
+	env.OccurredAt = now.Add(-5 * time.Second)
+	if _, _, err := h.ing.Ingest(h.ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	check("t1", []string{"alerts"}, true, outcome.NotSatisfied)
+	check("t1", []string{"alerts"}, false, outcome.Satisfied)
+	h.clock.Add(time.Minute)
+	check("t1", []string{"alerts"}, true, outcome.Inconclusive)
 }
 
 func TestSourceRecoverySkipsUnregisteredAndCorruptSources(t *testing.T) {
