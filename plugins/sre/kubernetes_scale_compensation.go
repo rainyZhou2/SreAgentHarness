@@ -49,15 +49,9 @@ func (s *k8sScale) PlanCompensation(ctx context.Context, rec action.Record) (act
 	if evidence.Receipt.EffectKey == "" && rec.Inspect != nil {
 		_ = json.Unmarshal(rec.Inspect.Detail, &evidence)
 	}
-	receipt := evidence.Receipt
 	var args struct{ Replicas int }
 	if err := parseArgs(rec.Plan, &args); err != nil {
 		return action.CompensationPlan{}, err
-	}
-	if receipt.EffectKey != rec.EffectKey || receipt.UID == "" || receipt.Before < 1 || receipt.After != args.Replicas ||
-		(rec.TargetUID != "" && receipt.UID != rec.TargetUID) ||
-		(rec.TargetVersion != "" && rec.TargetVersion != strconv.FormatInt(receipt.Generation, 10)) {
-		return action.CompensationPlan{}, fmt.Errorf("%w: no reversible scale receipt for this action", action.ErrPrecondition)
 	}
 	ns, name, err := s.c.k.nsName(rec.TargetRef, "deployment")
 	if err != nil {
@@ -67,7 +61,18 @@ func (s *k8sScale) PlanCompensation(ctx context.Context, rec action.Record) (act
 	if err != nil {
 		return action.CompensationPlan{}, err
 	}
-	if live, ok := liveScaleReceipt(d); !ok || live != receipt {
+	live, ok := liveScaleReceipt(d)
+	receipt := evidence.Receipt
+	if receipt.EffectKey == "" && rec.TargetUID != "" && rec.TargetVersion != "" &&
+		rec.Inspect != nil && rec.Inspect.Applied != nil && *rec.Inspect.Applied {
+		receipt = live
+	}
+	if receipt.EffectKey != rec.EffectKey || receipt.UID == "" || receipt.Before < 1 || receipt.After != args.Replicas ||
+		(rec.TargetUID != "" && receipt.UID != rec.TargetUID) ||
+		(rec.TargetVersion != "" && rec.TargetVersion != strconv.FormatInt(receipt.Generation, 10)) {
+		return action.CompensationPlan{}, fmt.Errorf("%w: no reversible scale receipt for this action", action.ErrPrecondition)
+	}
+	if !ok || live != receipt {
 		return action.CompensationPlan{}, fmt.Errorf("%w: deployment changed after the scale", action.ErrPrecondition)
 	}
 	args.Replicas = receipt.Before

@@ -726,6 +726,11 @@ func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, 
 	var out []work.Work
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		out = out[:0]
+		if s.d == Postgres {
+			if _, err := tx.ExecContext(ctx, `SET LOCAL harness.compensation_work_claim = 'on'`); err != nil {
+				return err
+			}
+		}
 		where, order := "", queueRank+", "
 		args := []any{s.t(now), s.t(now)}
 		if queue != "" {
