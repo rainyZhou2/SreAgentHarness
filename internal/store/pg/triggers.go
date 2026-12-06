@@ -71,3 +71,12 @@ func (s *Store) CountActions(ctx context.Context, tenantID, tool, target string,
 		tenantID, tool, target, since).Scan(&n)
 	return n, err
 }
+
+func (s *Store) CountWorkActions(ctx context.Context, tenantID, name, target, excluding string, since time.Time) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM work_actions
+		WHERE tenant_id=$1 AND action_name=$2 AND ($3='' OR target_ref=$3 OR record->>'lock_ref'=$3)
+		AND created_at >= $4 AND id::text <> $5 AND state <> 'REJECTED'`,
+		tenantID, name, target, since, excluding).Scan(&n)
+	return n, err
+}

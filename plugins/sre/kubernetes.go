@@ -3,6 +3,7 @@ package sre
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -126,6 +127,15 @@ func (k *kube) patch(ctx context.Context, path, ctype string, body any, out any)
 		ContentType: ctype}, out)
 }
 
+func (k *kube) actionResult(result map[string]any) (json.RawMessage, error) {
+	result["dry_run"] = k.dryRun
+	data, err := json.Marshal(result)
+	if err == nil && k.dryRun {
+		return data, action.ErrSimulated
+	}
+	return data, err
+}
+
 // ---- API objects (the fields we read) ----
 
 type objMeta struct {
@@ -140,6 +150,7 @@ type objMeta struct {
 	OwnerReferences   []struct {
 		Kind       string `json:"kind"`
 		Name       string `json:"name"`
+		UID        string `json:"uid"`
 		Controller bool   `json:"controller"`
 	} `json:"ownerReferences"`
 }
@@ -299,8 +310,39 @@ func listAll[T any](ctx context.Context, k *kube, path string, q url.Values, max
 
 func (k *kube) deployment(ctx context.Context, ns, name string) (k8sDeployment, error) {
 	var d k8sDeployment
-	err := k.c.Get(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments/"+name, nil, &d)
+	err := k.c.Get(ctx, deploymentPath(ns, name), nil, &d)
 	return d, err
+}
+
+func deploymentPath(ns, name string) string {
+	return "/apis/apps/v1/namespaces/" + ns + "/deployments/" + name
+}
+
+type patchOperation struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value"`
+}
+
+func (k *kube) patchDeployment(ctx context.Context, ns, name string, meta objMeta, key string, change patchOperation, out any) error {
+	return k.patchConditionally(ctx, deploymentPath(ns, name), meta, key, change, out)
+}
+
+func (k *kube) patchConditionally(ctx context.Context, path string, meta objMeta, key string, change patchOperation, out any) error {
+	if meta.UID == "" || meta.ResourceVersion == "" {
+		return capability.NotApplied("resource %s did not report its UID and resource version", path)
+	}
+	annotation := patchOperation{Op: "add", Path: "/metadata/annotations/sre-harness.io~1effect-key", Value: key}
+	if meta.Annotations == nil {
+		annotation = patchOperation{Op: "add", Path: "/metadata/annotations", Value: map[string]string{effectKeyAnno: key}}
+	}
+	operations := []patchOperation{
+		{Op: "test", Path: "/metadata/uid", Value: meta.UID},
+		{Op: "test", Path: "/metadata/resourceVersion", Value: meta.ResourceVersion},
+		annotation,
+		change,
+	}
+	return capability.ActionError(k.patch(ctx, path, "application/json-patch+json", operations, out))
 }
 
 // ---- capability ----
@@ -397,6 +439,13 @@ func fact(subj, pred, val string, trust string) world.Fact {
 	return world.Fact{SubjectRef: subj, Predicate: pred, Value: cpkit.Truncate(val, 2000), TrustTier: trust}
 }
 
+func observeKubeIdentity(o *capability.Observation, ref, kind string, m objMeta) {
+	if m.UID != "" {
+		o.Entities = append(o.Entities, world.Entity{Ref: ref, Kind: kind,
+			Attributes: map[string]string{action.AttrUID: m.UID, action.AttrProvider: "kubernetes"}})
+	}
+}
+
 // collect maps deployments, pods and nodes into facts and the topology
 // service -> deployment -> pod -> node.
 func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Observation, error) {
@@ -408,6 +457,7 @@ func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Obs
 	}
 	for _, n := range nodes {
 		ref := "node://" + n.Metadata.Name
+		observeKubeIdentity(&o, ref, "node", n.Metadata)
 		ready, since := n.readyCondition()
 		o.Facts = append(o.Facts, fact(ref, "ready", strings.ToLower(ready), t2),
 			fact(ref, "unschedulable", strconv.FormatBool(n.Spec.Unschedulable), t2),
@@ -438,6 +488,7 @@ func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Obs
 		}
 		for _, d := range deps {
 			ref := "deployment://" + ns + "/" + d.Metadata.Name
+			observeKubeIdentity(&o, ref, "deployment", d.Metadata)
 			_, img := d.image("")
 			available := "false"
 			for _, cnd := range d.Status.Conditions {
@@ -655,8 +706,11 @@ func refused(reasons ...string) action.PreflightResult {
 	return action.PreflightResult{Allowed: false, Reasons: reasons}
 }
 
-// pinned checks the deployment generation against the plan.
+// pinned checks the deployment UID and generation against the plan.
 func pinned(p action.Plan, d k8sDeployment) error {
+	if p.TargetUID != "" && p.TargetUID != d.Metadata.UID {
+		return capability.NotApplied("deployment was recreated after approval")
+	}
 	if p.TargetVersion != "" && p.TargetVersion != strconv.FormatInt(d.Metadata.Generation, 10) {
 		return capability.NotApplied("deployment changed: generation %d, plan pinned %s", d.Metadata.Generation, p.TargetVersion)
 	}
@@ -664,6 +718,25 @@ func pinned(p action.Plan, d k8sDeployment) error {
 }
 
 func annotated(m objMeta, key string) bool { return key != "" && m.Annotations[effectKeyAnno] == key }
+
+func sameProviderObject(p action.Plan, m objMeta) bool {
+	return p.TargetUID == "" || p.TargetUID == m.UID
+}
+
+func deploymentInspection(p action.Plan, d k8sDeployment, desired bool) action.InspectResult {
+	if !sameProviderObject(p, d.Metadata) {
+		return action.InspectResult{}
+	}
+	applied := annotated(d.Metadata, p.EffectKey)
+	result := action.InspectResult{Applied: &applied}
+	if applied {
+		replicas := d.replicas()
+		ready := desired && d.Status.ObservedGeneration >= d.Metadata.Generation &&
+			d.Status.Replicas == replicas && d.Status.UpdatedReplicas == replicas && d.Status.AvailableReplicas >= replicas
+		result.Ready = &ready
+	}
+	return result
+}
 
 type k8sRollback struct{ c *kubernetes }
 
@@ -695,7 +768,7 @@ func (r *k8sRollback) previousImage(ctx context.Context, ns string, d k8sDeploym
 	for _, rs := range rss {
 		owned := false
 		for _, o := range rs.Metadata.OwnerReferences {
-			owned = owned || (o.Controller && o.Kind == "Deployment" && o.Name == d.Metadata.Name)
+			owned = owned || (o.Controller && o.Kind == "Deployment" && o.UID != "" && o.UID == d.Metadata.UID)
 		}
 		rev, _ := strconv.Atoi(rs.Metadata.Annotations[revisionAnno])
 		if !owned || rev >= cur || rev <= bestRev {
@@ -763,16 +836,23 @@ func (r *k8sRollback) Execute(ctx context.Context, p action.Plan, key string) (j
 	if err := pinned(p, d); err != nil {
 		return nil, err
 	}
-	_, from := d.image(cname)
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{effectKeyAnno: key}},
-		"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []map[string]string{{"name": cname, "image": to}}}}}}
-	var out k8sDeployment
-	if err := r.c.k.patch(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments/"+name,
-		"application/strategic-merge-patch+json", patch, &out); err != nil {
-		return nil, capability.ActionError(err)
+	if d.Spec.Paused {
+		return nil, capability.NotApplied("deployment rollout is paused")
 	}
-	return json.Marshal(map[string]any{"from_image": from, "to_image": to, "container": cname,
-		"generation": out.Metadata.Generation, "dry_run": r.c.k.dryRun})
+	_, from := d.image(cname)
+	index := 0
+	for i, container := range d.Spec.Template.Spec.Containers {
+		if container.Name == cname {
+			index = i
+			break
+		}
+	}
+	patch := patchOperation{Op: "replace", Path: fmt.Sprintf("/spec/template/spec/containers/%d/image", index), Value: to}
+	var out k8sDeployment
+	if err := r.c.k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, &out); err != nil {
+		return nil, err
+	}
+	return r.c.k.actionResult(map[string]any{"from_image": from, "to_image": to, "container": cname, "generation": out.Metadata.Generation})
 }
 
 func (r *k8sRollback) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -784,9 +864,19 @@ func (r *k8sRollback) Inspect(ctx context.Context, p action.Plan) (action.Inspec
 	if err != nil {
 		return action.InspectResult{}, err
 	}
-	applied := annotated(d.Metadata, p.EffectKey)
-	det, _ := json.Marshal(map[string]any{"generation": d.Metadata.Generation, "effect_key_present": applied})
-	return action.InspectResult{Applied: &applied, Detail: det}, nil
+	var args rollbackArgs
+	if err := parseArgs(p, &args); err != nil {
+		return action.InspectResult{}, err
+	}
+	_, image := d.image(args.Container)
+	desired := image != "" && image == args.ToImage
+	if args.ToImage == "" {
+		generation, err := strconv.ParseInt(p.TargetVersion, 10, 64)
+		desired = err == nil && d.Metadata.Generation == generation+1
+	}
+	result := deploymentInspection(p, d, desired)
+	result.Detail, _ = json.Marshal(map[string]any{"generation": d.Metadata.Generation, "observed_generation": d.Status.ObservedGeneration})
+	return result, nil
 }
 
 type k8sScale struct{ c *kubernetes }
@@ -839,12 +929,11 @@ func (s *k8sScale) Execute(ctx context.Context, p action.Plan, key string) (json
 	if err := pinned(p, d); err != nil {
 		return nil, err
 	}
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{effectKeyAnno: key}},
-		"spec": map[string]any{"replicas": n}}
-	if err := s.c.k.patch(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments/"+name, "application/merge-patch+json", patch, nil); err != nil {
-		return nil, capability.ActionError(err)
+	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: n}
+	if err := s.c.k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, nil); err != nil {
+		return nil, err
 	}
-	return json.Marshal(map[string]any{"from": d.replicas(), "to": n, "dry_run": s.c.k.dryRun})
+	return s.c.k.actionResult(map[string]any{"from": d.replicas(), "to": n})
 }
 
 func (s *k8sScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -856,8 +945,15 @@ func (s *k8sScale) Inspect(ctx context.Context, p action.Plan) (action.InspectRe
 	if err != nil {
 		return action.InspectResult{}, err
 	}
-	applied := annotated(d.Metadata, p.EffectKey)
-	return action.InspectResult{Applied: &applied}, nil
+	return inspectScale(p, d)
+}
+
+func inspectScale(p action.Plan, d k8sDeployment) (action.InspectResult, error) {
+	var args struct{ Replicas int32 }
+	if err := parseArgs(p, &args); err != nil {
+		return action.InspectResult{}, err
+	}
+	return deploymentInspection(p, d, args.Replicas > 0 && args.Replicas == d.replicas()), nil
 }
 
 func nodeName(ref string) (string, error) {
@@ -893,6 +989,9 @@ func (n *nodeCordon) Preflight(ctx context.Context, p action.Plan) (action.Prefl
 	if err != nil {
 		return refused(err.Error()), nil
 	}
+	if !sameProviderObject(p, node.Metadata) {
+		return refused("node was recreated after approval"), nil
+	}
 	if node.Spec.Unschedulable {
 		return refused("node is already cordoned"), nil
 	}
@@ -900,22 +999,27 @@ func (n *nodeCordon) Preflight(ctx context.Context, p action.Plan) (action.Prefl
 }
 
 func (n *nodeCordon) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
-	name, _, err := n.node(ctx, p.TargetRef)
+	name, node, err := n.node(ctx, p.TargetRef)
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{effectKeyAnno: key}},
-		"spec": map[string]any{"unschedulable": true}}
-	if err := n.c.k.patch(ctx, "/api/v1/nodes/"+name, "application/merge-patch+json", patch, nil); err != nil {
-		return nil, capability.ActionError(err)
+	if !sameProviderObject(p, node.Metadata) {
+		return nil, capability.NotApplied("node was recreated after approval")
 	}
-	return json.Marshal(map[string]any{"node": name, "unschedulable": true, "dry_run": n.c.k.dryRun})
+	patch := patchOperation{Op: "add", Path: "/spec/unschedulable", Value: true}
+	if err := n.c.k.patchConditionally(ctx, "/api/v1/nodes/"+name, node.Metadata, key, patch, nil); err != nil {
+		return nil, err
+	}
+	return n.c.k.actionResult(map[string]any{"node": name, "unschedulable": true})
 }
 
 func (n *nodeCordon) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
 	_, node, err := n.node(ctx, p.TargetRef)
 	if err != nil {
 		return action.InspectResult{}, err
+	}
+	if !sameProviderObject(p, node.Metadata) {
+		return action.InspectResult{}, nil
 	}
 	applied := node.Spec.Unschedulable && annotated(node.Metadata, p.EffectKey)
 	return action.InspectResult{Applied: &applied}, nil
@@ -936,6 +1040,9 @@ func (n *nodeDrain) evictable(ctx context.Context, node string) ([]k8sPod, error
 	if err != nil {
 		return nil, err
 	}
+	if len(pods) == 1000 {
+		return nil, errors.New("node pod inventory reached its safety limit")
+	}
 	var out []k8sPod
 	for _, p := range pods {
 		kind, _ := p.owner()
@@ -953,7 +1060,7 @@ func (n *nodeDrain) Preflight(ctx context.Context, p action.Plan) (action.Prefli
 	if err != nil {
 		return refused(err.Error()), nil
 	}
-	if !node.Spec.Unschedulable {
+	if !sameProviderObject(p, node.Metadata) || !node.Spec.Unschedulable {
 		return refused("cordon the node first (node.cordon)"), nil
 	}
 	pods, err := n.evictable(ctx, node.Metadata.Name)
@@ -972,11 +1079,12 @@ func (n *nodeDrain) Preflight(ctx context.Context, p action.Plan) (action.Prefli
 // error midway) is returned as an error that is not ErrNotApplied: some
 // pods moved, so the result is unknown and goes to a human.
 func (n *nodeDrain) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
-	name, node, err := (&nodeCordon{n.c}).node(ctx, p.TargetRef)
+	nodes := &nodeCordon{n.c}
+	name, node, err := nodes.node(ctx, p.TargetRef)
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
-	if !node.Spec.Unschedulable {
+	if !sameProviderObject(p, node.Metadata) || node.Metadata.UID == "" || !node.Spec.Unschedulable {
 		return nil, capability.NotApplied("node %s is not cordoned", name)
 	}
 	pods, err := n.evictable(ctx, name)
@@ -988,14 +1096,28 @@ func (n *nodeDrain) Execute(ctx context.Context, p action.Plan, key string) (jso
 		if !n.c.k.ns[pod.Metadata.Namespace] {
 			return nil, capability.NotApplied("pod %s/%s is outside the namespace allowlist", pod.Metadata.Namespace, pod.Metadata.Name)
 		}
+		if pod.Metadata.UID == "" {
+			return nil, capability.NotApplied("pod %s/%s did not report its UID", pod.Metadata.Namespace, pod.Metadata.Name)
+		}
 	}
 	for _, pod := range pods {
-		body := map[string]any{"apiVersion": "policy/v1", "kind": "Eviction",
-			"metadata": map[string]string{"name": pod.Metadata.Name, "namespace": pod.Metadata.Namespace}}
-		if n.c.k.dryRun {
-			body["deleteOptions"] = map[string]any{"dryRun": []string{"All"}}
+		_, current, err := nodes.node(ctx, p.TargetRef)
+		if err == nil && (node.Metadata.UID != current.Metadata.UID || !current.Spec.Unschedulable) {
+			err = errors.New("node was replaced or uncordoned during drain")
 		}
-		err := n.c.k.c.Do(ctx, capability.Request{Method: http.MethodPost,
+		if err != nil {
+			if evicted == 0 {
+				return nil, capability.BeforeWrite(err)
+			}
+			return nil, fmt.Errorf("drain stopped after %d evictions: %w", evicted, err)
+		}
+		options := map[string]any{"preconditions": map[string]string{"uid": pod.Metadata.UID}}
+		body := map[string]any{"apiVersion": "policy/v1", "kind": "Eviction",
+			"metadata": map[string]string{"name": pod.Metadata.Name, "namespace": pod.Metadata.Namespace}, "deleteOptions": options}
+		if n.c.k.dryRun {
+			options["dryRun"] = []string{"All"}
+		}
+		err = n.c.k.c.Do(ctx, capability.Request{Method: http.MethodPost,
 			Path: "/api/v1/namespaces/" + pod.Metadata.Namespace + "/pods/" + pod.Metadata.Name + "/eviction", Body: body}, nil)
 		switch {
 		case err == nil, capability.IsStatus(err, http.StatusNotFound):
@@ -1016,13 +1138,16 @@ func (n *nodeDrain) Execute(ctx context.Context, p action.Plan, key string) (jso
 		return nil, fmt.Errorf("partial drain: %d evicted, %d blocked by PodDisruptionBudgets (%s)", evicted, len(blocked),
 			strings.Join(blocked, ", "))
 	}
-	return json.Marshal(map[string]any{"node": name, "evicted": evicted, "dry_run": n.c.k.dryRun})
+	return n.c.k.actionResult(map[string]any{"node": name, "evicted": evicted})
 }
 
 func (n *nodeDrain) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
-	name, err := nodeName(p.TargetRef)
+	name, node, err := (&nodeCordon{n.c}).node(ctx, p.TargetRef)
 	if err != nil {
 		return action.InspectResult{}, err
+	}
+	if !sameProviderObject(p, node.Metadata) || !node.Spec.Unschedulable {
+		return action.InspectResult{}, nil
 	}
 	pods, err := n.evictable(ctx, name)
 	if err != nil {

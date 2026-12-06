@@ -9,7 +9,7 @@ import (
 
 func prodInput() Input {
 	return Input{Tier: TierProduction, Store: "postgres", AuthMode: "oidc", ArtifactStore: "s3", SchemaVersion: "0031", ExpectedSchema: "0031",
-		PolicyVersion: "prod-v3", PolicyCustom: true, AuditSink: true, Now: time.Unix(0, 0),
+		PolicyVersion: "prod-v3", PolicyCustom: true, AuditSink: true, SecurityEnforced: true, Now: time.Unix(0, 0),
 		Actions: []ActionInfo{{Name: "deployment.rollback", Risk: "R2", IdempotencyMode: "QUERY_BEFORE_RETRY", HasVersionFact: true},
 			{Name: "ticket.comment", Risk: "R1", IdempotencyMode: "NATIVE"}, {Name: "legacy.script", Risk: "R2", IdempotencyMode: "NONE"}},
 		DataSources: []SourceStatus{{ID: "prom", Kind: "metrics", State: "ACTIVE", Healthy: true, Probed: true, Required: true}},
@@ -62,6 +62,7 @@ func TestProductionDegradesToInvestigation(t *testing.T) {
 	for name, mut := range map[string]func(*Input){
 		"default policy":     func(in *Input) { in.PolicyCustom = false },
 		"no audit":           func(in *Input) { in.AuditSink = false },
+		"legacy security":    func(in *Input) { in.SecurityEnforced = false },
 		"no allowlist":       func(in *Input) { in.Flags.ActionAllowlist = nil },
 		"no scope":           func(in *Input) { in.Flags.ActionScope = nil },
 		"unknown target":     func(in *Input) { in.Flags.RequireKnownTarget = false },

@@ -59,7 +59,9 @@ func buildSHA() string {
 // of the enabled plugins — never plugin settings, which may hold secrets.
 func deploymentOf(cfg File, e Env, auditSink bool) workengine.Deployment {
 	flags := workengine.FlagsFromEnv(e)
-	d := workengine.Deployment{Tier: flags.Tier, ReleaseVersion: Version, BuildSHA: buildSHA(), StoreKind: "postgres", AuditSink: auditSink}
+	mode, _ := securityMode(e)
+	d := workengine.Deployment{Tier: flags.Tier, ReleaseVersion: Version, BuildSHA: buildSHA(), StoreKind: "postgres", AuditSink: auditSink,
+		SecurityEnforced: mode == security.ModeEnforce}
 	names := map[string][]string{}
 	for kind, specs := range cfg.Plugins {
 		for _, s := range specs.Enabled() {

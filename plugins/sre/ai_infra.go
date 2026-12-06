@@ -1082,6 +1082,9 @@ func (a *trainingSuspend) resolve(ctx context.Context, p action.Plan) (string, s
 	if err := a.t.k.c.Get(ctx, trainingPath(kind, ns, name), nil, &j); err != nil {
 		return ns, name, kind, j, args, capability.BeforeWrite(err)
 	}
+	if !sameProviderObject(p, j.Metadata) || j.Metadata.UID == "" || j.Metadata.ResourceVersion == "" {
+		return ns, name, kind, j, args, capability.NotApplied("job identity or resource version changed or is unavailable")
+	}
 	return ns, name, kind, j, args, nil
 }
 
@@ -1112,19 +1115,24 @@ func (a *trainingSuspend) Execute(ctx context.Context, p action.Plan, key string
 	if p.TargetVersion != "" && p.TargetVersion != strconv.FormatInt(j.Metadata.Generation, 10) {
 		return nil, capability.NotApplied("job changed: generation %d, plan pinned %s", j.Metadata.Generation, p.TargetVersion)
 	}
+	if phase, _ := j.phase(); phase == "Succeeded" || phase == "Failed" {
+		return nil, capability.NotApplied("job is %s", phase)
+	}
 	body := map[string]any{"metadata": map[string]any{"annotations": map[string]string{effectKeyAnno: key},
-		"resourceVersion": j.Metadata.ResourceVersion}, "spec": map[string]any{"runPolicy": map[string]any{"suspend": args.Suspend}}}
+		"uid": j.Metadata.UID, "resourceVersion": j.Metadata.ResourceVersion}, "spec": map[string]any{"runPolicy": map[string]any{"suspend": args.Suspend}}}
 	if err := a.t.k.patch(ctx, trainingPath(kind, ns, name), "application/merge-patch+json", body, nil); err != nil {
 		return nil, capability.ActionError(err)
 	}
-	return json.Marshal(map[string]any{"job": ns + "/" + name, "kind": kind, "suspend": args.Suspend, "dry_run": a.t.k.dryRun})
+	return a.t.k.actionResult(map[string]any{"job": ns + "/" + name, "kind": kind, "suspend": args.Suspend})
 }
 
 func (a *trainingSuspend) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
-	_, _, _, j, _, err := a.resolve(ctx, p)
+	_, _, _, j, args, err := a.resolve(ctx, p)
 	if err != nil {
 		return action.InspectResult{}, err
 	}
 	ok := annotated(j.Metadata, p.EffectKey)
-	return action.InspectResult{Applied: &ok}, nil
+	cur := j.Spec.RunPolicy.Suspend != nil && *j.Spec.RunPolicy.Suspend
+	ready := cur == args.Suspend
+	return action.InspectResult{Applied: &ok, Ready: &ready}, nil
 }

@@ -33,9 +33,12 @@ func (s *Store) UnsettledActions(ctx context.Context, tenantID string, targetRef
 		limit = 20
 	}
 	args := append([]any{tenantID}, anys(targetRefs)...)
+	args = append(args, anys(targetRefs)...)
 	args = append(args, exceptID, limit)
+	refs := placeholders(len(targetRefs))
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT record, version FROM work_actions WHERE tenant_id=?
-		AND target_ref IN (`+placeholders(len(targetRefs))+`) AND state IN ('DISPATCHED','EFFECT_UNKNOWN','MANUAL_RECOVERY')
+		AND (target_ref IN (`+refs+`) OR `+s.actionRecordField("lock_ref")+` IN (`+refs+`))
+		AND state IN ('DISPATCHED','EFFECT_UNKNOWN','MANUAL_RECOVERY','APPLIED','VERIFYING')
 		AND id <> ? ORDER BY updated_at LIMIT ?`), args...)
 	if err != nil {
 		return nil, err
@@ -189,6 +192,10 @@ func scanRecords(rows *sql.Rows) ([]action.Record, error) {
 // rewritten; a record whose plan hash differs from the stored one is
 // rejected.
 func (s *Store) UpdateAction(ctx context.Context, r action.Record, expectedVersion int64) (action.Record, error) {
+	return s.updateAction(ctx, r, expectedVersion, nil)
+}
+
+func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersion int64, claim *action.DispatchClaim) (action.Record, error) {
 	r.Version = expectedVersion + 1
 	if r.UpdatedAt.IsZero() {
 		r.UpdatedAt = s.now()
@@ -203,6 +210,9 @@ func (s *Store) UpdateAction(ctx context.Context, r action.Record, expectedVersi
 		if stored.Version != expectedVersion || stored.PlanHash != r.PlanHash || stored.EffectKey != r.EffectKey {
 			return action.ErrVersionConflict
 		}
+		if claim != nil && stored.State != action.StateReady {
+			return action.ErrInvalidState
+		}
 		w, err := s.lockWork(ctx, tx, stored.TenantID, stored.WorkID)
 		if err != nil {
 			return err
@@ -211,8 +221,15 @@ func (s *Store) UpdateAction(ctx context.Context, r action.Record, expectedVersi
 			if stored.State != action.StateReady {
 				return action.ErrInvalidState
 			}
-			if err := s.validateActionDispatch(ctx, tx, stored); err != nil {
+			preauthorized, err := s.validateActionDispatch(ctx, tx, w, stored)
+			if err != nil {
 				return err
+			}
+			if err := s.claimActionDispatch(ctx, tx, stored, r, claim, preauthorized); err != nil {
+				return err
+			}
+			if claim != nil {
+				r.SecurityDecisionID = claim.DecisionID
 			}
 		}
 		// Callers update lifecycle data; the sealed plan stays immutable even
@@ -239,6 +256,7 @@ func (s *Store) appendActionAudit(ctx context.Context, tx *sql.Tx, w *work.Work,
 			"action_id": r.ID, "action_version": r.Version, "generation": r.Generation,
 			"stage_id": r.StageID, "from": previous, "state": r.State,
 			"intent_hash": r.IntentHash, "may_have_dispatched": r.MayHaveDispatched,
+			"security_decision_id": r.SecurityDecisionID,
 		},
 	}}); err != nil {
 		return err
@@ -248,14 +266,17 @@ func (s *Store) appendActionAudit(ctx context.Context, tx *sql.Tx, w *work.Work,
 	return s.saveWorkCounters(ctx, tx, *w)
 }
 
-// ListStaleDispatched returns actions stuck in DISPATCHED since before the
-// cutoff (all tenants; the recovery sweep reconciles them).
-func (s *Store) ListStaleDispatched(ctx context.Context, before time.Time, limit int) ([]action.Record, error) {
+// ListActionRecovery includes actions whose Work generation can no longer verify them.
+func (s *Store) ListActionRecovery(ctx context.Context, before time.Time, limit int) ([]action.Record, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT record, version FROM work_actions WHERE state='DISPATCHED'
-		AND dispatched_at < ? ORDER BY dispatched_at LIMIT ?`), s.t(before), limit)
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT a.record, a.version FROM work_actions a
+		JOIN agent_works w ON w.tenant_id=a.tenant_id AND w.id=a.work_id
+		WHERE (a.state='DISPATCHED' AND a.dispatched_at < ?) OR (a.updated_at < ? AND (
+			a.state='EFFECT_UNKNOWN' OR (a.state IN ('APPLIED','VERIFYING')
+				AND (w.generation<>a.generation OR w.status IN ('SUCCEEDED','FAILED','CANCELLED')))))
+		ORDER BY a.updated_at, a.tenant_id, a.id LIMIT ?`), s.t(before), s.t(before), limit)
 	if err != nil {
 		return nil, err
 	}

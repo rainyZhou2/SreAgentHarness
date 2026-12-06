@@ -72,6 +72,7 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 	reset := func() {
 		fk.mu.Lock()
 		fk.image, fk.gen, fk.anno, fk.patches, fk.queries = "checkout:v2", 7, map[string]string{revisionAnno: "2"}, nil, nil
+		fk.replicas = 3
 		fk.mu.Unlock()
 		mu.Lock()
 		freeGPUs, usedGPUs, queue = 8, 6, 0

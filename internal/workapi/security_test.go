@@ -264,6 +264,19 @@ func TestApproverScopeAndRisk(t *testing.T) {
 	}
 }
 
+func TestReconcileRequiresActionResourceScope(t *testing.T) {
+	e := newSecEnv(t)
+	a := e.heldAction("deployment://prod/checkout")
+	path := "/api/actions/" + a.ID + "/reconcile"
+	if code, _ := e.do(caller{user: "staging-oncall", roles: "operator", scope: `{"resources":["deployment://staging/*"]}`},
+		"POST", path, nil); code != http.StatusForbidden {
+		t.Fatalf("operator outside resource scope got HTTP %d", code)
+	}
+	if entry := e.audit.find("action.reconcile", "denied"); entry == nil {
+		t.Fatal("out-of-scope reconciliation must be audited")
+	}
+}
+
 func TestBreakGlass(t *testing.T) {
 	e := newSecEnv(t)
 	a := e.heldAction("deployment://prod/checkout")

@@ -25,7 +25,7 @@ func (e UnifiedEvaluator) Evaluate(ctx context.Context, request security.Request
 			descriptor.Labels[name] = value
 		}
 	}
-	legacy := EvaluateRequest(ctx, Guarded(e.Gate), Request{TenantID: request.TenantID, RunID: request.RunID, Tool: &descriptor,
+	legacy := EvaluateRequest(ctx, Guarded(e.Gate), Request{TenantID: request.TenantID, RunID: request.RunID, ActionID: request.ActionID, Tool: &descriptor,
 		Target: request.ResourceRef, Args: request.Input, Now: request.OccurredAt})
 	decision := securityDecision(legacy)
 	if e.Constraints == nil {

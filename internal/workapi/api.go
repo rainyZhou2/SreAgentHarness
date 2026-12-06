@@ -78,12 +78,18 @@ type Normalizer func(ctx context.Context, tenantID string, h http.Header, body [
 // MaxBody bounds request bodies.
 const MaxBody = 1 << 20
 
+type ActionRecovery interface {
+	Reconcile(context.Context, string, string) (action.Record, error)
+	Resolve(context.Context, string, string, string, bool, string) (action.Record, error)
+}
+
 // API is the HTTP extension.
 type API struct {
 	Store    *cpsql.Store
 	Service  *orchestration.Service
 	Ingestor *orchestration.Ingestor // nil: event ingestion disabled
-	Actions  *action.Runtime         // nil: action routes return 503
+	Actions  *action.Runtime
+	Recovery ActionRecovery
 	// Audit receives security-relevant decisions (scope denials,
 	// approvals, break-glass); nil disables the audit trail.
 	Audit Auditor
@@ -963,6 +969,16 @@ func (a *API) actionsEnabled(w http.ResponseWriter) bool {
 	return true
 }
 
+func (a *API) actionRecovery() ActionRecovery {
+	if a.Recovery != nil {
+		return a.Recovery
+	}
+	if a.Actions != nil {
+		return a.Actions
+	}
+	return nil
+}
+
 // wake asks the orchestrator to look at the action's Work now.
 func (a *API) wake(ctx context.Context, rec action.Record, reason, actor string) {
 	if err := a.Store.WakeWork(ctx, rec.TenantID, rec.WorkID, reason, "user", actor,
@@ -1018,10 +1034,24 @@ func (a *API) approve(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) reconcile(w http.ResponseWriter, r *http.Request) {
 	p, ok := principal(w, r)
-	if !ok || !a.actionsEnabled(w) {
+	if !ok {
 		return
 	}
-	rec, err := a.Actions.Reconcile(r.Context(), p.Tenant, r.PathValue("id"))
+	recovery := a.actionRecovery()
+	if recovery == nil {
+		writeErr(w, http.StatusServiceUnavailable, "disabled", "action recovery is unavailable")
+		return
+	}
+	cur, err := a.Store.GetAction(r.Context(), p.Tenant, r.PathValue("id"))
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	if !p.AllowsResource(cur.TargetRef) || !p.AllowsResource(cur.LockKey()) {
+		a.outOfScope(w, r, p, "action.reconcile", "action", cur.ID, "the action target is outside the caller's scope")
+		return
+	}
+	rec, err := recovery.Reconcile(r.Context(), p.Tenant, cur.ID)
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -1032,7 +1062,12 @@ func (a *API) reconcile(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) resolve(w http.ResponseWriter, r *http.Request) {
 	p, ok := principal(w, r)
-	if !ok || !a.actionsEnabled(w) {
+	if !ok {
+		return
+	}
+	recovery := a.actionRecovery()
+	if recovery == nil {
+		writeErr(w, http.StatusServiceUnavailable, "disabled", "action recovery is unavailable")
 		return
 	}
 	var req struct {
@@ -1051,11 +1086,11 @@ func (a *API) resolve(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	if !p.AllowsResource(cur.TargetRef) {
+	if !p.AllowsResource(cur.TargetRef) || !p.AllowsResource(cur.LockKey()) {
 		a.outOfScope(w, r, p, "action.resolve", "action", cur.ID, "the action target is outside the caller's scope")
 		return
 	}
-	rec, err := a.Actions.Resolve(r.Context(), p.Tenant, cur.ID, p.Subject, *req.Applied, cpkit.Truncate(req.Comment, 1000))
+	rec, err := recovery.Resolve(r.Context(), p.Tenant, cur.ID, p.Subject, *req.Applied, cpkit.Truncate(req.Comment, 1000))
 	if err == nil {
 		a.audit(r.Context(), p, "action.resolve", "action", rec.ID, "applied", map[string]any{"applied": *req.Applied,
 			"state": rec.State})

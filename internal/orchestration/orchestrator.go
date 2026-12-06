@@ -1285,14 +1285,15 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 			// The runtime recorded the new state (rejected / expired);
 			// re-read it.
 			return step{again: true, m: work.Mutation{}}, nil
-		case err != nil && res.State == "":
+		case err != nil:
 			return step{}, err
 		}
 		d.o.Metrics.action(string(res.State))
 		return step{again: true, m: work.Mutation{Events: []work.NewEvent{{Type: "work.action_executed",
 			Payload: map[string]any{"action_id": res.ID, "state": res.State, "error": res.LastError}}}}}, nil
 	case action.StateDispatched:
-		if rec.DispatchedAt != nil && now.Sub(*rec.DispatchedAt) > 2*time.Minute {
+		reconcileAfter := rec.ReconcileAfter()
+		if !now.Before(reconcileAfter) {
 			release, ok := d.o.Pools.actionSlot(w.TenantID)
 			if !ok {
 				return d.queued("actions", "queued: production action pool is full", 5*time.Second)
@@ -1305,6 +1306,9 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 			return step{again: true}, nil
 		}
 		wake := now.Add(15 * time.Second)
+		if reconcileAfter.Before(wake) {
+			wake = reconcileAfter
+		}
 		return step{m: work.Mutation{StageState: mustJSON(st)}, wake: &wake}, nil
 	case action.StateApplied, action.StateVerifying:
 		timeout := spec.EffectTimeout.D()

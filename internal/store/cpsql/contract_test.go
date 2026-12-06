@@ -538,7 +538,7 @@ func TestActionStore(t *testing.T) {
 		if _, err := s.UpdateAction(ctx, upd, upd.Version); err != nil {
 			t.Fatal(err)
 		}
-		stale, err := s.ListStaleDispatched(ctx, t0.Add(time.Minute), 10)
+		stale, err := s.ListActionRecovery(ctx, t0.Add(time.Minute), 10)
 		if err != nil || !containsAction(stale, p.ID) {
 			t.Fatalf("stale dispatched: %v", err)
 		}

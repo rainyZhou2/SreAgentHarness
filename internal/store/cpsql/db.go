@@ -49,8 +49,9 @@ type Store struct {
 	// serialization failure, lock timeout).
 	TxRetries int
 	// Fairness orders Works at claim time (aging, tenant fairness).
-	Fairness Fairness
-	ownsDB   bool
+	Fairness                   Fairness
+	RequireActionAuthorization bool
+	ownsDB                     bool
 }
 
 // OpenPostgres wraps an existing pool. The schema comes from the versioned

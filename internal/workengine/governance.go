@@ -16,15 +16,16 @@ import (
 // Deployment describes the process for the governance gate (the parts the
 // engine cannot see for itself).
 type Deployment struct {
-	Tier           governance.Tier
-	ReleaseVersion string
-	BuildSHA       string
-	StoreKind      string // postgres | sqlite
-	AuthMode       string // dev | token | oidc
-	ArtifactStore  string
-	PolicyCustom   bool
-	PolicyVersion  string
-	AuditSink      bool
+	Tier             governance.Tier
+	ReleaseVersion   string
+	BuildSHA         string
+	StoreKind        string // postgres | sqlite
+	AuthMode         string // dev | token | oidc
+	ArtifactStore    string
+	PolicyCustom     bool
+	PolicyVersion    string
+	AuditSink        bool
+	SecurityEnforced bool
 	// ConfigDigest identifies the effective configuration.
 	ConfigDigest string
 }
@@ -51,7 +52,8 @@ func GateInput(d Deployment, f Flags, schema string, capabilities []string, acti
 	sources []governance.SourceStatus, now time.Time) governance.Input {
 	in := governance.Input{Tier: d.Tier, Flags: govFlags(f), ReleaseVersion: d.ReleaseVersion, BuildSHA: d.BuildSHA, SchemaVersion: schema,
 		ExpectedSchema: ExpectedSchema(), Store: d.StoreKind, AuthMode: d.AuthMode, ArtifactStore: d.ArtifactStore,
-		PolicyVersion: d.PolicyVersion, PolicyCustom: d.PolicyCustom, AuditSink: d.AuditSink, Capabilities: capabilities,
+		PolicyVersion: d.PolicyVersion, PolicyCustom: d.PolicyCustom, AuditSink: d.AuditSink,
+		SecurityEnforced: d.SecurityEnforced, Capabilities: capabilities,
 		MetricSources: metricSources, DataSources: sources, ConfigDigest: d.ConfigDigest, Now: now}
 	in.PolicyDigest = governance.Digest(struct {
 		Version string
@@ -110,6 +112,8 @@ func (e *Engine) Attestation(ctx context.Context) governance.Attestation {
 	if e.schema != nil {
 		if v, err := e.schema(ctx); err == nil {
 			schema = v
+		} else {
+			schema = ""
 		}
 	}
 	in := GateInput(e.deployment, e.requested, schema, e.capabilities, e.actionDescs, e.metricNames,

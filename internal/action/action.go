@@ -146,8 +146,10 @@ type PreflightResult struct {
 // InspectResult is a read-only reconciliation of an uncertain effect.
 type InspectResult struct {
 	// Applied is nil when the executor cannot tell.
-	Applied *bool           `json:"applied,omitempty"`
-	Detail  json.RawMessage `json:"detail,omitempty"`
+	Applied *bool `json:"applied,omitempty"`
+	// Ready is false if an applied mutation is waiting for provider convergence.
+	Ready  *bool           `json:"ready,omitempty"`
+	Detail json.RawMessage `json:"detail,omitempty"`
 }
 
 // Executor errors.
@@ -155,12 +157,14 @@ var (
 	// ErrNotApplied wraps executor errors that prove nothing was changed
 	// (validation, 4xx before any write). Every other error is unknown.
 	ErrNotApplied = errors.New("action was not applied")
+	// ErrSimulated reports successful provider validation without applying a mutation.
+	ErrSimulated = errors.New("action was simulated by the provider")
 	// ErrUnsupported: the executor cannot inspect or compensate.
 	ErrUnsupported = errors.New("operation not supported by this action")
 )
 
-// Executor implements one action. Execute is called only by the runtime,
-// after the gate and the ledger; Preflight and Inspect must be read-only.
+// Executor implements one action. Preflight and Inspect must be read-only.
+// Execute returns ErrSimulated for successful provider dry-run validation.
 type Executor interface {
 	Descriptor() Descriptor
 	Preflight(ctx context.Context, p Plan) (PreflightResult, error)
@@ -290,32 +294,32 @@ type Approval struct {
 // Record is the persisted action (the Work-level effect ledger entry).
 type Record struct {
 	Plan
-	State          State               `json:"state"`
-	Version        int64               `json:"version"`
-	Preflight      *PreflightResult    `json:"preflight,omitempty"`
-	ApprovalLog    []Approval          `json:"approvals,omitempty"`
-	Result         json.RawMessage     `json:"result,omitempty"`
-	Inspect        *InspectResult      `json:"inspect,omitempty"`
-	EffectEval     *outcome.Evaluation `json:"effect_evaluation,omitempty"`
-	LastError      string              `json:"last_error,omitempty"`
-	Reason         string              `json:"reason,omitempty"`
-	DispatchedAt   *time.Time          `json:"dispatched_at,omitempty"`
-	UpdatedAt      time.Time           `json:"updated_at"`
-	CompensationID string              `json:"compensation_id,omitempty"`
+	State            State               `json:"state"`
+	Version          int64               `json:"version"`
+	Preflight        *PreflightResult    `json:"preflight,omitempty"`
+	ApprovalLog      []Approval          `json:"approvals,omitempty"`
+	Result           json.RawMessage     `json:"result,omitempty"`
+	Inspect          *InspectResult      `json:"inspect,omitempty"`
+	EffectEval       *outcome.Evaluation `json:"effect_evaluation,omitempty"`
+	LastError        string              `json:"last_error,omitempty"`
+	Reason           string              `json:"reason,omitempty"`
+	DispatchedAt     *time.Time          `json:"dispatched_at,omitempty"`
+	DispatchDeadline *time.Time          `json:"dispatch_deadline,omitempty"`
+	UpdatedAt        time.Time           `json:"updated_at"`
+	CompensationID   string              `json:"compensation_id,omitempty"`
 	// BreakGlass is set when the action was released by an emergency
 	// approval instead of the regular approval quorum.
 	BreakGlass *BreakGlassGrant `json:"break_glass,omitempty"`
-	// MayHaveDispatched is true once DISPATCHED was committed: the external
-	// call may have reached the downstream even if no result was recorded.
+	// MayHaveDispatched records whether a production effect may have reached the provider.
 	MayHaveDispatched bool `json:"may_have_dispatched"`
 	// LockRef is the canonical ref the target lock was taken on (the
 	// resolved identity; empty: TargetRef).
-	LockRef string `json:"lock_ref,omitempty"`
+	LockRef            string `json:"lock_ref,omitempty"`
+	SecurityDecisionID string `json:"security_decision_id,omitempty"`
 	// DispatchClass says what is known about the external call (§7.3):
-	// definitely_not_sent | possibly_dispatched | confirmed_applied.
+	// definitely_not_sent | possibly_dispatched | confirmed_applied | simulated.
 	DispatchClass string `json:"dispatch_class,omitempty"`
-	// DryRun marks a plan that passed every dispatch check at a rollout
-	// stage where dispatch is simulated; nothing was sent.
+	// DryRun marks a simulated rollout dispatch or provider validation.
 	DryRun bool `json:"dry_run,omitempty"`
 }
 
@@ -324,6 +328,7 @@ const (
 	DefinitelyNotSent  = "definitely_not_sent"
 	PossiblyDispatched = "possibly_dispatched"
 	ConfirmedApplied   = "confirmed_applied"
+	Simulated          = "simulated"
 )
 
 // LockKey is the ref the action's target lock is held on.
@@ -332,6 +337,17 @@ func (r Record) LockKey() string {
 		return r.LockRef
 	}
 	return r.TargetRef
+}
+
+// ReconcileAfter is the earliest time a dispatch without a result can be recovered.
+func (r Record) ReconcileAfter() time.Time {
+	if r.DispatchDeadline != nil {
+		return *r.DispatchDeadline
+	}
+	if r.DispatchedAt != nil {
+		return r.DispatchedAt.Add(5 * time.Minute)
+	}
+	return r.UpdatedAt.Add(5 * time.Minute)
 }
 
 // ContractHash identifies the parts of a descriptor a plan depends on. An
@@ -368,9 +384,9 @@ type Store interface {
 	// UpdateAction writes r if the stored version is expectedVersion and
 	// returns it with the bumped version.
 	UpdateAction(ctx context.Context, r Record, expectedVersion int64) (Record, error)
-	// ListStaleDispatched returns DISPATCHED actions older than before
+	// ListActionRecovery returns unsettled dispatches and orphaned effects older than before
 	// (crashed between dispatch and result).
-	ListStaleDispatched(ctx context.Context, before time.Time, limit int) ([]Record, error)
+	ListActionRecovery(ctx context.Context, before time.Time, limit int) ([]Record, error)
 	// LockTarget takes the per-resource lock for actionID until the given
 	// time (re-entrant for the same action); false when another unexpired
 	// action holds it.
