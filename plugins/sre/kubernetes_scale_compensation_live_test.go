@@ -29,9 +29,10 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 	if image == "" {
 		image = kubeAcceptanceImage
 	}
-	for _, scenario := range []string{"restore", "controller-convergence", "lost-reply", "replicas-changed", "recreated", "concurrent-write"} {
+	for _, scenario := range []string{"restore", "controller-convergence", "lost-reply", "legacy-inspection", "replicas-changed", "recreated", "concurrent-write"} {
 		t.Run(scenario, func(t *testing.T) {
 			scheduled := scenario == "controller-convergence"
+			lostReply := scenario == "lost-reply" || scenario == "legacy-inspection"
 			if scheduled && !observeController {
 				t.Skip("compensation convergence requires Pod scheduling")
 			}
@@ -77,7 +78,7 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 					}
 				}
 				resp, err := transport.RoundTrip(r)
-				if scenario == "lost-reply" && writes == 1 && err == nil && resp.StatusCode == http.StatusOK {
+				if lostReply && writes == 1 && err == nil && resp.StatusCode == http.StatusOK {
 					_ = resp.Body.Close()
 					return nil, io.ErrUnexpectedEOF
 				}
@@ -98,13 +99,16 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 			}
 			record := action.Record{Plan: forward, DispatchClass: action.ConfirmedApplied}
 			record.Result, err = ex.Execute(ctx, forward, forward.EffectKey)
-			if scenario == "lost-reply" {
+			if lostReply {
 				if !errors.Is(err, io.ErrUnexpectedEOF) {
 					t.Fatalf("expected lost response, got %v", err)
 				}
 				inspection, err := ex.Inspect(ctx, forward)
 				if err != nil || inspection.Applied == nil || !*inspection.Applied {
 					t.Fatalf("inspect: %+v %v", inspection, err)
+				}
+				if scenario == "legacy-inspection" {
+					inspection.Detail = nil
 				}
 				record.Inspect = &inspection
 			} else if err != nil {
@@ -115,6 +119,13 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 				assertReplicaConvergence(t, ctx, kube.k, namespace, name, forward.TargetUID, 5)
 			} else if deployment.Status.ObservedGeneration != 0 {
 				waitForDeploymentObserved(t, ctx, kube.k, namespace, name, true, false)
+			}
+			if scenario == "legacy-inspection" {
+				unpinned := record
+				unpinned.TargetVersion = ""
+				if _, err := ex.PlanCompensation(ctx, unpinned); !errors.Is(err, action.ErrPrecondition) {
+					t.Fatalf("compensation accepted a legacy inspection without a pinned Deployment generation: %v", err)
+				}
 			}
 			restore, err := ex.PlanCompensation(ctx, record)
 			if err != nil || string(restore.Args) != `{"replicas":3}` {
@@ -139,7 +150,7 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 				want = 4
 			}
 			_, err = ex.Execute(ctx, compensation, compensation.EffectKey)
-			restored := scenario == "restore" || scheduled || scenario == "lost-reply"
+			restored := scenario == "restore" || scheduled || lostReply
 			if restored {
 				if err != nil {
 					t.Fatal(err)

@@ -63,7 +63,8 @@ func (s *Store) wakeCompensation(ctx context.Context, tx *sql.Tx, w work.Work, n
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET status=?, wake_at=?, last_event_seq=?, version=version+1, updated_at=?
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET status=?, wake_at=?, lease_owner=NULL, lease_until=NULL,
+		last_event_seq=?, version=version+1, updated_at=?
 		WHERE tenant_id=? AND id=?`), string(work.StatusActive), s.t(now), w.LastSeq, s.t(now), w.TenantID, w.ID); err != nil {
 		return err
 	}
