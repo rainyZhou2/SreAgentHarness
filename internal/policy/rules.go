@@ -89,6 +89,10 @@ type ActionCounter interface {
 	CountActions(ctx context.Context, tenantID, tool, target string, since time.Time) (int, error)
 }
 
+type WorkActionCounter interface {
+	CountWorkActions(ctx context.Context, tenantID, name, target, excluding string, since time.Time) (int, error)
+}
+
 // RuleEngine is the rule-based Gate.
 type RuleEngine struct {
 	Base         Engine
@@ -336,7 +340,18 @@ func (e RuleEngine) matches(ctx context.Context, m Match, req Request, desc tool
 		if rt.Per == "target" {
 			scope = target
 		}
-		n, err := e.Counter.CountActions(ctx, req.TenantID, desc.Name, scope, now.Add(-time.Duration(rt.Window)))
+		since := now.Add(-time.Duration(rt.Window))
+		var n int
+		var err error
+		if name, isAction := strings.CutPrefix(desc.Name, "action:"); isAction && desc.Source == "action" {
+			counter, ok := e.Counter.(WorkActionCounter)
+			if !ok {
+				return true, "action history unavailable; rate rule applied"
+			}
+			n, err = counter.CountWorkActions(ctx, req.TenantID, name, scope, req.ActionID, since)
+		} else {
+			n, err = e.Counter.CountActions(ctx, req.TenantID, desc.Name, scope, since)
+		}
 		if err != nil {
 			return true, "action history unavailable; rate rule applied"
 		}

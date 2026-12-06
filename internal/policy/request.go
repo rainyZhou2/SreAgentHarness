@@ -14,6 +14,7 @@ import (
 type Request struct {
 	TenantID string
 	RunID    string
+	ActionID string
 	// Tool is the effective descriptor (profile risk overrides applied); nil
 	// for an unregistered tool.
 	Tool   *tools.Descriptor

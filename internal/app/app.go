@@ -36,6 +36,7 @@ import (
 	"go-sre-harness/internal/eventsink"
 	"go-sre-harness/internal/extensions"
 	gw "go-sre-harness/internal/gateway"
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/graph"
 	"go-sre-harness/internal/kernel"
 	"go-sre-harness/internal/obs"
@@ -638,6 +639,7 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		hostname, _ := os.Hostname()
 		a.worker = kernel.NewWorker(kernel.Config{
 			ID:                  e.str("HARNESS_WORKER_ID", fmt.Sprintf("%s-%d", hostname, os.Getpid())),
+			ActionOnlyWrites:    workengine.FlagsFromEnv(e).Tier == governance.TierProduction,
 			LeaseTTL:            e.dur("HARNESS_LEASE_TTL", 45*time.Second),
 			StepTimeout:         e.dur("HARNESS_STEP_TIMEOUT", 2*time.Minute),
 			CommitRetryBudget:   e.dur("HARNESS_COMMIT_RETRY_BUDGET", 0),
@@ -765,7 +767,7 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		srv := &api.Server{Store: store, Artifacts: h.Artifacts, DefaultProfile: h.Settings.DefaultProfile,
 			DefaultVersion: h.Settings.DefaultProfileVersion, AutoProfileID: autoProfileID,
 			AutoProfileVersion: autoProfileVersion, Log: log, Tools: h.Tools, Policy: h.Policy, Rules: rules.Rules,
-			ResolveProfile: h.Eval.ResolveProfile}
+			ResolveProfile: h.Eval.ResolveProfile, Audit: store}
 		if err := a.buildWork(ctx, pool, srv, specs); err != nil {
 			return nil, err
 		}
@@ -913,10 +915,15 @@ func (a *App) buildWork(ctx context.Context, pool *pgxpool.Pool, srv *api.Server
 	if err != nil {
 		return err
 	}
-	eng, err := workengine.New(workengine.Options{Store: cpsql.OpenPostgres(pool), Server: srv, Policy: a.Host.Policy,
+	deployment := deploymentOf(a.Config, a.env, srv.Audit != nil)
+	var actionSecurity security.Authorizer
+	if deployment.SecurityEnforced {
+		actionSecurity = a.Host.Security
+	}
+	eng, err := workengine.New(workengine.Options{Store: cpsql.OpenPostgres(pool), Server: srv, Policy: a.Host.Policy, ActionSecurity: actionSecurity,
 		Extensions: exts, Config: a.Config.Work, Flags: flags, Metrics: a.metrics.Reg, Log: a.log,
 		Owner: workengine.Owner(a.Mode), Embedder: a.Host.Embedder, WorkBroker: workBroker,
-		Deployment: deploymentOf(a.Config, a.env, srv.Audit != nil), Capabilities: capabilityNames(a.Config),
+		Deployment: deployment, Capabilities: capabilityNames(a.Config),
 		Schema: func(ctx context.Context) (string, error) {
 			var v string
 			err := pool.QueryRow(ctx, `SELECT coalesce(max(version), '') FROM schema_migrations`).Scan(&v)

@@ -25,6 +25,31 @@ func (f *fakeCounter) CountActions(_ context.Context, _, _, target string, since
 	return f.n, f.err
 }
 
+type workRateCounter struct {
+	fakeCounter
+	name, excluding string
+}
+
+func (c *workRateCounter) CountWorkActions(_ context.Context, _, name, target, excluding string, since time.Time) (int, error) {
+	c.name, c.target, c.excluding, c.since = name, target, excluding, since
+	return c.n, c.err
+}
+
+func TestWorkActionRateUsesWorkLedger(t *testing.T) {
+	raw := `{"rules":[{"name":"burst","match":{"tools":["action:deployment.scale"],"rate":{"window":"10m","over":1,"per":"target"}},"effect":"deny"}]}`
+	counter := &workRateCounter{fakeCounter: fakeCounter{n: 1}}
+	engine := mustEngine(t, raw, counter)
+	tool := desc("action:deployment.scale", domain.RiskR2)
+	tool.Source = "action"
+	req := Request{TenantID: "t1", ActionID: "existing-action", Tool: tool, Target: "deployment://prod/checkout"}
+	if decision := engine.EvaluateRequest(context.Background(), req); decision.Verdict != Deny {
+		t.Fatalf("rate verdict: %+v", decision)
+	}
+	if counter.calls != 0 || counter.name != "deployment.scale" || counter.target != req.Target || counter.excluding != req.ActionID {
+		t.Fatalf("counter used the wrong ledger or filter: %+v", counter)
+	}
+}
+
 func mustEngine(t *testing.T, raw string, c ActionCounter) RuleEngine {
 	t.Helper()
 	var cfg RuleConfig

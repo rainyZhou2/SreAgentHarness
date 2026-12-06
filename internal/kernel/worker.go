@@ -97,6 +97,7 @@ type Config struct {
 	MaxLocalSteps     int // steps executed back-to-back for one wake-up before yielding
 	MaxReasonInflight int // resource-class pools (§37.3)
 	MaxToolInflight   int
+	ActionOnlyWrites  bool
 	// CompactEvery inserts a compact step once this many tool observations
 	// accumulated since the last compaction (0 = default 6, <0 = never).
 	CompactEvery int
@@ -1066,6 +1067,9 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	// The model cannot influence the risk class; the profile can only tighten.
 	pd, desc := rules.DecideCall(ctx, w.policy, profile.Call{TenantID: lease.TenantID, RunID: lease.RunID,
 		Name: call.Name, Args: call.Args}, reg)
+	if w.cfg.ActionOnlyWrites && desc != nil && desc.Risk.HasSideEffects() {
+		pd.Verdict, pd.Reason = policy.Deny, "production writes require a Work action"
+	}
 	if call.Name == verify.ReviewToolName || call.Name == BatchToolName {
 		pd, desc = policy.Decision{Verdict: policy.Deny, Reason: "kernel-owned tool"}, nil
 	}
@@ -1385,6 +1389,9 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 		}
 	}
 	desc := rules.Effective(tool.Descriptor())
+	if w.cfg.ActionOnlyWrites && desc.Risk.HasSideEffects() {
+		return domain.StepSuccess{}, fmt.Errorf("production writes require a Work action for tool %q: %w", call.Name, domain.ErrNotDispatched)
+	}
 	if lease.WorkOwned && desc.Risk.HasSideEffects() {
 		return domain.StepSuccess{}, fmt.Errorf("work-owned run must use the Action runtime for tool %q: %w", call.Name, domain.ErrNotDispatched)
 	}

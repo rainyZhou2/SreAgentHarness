@@ -105,14 +105,15 @@ type Input struct {
 	ArtifactStore  string // fs | memory | s3
 	// PolicyVersion and PolicyCustom describe the policy gate: Custom is
 	// false for the built-in default.
-	PolicyVersion string
-	PolicyCustom  bool
-	PolicyDigest  string
-	AuditSink     bool
-	Capabilities  []string
-	Actions       []ActionInfo
-	MetricSources []string
-	DataSources   []SourceStatus
+	PolicyVersion    string
+	PolicyCustom     bool
+	PolicyDigest     string
+	AuditSink        bool
+	SecurityEnforced bool
+	Capabilities     []string
+	Actions          []ActionInfo
+	MetricSources    []string
+	DataSources      []SourceStatus
 	// ConfigDigest identifies the effective configuration (no secrets).
 	ConfigDigest string
 	Now          time.Time
@@ -233,7 +234,7 @@ func Evaluate(in Input) Attestation {
 		check("auth.not_dev", in.AuthMode != "dev" && in.AuthMode != "", "start",
 			"development authentication trusts caller-supplied tenant headers", "configure token or OIDC authentication")
 		check("templates.no_inline", !f.InlineTemplates || !prod, "start",
-			"inline Work templates let API callers define their own stages", "unset HARNESS_WORK_INLINE_TEMPLATES in production")
+			"inline Work templates let API callers define their own stages", "set HARNESS_WORK_INLINE_TEMPLATES=false in production")
 	}
 	if prod {
 		check("artifact.durable", in.ArtifactStore != "memory" && in.ArtifactStore != "", "start",
@@ -284,6 +285,8 @@ func Evaluate(in Input) Attestation {
 		check("action.distinct_approver", f.RequireDistinctApprover || !prod, block,
 			"a Work owner may approve their own action", "set HARNESS_REQUIRE_DISTINCT_APPROVER=true")
 		if !f.ActionDryRun {
+			check("action.security_enforced", !prod || in.SecurityEnforced, block,
+				"production action dispatch requires enforced authorization", "set HARNESS_SECURITY_MODE=enforce")
 			check("action.allowlist", len(f.ActionAllowlist) > 0 && len(f.ActionScope) > 0 || !prod, block,
 				"every registered action may be dispatched on every resource",
 				"set HARNESS_ACTION_ALLOWLIST and HARNESS_ACTION_SCOPE to the piloted actions and resources")

@@ -2,6 +2,7 @@ package workengine
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,26 @@ import (
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/store/cpsql"
 )
+
+func TestEngineRefusesUnreadableAppliedSchema(t *testing.T) {
+	dir := t.TempDir()
+	store, err := cpsql.OpenSQLite(filepath.Join(dir, "cp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	kernelStore, err := localstore.Open(filepath.Join(dir, "kernel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kernelStore.Close()
+	unavailable := errors.New("schema query failed")
+	_, err = New(Options{Store: store, Server: &api.Server{Store: kernelStore}, Flags: Flags{Engine: true},
+		Schema: func(context.Context) (string, error) { return "", unavailable }})
+	if !errors.Is(err, unavailable) {
+		t.Fatalf("expected startup to fail closed on schema read errors, got %v", err)
+	}
+}
 
 type recoveryExtension struct {
 	source string

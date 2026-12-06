@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -232,12 +233,13 @@ func TestBuildEnforcesDomainLimits(t *testing.T) {
 // ---------------- Kubernetes ----------------
 
 type fakeKube struct {
-	mu      sync.Mutex
-	image   string
-	anno    map[string]string
-	gen     int64
-	patches []string
-	queries []string
+	mu       sync.Mutex
+	image    string
+	anno     map[string]string
+	gen      int64
+	replicas int
+	patches  []string
+	queries  []string
 }
 
 func (k *fakeKube) handler(w http.ResponseWriter, r *http.Request) {
@@ -245,22 +247,26 @@ func (k *fakeKube) handler(w http.ResponseWriter, r *http.Request) {
 	defer k.mu.Unlock()
 	list := func(items ...any) { writeJSON(w, map[string]any{"items": items, "metadata": map[string]string{}}) }
 	dep := func() map[string]any {
+		replicas := k.replicas
+		if replicas == 0 {
+			replicas = 3
+		}
 		return map[string]any{"metadata": map[string]any{"name": "checkout", "namespace": "prod", "generation": k.gen,
-			"annotations": k.anno},
-			"spec": map[string]any{"replicas": 3, "template": map[string]any{"metadata": map[string]any{"labels": map[string]string{"app": "checkout"}},
+			"annotations": k.anno, "uid": "checkout-uid", "resourceVersion": strconv.FormatInt(k.gen, 10)},
+			"spec": map[string]any{"replicas": replicas, "template": map[string]any{"metadata": map[string]any{"labels": map[string]string{"app": "checkout"}},
 				"spec": map[string]any{"containers": []map[string]string{{"name": "app", "image": k.image}}}}},
 			"status": map[string]any{"readyReplicas": 3, "observedGeneration": k.gen}}
 	}
 	switch {
 	case r.URL.Path == "/api/v1/nodes":
-		list(map[string]any{"metadata": map[string]any{"name": "gpu-node-1"}, "status": map[string]any{
+		list(map[string]any{"metadata": map[string]any{"name": "gpu-node-1", "uid": "gpu-node-uid"}, "status": map[string]any{
 			"conditions": []map[string]any{{"type": "Ready", "status": "True", "lastTransitionTime": "2026-11-01T00:00:00Z"}}}})
 	case r.URL.Path == "/apis/apps/v1/namespaces/prod/deployments":
 		list(dep())
 	case r.URL.Path == "/apis/apps/v1/namespaces/prod/replicasets":
 		rs := func(name, rev, img string) any {
 			return map[string]any{"metadata": map[string]any{"name": name, "annotations": map[string]string{revisionAnno: rev},
-				"ownerReferences": []map[string]any{{"kind": "Deployment", "name": "checkout", "controller": true}}},
+				"ownerReferences": []map[string]any{{"kind": "Deployment", "name": "checkout", "uid": "checkout-uid", "controller": true}}},
 				"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []map[string]string{{"name": "app", "image": img}}}}}}
 		}
 		list(rs("checkout-v1", "1", "checkout:v1"), rs("checkout-v2", "2", "checkout:v2"))
@@ -275,25 +281,24 @@ func (k *fakeKube) handler(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		k.patches = append(k.patches, string(b))
 		k.queries = append(k.queries, r.URL.RawQuery)
-		var p struct {
-			Metadata struct {
-				Annotations map[string]string `json:"annotations"`
-			} `json:"metadata"`
-			Spec struct {
-				Template struct {
-					Spec struct {
-						Containers []container `json:"containers"`
-					} `json:"spec"`
-				} `json:"template"`
-			} `json:"spec"`
+		var p []patchOperation
+		if err := json.Unmarshal(b, &p); err != nil || len(p) != 4 || p[0].Op != "test" || p[0].Path != "/metadata/uid" ||
+			p[0].Value != "checkout-uid" || p[1].Op != "test" || p[1].Path != "/metadata/resourceVersion" ||
+			p[1].Value != strconv.FormatInt(k.gen, 10) || p[2].Path != "/metadata/annotations/sre-harness.io~1effect-key" {
+			http.Error(w, "invalid or stale deployment patch", http.StatusUnprocessableEntity)
+			return
 		}
-		_ = json.Unmarshal(b, &p)
-		for key, v := range p.Metadata.Annotations {
-			k.anno[key] = v
+		switch p[3].Path {
+		case "/spec/template/spec/containers/0/image":
+			k.image, _ = p[3].Value.(string)
+		case "/spec/replicas":
+			value, _ := p[3].Value.(float64)
+			k.replicas = int(value)
+		default:
+			http.Error(w, "unexpected deployment patch", http.StatusUnprocessableEntity)
+			return
 		}
-		if len(p.Spec.Template.Spec.Containers) > 0 {
-			k.image = p.Spec.Template.Spec.Containers[0].Image
-		}
+		k.anno[effectKeyAnno], _ = p[2].Value.(string)
 		k.gen++
 		writeJSON(w, dep())
 	default:
@@ -311,8 +316,17 @@ func TestKubernetesTopologyAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := &recorder{}
-	if err := set.CollectOnce(ctx, rec.env(), "kubernetes", "topology"); err != nil {
+	env := rec.env()
+	identities := map[string]string{}
+	env.UpsertEntity = func(_ context.Context, e world.Entity) error {
+		identities[e.Ref] = e.Attributes[action.AttrUID]
+		return nil
+	}
+	if err := set.CollectOnce(ctx, env, "kubernetes", "topology"); err != nil {
 		t.Fatal(err)
+	}
+	if identities["deployment://prod/checkout"] != "checkout-uid" || identities["node://gpu-node-1"] != "gpu-node-uid" {
+		t.Fatalf("topology did not publish provider identities: %v", identities)
 	}
 	if f, ok := rec.fact("pod://prod/checkout-v2-abc", "restarts"); !ok || f.Value != "2" || f.TenantID != "acme" || f.Source != "kubernetes" {
 		t.Fatalf("pod fact: %+v %v", f, ok)
@@ -528,7 +542,7 @@ func TestGitOpsRevertAndArgoEvents(t *testing.T) {
 
 func TestTrafficShift(t *testing.T) {
 	var mu sync.Mutex
-	vs := map[string]any{"metadata": map[string]any{"name": "llama", "namespace": "prod", "generation": 3, "resourceVersion": "100"},
+	vs := map[string]any{"metadata": map[string]any{"name": "llama", "namespace": "prod", "generation": 3, "resourceVersion": "100", "uid": "live-route"},
 		"spec": map[string]any{"hosts": []string{"llama"}, "http": []any{map[string]any{"name": "primary", "route": []any{
 			map[string]any{"destination": map[string]any{"host": "llama", "subset": "stable"}, "weight": 90},
 			map[string]any{"destination": map[string]any{"host": "llama", "subset": "canary"}, "weight": 10}}}}}}
@@ -565,6 +579,11 @@ func TestTrafficShift(t *testing.T) {
 		}
 	}
 	p := plan("traffic.shift", target, map[string]any{"weights": map[string]int{"stable": 100, "canary": 0}})
+	p.TargetUID = "previous-route"
+	if _, err := a.Execute(ctx, p, "effect-t"); !errors.Is(err, action.ErrNotApplied) || puts != 0 {
+		t.Fatalf("recreated route: puts=%d err=%v", puts, err)
+	}
+	p.TargetUID = "live-route"
 	pf, err := a.Preflight(ctx, p)
 	if err != nil || !pf.Allowed || pf.TargetVersion != "3" {
 		t.Fatalf("preflight: %+v %v", pf, err)
@@ -984,6 +1003,11 @@ func TestTrainingFailureAndSuspend(t *testing.T) {
 		t.Fatalf("risk %s", a.Descriptor().Risk)
 	}
 	p := plan("training.suspend", "trainingjob://ml/pretrain", map[string]bool{"suspend": true})
+	p.TargetUID = "uid-old-job"
+	if _, err := a.Execute(ctx, p, "effect-s"); !errors.Is(err, action.ErrNotApplied) || suspended {
+		t.Fatalf("recreated job: suspended=%v err=%v", suspended, err)
+	}
+	p.TargetUID = "uid-pretrain"
 	if pf, err := a.Preflight(ctx, p); err != nil || !pf.Allowed {
 		t.Fatalf("preflight: %+v %v", pf, err)
 	}

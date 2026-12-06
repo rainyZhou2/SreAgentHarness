@@ -41,6 +41,7 @@ import (
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/provenance"
+	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/trigger"
 	"go-sre-harness/internal/work"
@@ -146,8 +147,8 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 	}
 	f := Flags{Engine: b("HARNESS_WORK_ENGINE_ENABLED", true), Shadow: b("HARNESS_EVENT_SHADOW_MODE", false),
 		Actions: actionEnabled(getenv), RequireDistinctApprover: b("HARNESS_REQUIRE_DISTINCT_APPROVER", true),
-		RequireKnownTarget: b("HARNESS_ACTION_REQUIRE_KNOWN_TARGET", true), InlineTemplates: b("HARNESS_WORK_INLINE_TEMPLATES", true),
-		ApprovalTTL: 30 * time.Minute, EvidencePlanning: b("HARNESS_EVIDENCE_PLANNING", true)}
+		RequireKnownTarget: b("HARNESS_ACTION_REQUIRE_KNOWN_TARGET", true),
+		ApprovalTTL:        30 * time.Minute, EvidencePlanning: b("HARNESS_EVIDENCE_PLANNING", true)}
 	if d, err := time.ParseDuration(getenv("HARNESS_ACTION_APPROVAL_TTL")); err == nil && d > 0 {
 		f.ApprovalTTL = d
 	}
@@ -158,6 +159,10 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 	} else {
 		f.Tier = governance.TierProduction
 	}
+	if strings.EqualFold(strings.TrimSpace(getenv("HARNESS_ENVIRONMENT")), string(governance.TierProduction)) {
+		f.Tier = governance.TierProduction
+	}
+	f.InlineTemplates = b("HARNESS_WORK_INLINE_TEMPLATES", f.Tier != governance.TierProduction)
 	f.ActionDryRun = b("HARNESS_ACTION_DRY_RUN", false)
 	f.ActionAllowlist, f.ActionScope = csv(getenv("HARNESS_ACTION_ALLOWLIST")), csv(getenv("HARNESS_ACTION_SCOPE"))
 	f.Preauthorized = csv(getenv("HARNESS_ACTION_PREAUTHORIZED"))
@@ -178,9 +183,10 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 
 // Options assemble an engine.
 type Options struct {
-	Store  *cpsql.Store
-	Server *api.Server // kernel run API used by run stages
-	Policy policy.Gate // nil = policy.Default()
+	Store          *cpsql.Store
+	Server         *api.Server // kernel run API used by run stages
+	Policy         policy.Gate // nil = policy.Default()
+	ActionSecurity security.Authorizer
 	// Extensions contribute action executors and metric sources.
 	Extensions []plugin.WorkExtension
 	Config     Config
@@ -319,8 +325,10 @@ func New(o Options) (*Engine, error) {
 	requested := o.Flags
 	schema := ExpectedSchema()
 	if o.Schema != nil {
-		if v, err := o.Schema(context.Background()); err == nil {
-			schema = v
+		var err error
+		schema, err = o.Schema(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("read applied Work schema: %w", err)
 		}
 	}
 	names := make([]string, 0, len(metricSources))
@@ -333,6 +341,7 @@ func New(o Options) (*Engine, error) {
 			return nil, err
 		}
 	}
+	o.Deployment.SecurityEnforced = o.Deployment.SecurityEnforced && o.ActionSecurity != nil
 	att := governance.Evaluate(GateInput(o.Deployment, o.Flags, schema, o.Capabilities, reg.Descriptors(), names,
 		sourceStatuses(context.Background(), o.Store, o.Config.Observability), clock.Now()))
 	if !att.OK() {
@@ -358,19 +367,28 @@ func New(o Options) (*Engine, error) {
 		m = orchestration.NewMetrics(o.Metrics, o.Store)
 		m.RegisterPools(o.Metrics, pools)
 	}
-	var rt *action.Runtime
-	if o.Flags.Actions {
+	var rt, recovery *action.Runtime
+	production := o.Deployment.Tier == governance.TierProduction
+	o.Store.RequireActionAuthorization = production
+	if o.Flags.Actions || production {
 		gate := o.Policy
 		if gate == nil {
 			gate = policy.Default()
 		}
-		rt = &action.Runtime{Store: o.Store, Registry: reg, Policy: gate, World: ws, Outcomes: ev, Clock: clock,
+		recovery = &action.Runtime{Store: o.Store, Registry: reg, Policy: gate, World: ws, Outcomes: ev, Clock: clock,
 			Log: log.With("component", "action"), ApprovalTTL: o.Flags.ApprovalTTL,
-			RequireKnownTarget: o.Flags.RequireKnownTarget, RequireDistinctApprover: o.Flags.RequireDistinctApprover,
+			RequireEffectVerification: production,
+			RequireKnownTarget:        o.Flags.RequireKnownTarget, RequireDistinctApprover: o.Flags.RequireDistinctApprover,
 			Effects: o.Store, Identity: action.WorldIdentity{World: ws},
 			Quality: provenance.Quality{Health: o.Store, Authority: authority, Clock: clock},
 			DryRun:  o.Flags.ActionDryRun, Allowed: o.Flags.ActionAllowlist, Scope: o.Flags.ActionScope,
 			Preauthorized: o.Flags.Preauthorized}
+		if production {
+			recovery.Security = o.ActionSecurity
+		}
+		if o.Flags.Actions {
+			rt = recovery
+		}
 	}
 	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, Shadow: o.Flags.Shadow, Clock: clock,
@@ -394,10 +412,13 @@ func New(o Options) (*Engine, error) {
 		requested: requested, schema: o.Schema, capabilities: o.Capabilities, actionDescs: reg.Descriptors(), metricNames: names,
 		Orch: &orchestration.Orchestrator{Store: o.Store, Runs: runs, Actions: rt, Evaluator: ev, Clock: clock, Log: log,
 			Metrics: m, Owner: o.Owner, World: ws, Queues: queues, Pools: pools, Catalog: cat},
-		Reconciler: &orchestration.Reconciler{Store: o.Store, Ingestor: ing, Actions: rt, Clock: clock, Log: log, Metrics: m, Runs: runs, Inventory: runs,
+		Reconciler: &orchestration.Reconciler{Store: o.Store, Ingestor: ing, Actions: recovery, Clock: clock, Log: log, Metrics: m, Runs: runs, Inventory: runs,
 			Retention: inboxRetention(o.Flags)},
 		API: &workapi.API{Store: o.Store, Service: svc, Ingestor: ing, Actions: rt, World: ws, Clock: clock, Log: log,
 			Audit: o.Server.Audit, Sources: sources},
+	}
+	if recovery != nil {
+		e.API.Recovery = recovery
 	}
 	if o.Flags.EvidencePlanning && o.Server.Tools != nil {
 		e.Orch.Checks = KernelChecks{Server: o.Server}
@@ -423,8 +444,8 @@ func New(o Options) (*Engine, error) {
 		ws.Observer = m
 		svc.Metrics = m
 		e.API.Denials = m
-		if rt != nil {
-			rt.Observer = m
+		if recovery != nil {
+			recovery.Observer = m
 		}
 	}
 	log.Info("work engine assembled", "shadow_events", o.Flags.Shadow, "actions", o.Flags.Actions,

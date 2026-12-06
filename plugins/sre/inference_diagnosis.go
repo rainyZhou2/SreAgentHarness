@@ -347,6 +347,9 @@ func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, erro
 	if sp.pool == nil {
 		return sp, capability.NotApplied("%s has no %s pool configured", svc.Ref, a.pool)
 	}
+	if p.TargetUID != "" && p.TargetRef != sp.pool.Ref {
+		return sp, capability.NotApplied("the approved target must be the %s Deployment %s", a.pool, sp.pool.Ref)
+	}
 	var args struct {
 		Replicas *int `json:"replicas"`
 	}
@@ -454,12 +457,16 @@ func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{effectKeyAnno: key}},
-		"spec": map[string]any{"replicas": sp.to}}
-	if err := a.i.k.patch(ctx, "/apis/apps/v1/namespaces/"+sp.ns+"/deployments/"+sp.name, "application/merge-patch+json", patch, nil); err != nil {
-		return nil, capability.ActionError(err)
+	if p.TargetRef == sp.pool.Ref {
+		if err := pinned(p, sp.d); err != nil {
+			return nil, err
+		}
 	}
-	return json.Marshal(map[string]any{"pool": a.pool, "deployment": sp.pool.Ref, "from": sp.cur, "to": sp.to, "dry_run": a.i.k.dryRun})
+	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: sp.to}
+	if err := a.i.k.patchDeployment(ctx, sp.ns, sp.name, sp.d.Metadata, key, patch, nil); err != nil {
+		return nil, err
+	}
+	return a.i.k.actionResult(map[string]any{"pool": a.pool, "deployment": sp.pool.Ref, "from": sp.cur, "to": sp.to})
 }
 
 func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -474,6 +481,9 @@ func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 	if pool == nil {
 		return action.InspectResult{}, action.ErrUnsupported
 	}
+	if p.TargetUID != "" && p.TargetRef != pool.Ref {
+		return action.InspectResult{}, nil
+	}
 	ns, name, err := a.i.k.nsName(pool.Ref, "deployment")
 	if err != nil {
 		return action.InspectResult{}, err
@@ -482,8 +492,7 @@ func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 	if err != nil {
 		return action.InspectResult{}, err
 	}
-	applied := annotated(d.Metadata, p.EffectKey)
-	return action.InspectResult{Applied: &applied}, nil
+	return inspectScale(p, d)
 }
 
 // RegisterActions offers the pool scaling actions when a service has

@@ -192,7 +192,7 @@ func forEachStore(t *testing.T, fn func(t *testing.T, e *env)) {
 }
 
 // work creates a Work the actions belong to.
-func (e *env) work() string {
+func (e *env) work(subjects ...string) string {
 	e.t.Helper()
 	var tpl work.Template
 	for _, x := range work.Builtin() {
@@ -200,8 +200,11 @@ func (e *env) work() string {
 			tpl = x
 		}
 	}
+	if len(subjects) == 0 {
+		subjects = []string{target}
+	}
 	w, _, err := e.store.CreateWork(e.ctx, work.NewWork{TenantID: e.tn, Kind: work.KindIncident, Title: "checkout 5xx",
-		Goal: work.GoalSpec{Intent: "mitigate", SubjectRefs: []string{target}}, Template: tpl,
+		Goal: work.GoalSpec{Intent: "mitigate", SubjectRefs: subjects}, Template: tpl,
 		IdempotencyKey: cpkit.NewID(), Now: e.clock.now(), Subjects: []work.SubjectLink{{Kind: "subject", ID: target}}})
 	if err != nil {
 		e.t.Fatal(err)

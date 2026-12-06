@@ -181,18 +181,15 @@ func (a *trafficShift) plan(ctx context.Context, p action.Plan) (string, string,
 	if err != nil {
 		return ns, name, vs, 0, args, capability.BeforeWrite(err)
 	}
+	if !sameProviderObject(p, vs.meta) || vs.meta.UID == "" || vs.meta.ResourceVersion == "" {
+		return ns, name, vs, 0, args, capability.NotApplied("virtualservice identity or resource version changed or is unavailable")
+	}
 	if p.TargetVersion != "" && p.TargetVersion != strconv.FormatInt(vs.meta.Generation, 10) {
 		return ns, name, vs, 0, args, capability.NotApplied("virtualservice changed: generation %d, plan pinned %s",
 			vs.meta.Generation, p.TargetVersion)
 	}
 	routes, dests := vs.httpRoutes()
-	idx := -1
-	for i, r := range routes {
-		if n, _ := r["name"].(string); n == args.Route || (args.Route == "" && len(routes) == 1) {
-			idx = i
-			break
-		}
-	}
+	idx := routeIndex(routes, args.Route)
 	if idx < 0 {
 		return ns, name, vs, 0, args, capability.NotApplied("route %q not found (or ambiguous: %d routes)", args.Route, len(routes))
 	}
@@ -223,6 +220,22 @@ func (a *trafficShift) plan(ctx context.Context, p action.Plan) (string, string,
 		}
 	}
 	return ns, name, vs, idx, args, nil
+}
+
+func routeIndex(routes []map[string]any, name string) int {
+	if name == "" && len(routes) == 1 {
+		return 0
+	}
+	index := -1
+	for i, r := range routes {
+		if n, _ := r["name"].(string); name != "" && n == name {
+			if index >= 0 {
+				return -1
+			}
+			index = i
+		}
+	}
+	return index
 }
 
 func keys(m map[string]int) []string {
@@ -275,7 +288,7 @@ func (a *trafficShift) Execute(ctx context.Context, p action.Plan, key string) (
 	if err != nil {
 		return nil, capability.ActionError(err)
 	}
-	return json.Marshal(map[string]any{"virtualservice": ns + "/" + name, "weights": args.Weights, "dry_run": a.t.k.dryRun})
+	return a.t.k.actionResult(map[string]any{"virtualservice": ns + "/" + name, "weights": args.Weights})
 }
 
 func (a *trafficShift) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -287,6 +300,26 @@ func (a *trafficShift) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 	if err != nil {
 		return action.InspectResult{}, err
 	}
+	if !sameProviderObject(p, vs.meta) {
+		return action.InspectResult{}, nil
+	}
 	ok := annotated(vs.meta, p.EffectKey)
-	return action.InspectResult{Applied: &ok}, nil
+	result := action.InspectResult{Applied: &ok}
+	if ok {
+		var args shiftArgs
+		if err := parseArgs(p, &args); err != nil {
+			return action.InspectResult{}, err
+		}
+		routes, destinations := vs.httpRoutes()
+		i := routeIndex(routes, args.Route)
+		ready := i >= 0 && len(destinations[i]) == len(args.Weights)
+		if ready {
+			for _, d := range destinations[i] {
+				weight, known := args.Weights[d.key()]
+				ready = ready && known && weight == d.Weight
+			}
+		}
+		result.Ready = &ready
+	}
+	return result, nil
 }

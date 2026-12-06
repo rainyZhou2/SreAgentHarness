@@ -18,6 +18,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/world"
 )
@@ -84,13 +85,16 @@ func (r *Registry) Descriptors() []Descriptor {
 type Runtime struct {
 	Store    Store
 	Registry *Registry
+	Security security.Authorizer
 	// Policy is the guarded policy gate (framework floor always applies).
 	Policy policy.Gate
 	World  *world.Service
 	// Outcomes verifies effects.
 	Outcomes *outcome.Evaluator
-	Clock    cpkit.Clock
-	Log      *slog.Logger
+	// RequireEffectVerification requires a positive outcome or independent inspection.
+	RequireEffectVerification bool
+	Clock                     cpkit.Clock
+	Log                       *slog.Logger
 	// ApprovalTTL is how long a plan (and its approval) is valid (default 30m).
 	ApprovalTTL time.Duration
 	// FreshFor is the default max age of required facts (default 5m).
@@ -198,11 +202,7 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 	if !slices.Contains(desc.ResourceKinds, cpkit.RefScheme(target)) {
 		reasons = append(reasons, fmt.Sprintf("action %s cannot target %s resources", desc.Name, cpkit.RefScheme(target)))
 	}
-	inScope := len(rt.Scope) == 0
-	for _, sc := range rt.Scope {
-		inScope = inScope || cpkit.RefMatches(sc, target)
-	}
-	if !inScope {
+	if !rt.allowsTarget(target) {
 		reasons = append(reasons, "target is outside the resources enabled at this rollout stage")
 	}
 	var id ResourceIdentity
@@ -246,13 +246,35 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 
 	// Policy: the descriptor risk and the guarded gate decide; Work
 	// constraints may only tighten.
-	gate := rt.Policy
-	if gate == nil {
-		gate = policy.Default()
+	d := rt.evaluatePolicy(ctx, desc, p, now)
+	if rt.Security != nil && desc.Risk.HasSideEffects() && len(reasons) == 0 && d.Verdict != policy.Deny {
+		scope := id.Ref
+		if scope == "" {
+			scope = target
+		}
+		if !rt.allowsTarget(scope) {
+			reasons = append(reasons, "resolved target is outside the resources enabled at this rollout stage")
+		}
+		decision, err := rt.authorize(ctx, p, scope, now)
+		if err != nil {
+			return Record{}, err
+		}
+		switch decision.Effect {
+		case security.Allow:
+		case security.RequireApproval:
+			d.Verdict = policy.RequireApproval
+			d.RequiredApprovals = max(d.RequiredApprovals, decision.RequiredApprovals)
+		default:
+			d.Verdict, d.Reason = policy.Deny, "production authorization denied"
+		}
+		if id.UID == "" && !rt.DryRun {
+			reasons = append(reasons, "production target has no stable provider identity")
+		}
+		d.RequiredApprovals = max(d.RequiredApprovals, 1)
+		if d.Verdict == policy.Allow {
+			d.Verdict = policy.RequireApproval
+		}
 	}
-	gate = policy.Guarded(gate)
-	td := toolDescriptor(desc)
-	d := gate.Evaluate(&td, target)
 	p.PolicyVersion, p.PolicyVerdict, p.PolicyReason, p.Approvals = d.PolicyVersion, string(d.Verdict), d.Reason, d.RequiredApprovals
 	if d.Risk != "" {
 		p.Risk = d.Risk
@@ -328,6 +350,15 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 			}
 		default:
 			pf.EvidenceRefs = xp.EvidenceRefs
+			if xp.TargetVersion != "" {
+				switch {
+				case p.TargetVersion == "":
+					p.TargetVersion, pf.TargetVersion = xp.TargetVersion, xp.TargetVersion
+					p.Seal()
+				case p.TargetVersion != xp.TargetVersion:
+					reasons = append(reasons, "preflight target version differs from the observed state")
+				}
+			}
 		}
 	}
 	pf.Allowed = len(reasons) == 0
@@ -372,7 +403,7 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 func (rt *Runtime) preauthorized(req ProposeRequest, desc Descriptor, d policy.Decision) bool {
 	return req.WritesMode == "preauthorized" && slices.Contains(rt.Preauthorized, desc.Name) && len(rt.Scope) > 0 &&
 		desc.IdempotencyMode != IdemNone && desc.IdempotencyMode != "" && d.Verdict != policy.Deny &&
-		desc.Risk != domain.RiskR3 && d.Risk != domain.RiskR3
+		desc.Risk != domain.RiskR3 && d.Risk != domain.RiskR3 && d.RequiredApprovals <= 1
 }
 
 // qualityProblems asks the fact-quality policy (collector health, source
@@ -500,6 +531,9 @@ func (rt *Runtime) BreakGlass(ctx context.Context, tenantID, actionID, actor, in
 	if rec.Risk == "R3" || rec.PolicyVerdict == "deny" {
 		return rec, fmt.Errorf("%w: the framework floor cannot be overridden", ErrApprovalMismatch)
 	}
+	if rec.Approvals > 1 {
+		return rec, fmt.Errorf("%w: emergency release cannot satisfy a multi-party approval", ErrApprovalMismatch)
+	}
 	incidentRef = strings.TrimSpace(incidentRef)
 	if rec.Risk == domain.RiskR2 && incidentRef == "" {
 		return rec, fmt.Errorf("%w: a break-glass release of an R2 action must name its incident", ErrApprovalMismatch)
@@ -577,6 +611,8 @@ func (rt *Runtime) Expire(ctx context.Context, tenantID, actionID string) (Recor
 // Execute dispatches a READY action exactly once. It re-checks expiry,
 // policy, target version and freshness against a fresh snapshot, takes the
 // target lock, commits DISPATCHED, and only then calls the executor.
+const actionResultTimeout = 10 * time.Second
+
 func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out Record, err error) {
 	ctx, sp := span(ctx, "action.execute", attribute.String("action_id", actionID))
 	defer func() { endSpan(sp, &out, &err) }()
@@ -593,11 +629,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	if len(rt.Allowed) > 0 && !slices.Contains(rt.Allowed, rec.ActionName) {
 		return rt.reject(ctx, rec, "policy: action is no longer enabled at this rollout stage")
 	}
-	inScope := len(rt.Scope) == 0
-	for _, scope := range rt.Scope {
-		inScope = inScope || cpkit.RefMatches(scope, rec.TargetRef)
-	}
-	if !inScope {
+	if !rt.allowsTarget(rec.TargetRef) {
 		return rt.reject(ctx, rec, "policy: target is no longer inside the enabled resource scope")
 	}
 	exec, ok := rt.Registry.Lookup(rec.ActionName)
@@ -622,15 +654,12 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		return rt.reject(ctx, rec, "plan expired before dispatch: the break-glass grant lapsed")
 	}
 	// Policy re-check: a stricter policy since approval wins.
-	gate := rt.Policy
-	if gate == nil {
-		gate = policy.Default()
-	}
-	td := toolDescriptor(desc)
-	d := policy.Guarded(gate).Evaluate(&td, rec.TargetRef)
+	d := rt.evaluatePolicy(ctx, desc, rec.Plan, now)
 	if d.Verdict == policy.Deny || d.PolicyVersion != rec.PolicyVersion || d.Risk != rec.Risk {
 		return rt.reject(ctx, rec, "policy changed since the plan was approved: "+d.Reason)
 	}
+	required := max(d.RequiredApprovals, rec.Approvals)
+	preauthorized := rt.preauthorized(ProposeRequest{WritesMode: "preauthorized"}, desc, d)
 	// Fresh world check: the target must still be the version we planned on.
 	if rt.World != nil && (desc.VersionFact != "" || len(desc.RequiredFacts) > 0) {
 		required := append([]string(nil), desc.RequiredFacts...)
@@ -682,7 +711,32 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	if rt.Identity != nil {
 		lockKey = id.Ref
 	}
-	if uf, ok := rt.Store.(UnsettledFinder); ok {
+	dispatchStore, atomicDispatch := rt.Store.(DispatchStore)
+	var decisionID string
+	if rt.Security != nil && desc.Risk.HasSideEffects() {
+		if !rt.allowsTarget(lockKey) {
+			return rt.reject(ctx, rec, "policy: resolved target is outside the enabled resource scope")
+		}
+		if !rt.DryRun && (!atomicDispatch || id.UID == "" || rec.TargetUID != id.UID) {
+			return rt.reject(ctx, rec, "production dispatch requires an atomic store and a pinned provider identity")
+		}
+		decision, err := rt.authorize(ctx, rec.Plan, lockKey, rt.now())
+		if err != nil {
+			return rec, err
+		}
+		if decision.Effect != security.Allow && decision.Effect != security.RequireApproval {
+			return rt.reject(ctx, rec, "production authorization denied")
+		}
+		required = max(required, decision.RequiredApprovals, 1)
+		decisionID = decision.DecisionID
+		if decisionID == "" {
+			return rt.reject(ctx, rec, "production authorization was not recorded")
+		}
+	}
+	if !rec.ApprovalsSatisfied(required, preauthorized, rt.RequireDistinctApprover, nil, rt.now()) {
+		return rt.reject(ctx, rec, "current policy requires a valid approval quorum")
+	}
+	if uf, ok := rt.Store.(UnsettledFinder); ok && (!atomicDispatch || rt.DryRun) {
 		// An unknown effect outlives its lock: while one is open on the
 		// resource, no other write is dispatched to it (INV-05).
 		open, err := uf.UnsettledActions(ctx, tenantID, refs, rec.ID, 1)
@@ -725,21 +779,39 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		}
 		return out, fmt.Errorf("%w: %s", ErrPrecondition, out.Reason)
 	}
-	got, holder, err := rt.Store.LockTarget(ctx, tenantID, lockKey, rec.ID, now.Add(lockTTL), now)
-	if err != nil {
-		return rec, err
-	}
-	if !got {
-		rt.obs().Denied("target_busy")
-		return rec, fmt.Errorf("%w: %s is held by action %s", ErrTargetBusy, lockKey, holder)
+	if !atomicDispatch {
+		got, holder, err := rt.Store.LockTarget(ctx, tenantID, lockKey, rec.ID, now.Add(lockTTL), now)
+		if err != nil {
+			return rec, err
+		}
+		if !got {
+			rt.obs().Denied("target_busy")
+			return rec, fmt.Errorf("%w: %s is held by action %s", ErrTargetBusy, lockKey, holder)
+		}
 	}
 	rec.LockRef = lockKey
 	// Ledger first: once DISPATCHED is committed the call may happen, and a
 	// crash from here on is an unknown effect, never a silent retry.
+	timeout := desc.Timeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+	dispatchedAt := rt.now()
+	executionDeadline := dispatchedAt.Add(timeout)
+	dispatchDeadline := executionDeadline.Add(actionResultTimeout)
 	ready := rec
 	prev := rec.Version
-	rec.State, rec.MayHaveDispatched, rec.DispatchedAt, rec.UpdatedAt = StateDispatched, true, &now, now
-	rec, err = rt.Store.UpdateAction(ctx, rec, prev)
+	rec.State, rec.MayHaveDispatched = StateDispatched, true
+	rec.DispatchedAt, rec.DispatchDeadline, rec.UpdatedAt = &dispatchedAt, &dispatchDeadline, dispatchedAt
+	if atomicDispatch {
+		rec, err = dispatchStore.ClaimDispatch(ctx, rec, prev, DispatchClaim{
+			TargetRefs: refs, KernelTargets: effectTargets, LockUntil: now.Add(lockTTL),
+			DecisionID: decisionID, RequiredApprovals: required,
+			Preauthorized: preauthorized, DistinctApprover: rt.RequireDistinctApprover,
+		})
+	} else {
+		rec, err = rt.Store.UpdateAction(ctx, rec, prev)
+	}
 	if err != nil {
 		if errors.Is(err, ErrPrecondition) {
 			// The Work authority check rolled back before dispatch. Persist a
@@ -753,11 +825,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		// Do not release the lock: on a version conflict another executor
 		// owns this dispatch, and an ambiguous commit may have dispatched.
 		// The lock expires on its own.
-		return rec, err
-	}
-	timeout := desc.Timeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
+		return Record{}, err
 	}
 	var result json.RawMessage
 	var xerr error
@@ -765,10 +833,17 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	// cancellation already observable here can still avoid the external call;
 	// cancellation after the call starts cannot promise to undo its effect.
 	callerErr := ctx.Err()
-	if callerErr != nil {
+	sendAt := rt.now()
+	remaining := min(timeout, executionDeadline.Sub(sendAt))
+	switch {
+	case callerErr != nil:
 		xerr = fmt.Errorf("%w: caller cancelled before execution: %v", ErrNotApplied, callerErr)
-	} else {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	case !sendAt.Before(rec.ExpiresAt), rec.BreakGlass != nil && !sendAt.Before(rec.BreakGlass.ExpiresAt):
+		xerr = fmt.Errorf("%w: approval expired before sending", ErrNotApplied)
+	case remaining <= 0:
+		xerr = fmt.Errorf("%w: execution deadline elapsed before sending", ErrNotApplied)
+	default:
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remaining)
 		result, xerr = exec.Execute(cctx, rec.Plan, rec.EffectKey)
 		cancel()
 	}
@@ -776,6 +851,11 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	prev = rec.Version
 	rec.UpdatedAt = done
 	switch {
+	case errors.Is(xerr, ErrSimulated) || xerr == nil && reportsDryRun(result):
+		rec.State, rec.Result, rec.DispatchClass = StateFailed, boundJSON(result), Simulated
+		rec.DryRun, rec.MayHaveDispatched = true, false
+		rec.Reason, rec.LastError = ErrSimulated.Error(), ErrSimulated.Error()
+		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "dry_run")
 	case xerr == nil:
 		rec.State, rec.Result, rec.DispatchClass = StateApplied, boundJSON(result), ConfirmedApplied
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "applied")
@@ -790,7 +870,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	}
 	// The caller may be gone after an external effect. Retain its tenant
 	// scope while giving the result commit a finite independent lifetime.
-	resultCtx, resultCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	resultCtx, resultCancel := context.WithTimeout(context.WithoutCancel(ctx), actionResultTimeout)
 	defer resultCancel()
 	out, err = rt.Store.UpdateAction(resultCtx, rec, prev)
 	if err != nil {
@@ -805,6 +885,13 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	rt.log().Info("action dispatched", "tenant", tenantID, "work_id", out.WorkID, "action_id", out.ID,
 		"action", out.ActionName, "target", out.TargetRef, "state", out.State)
 	return out, callerErr
+}
+
+func reportsDryRun(result json.RawMessage) bool {
+	var reported struct {
+		DryRun bool `json:"dry_run"`
+	}
+	return json.Unmarshal(result, &reported) == nil && reported.DryRun
 }
 
 func boundJSON(b json.RawMessage) json.RawMessage {
@@ -853,9 +940,13 @@ func (rt *Runtime) Reconcile(ctx context.Context, tenantID, actionID string) (Re
 		return Record{}, err
 	}
 	if rec.State == StateDispatched {
+		now := rt.now()
+		if next := rec.ReconcileAfter(); now.Before(next) {
+			return rec, fmt.Errorf("%w: dispatch is in flight until %s", ErrInvalidState, next.Format(time.RFC3339))
+		}
 		prev := rec.Version
 		rt.obs().EffectUnknown("lost_result")
-		rec.State, rec.UpdatedAt = StateEffectUnknown, rt.now()
+		rec.State, rec.UpdatedAt, rec.DispatchClass = StateEffectUnknown, now, PossiblyDispatched
 		rec.LastError = "no result was recorded after dispatch (worker crash or lost commit)"
 		if rec, err = rt.Store.UpdateAction(ctx, rec, prev); err != nil {
 			return rec, err
@@ -868,7 +959,7 @@ func (rt *Runtime) Reconcile(ctx context.Context, tenantID, actionID string) (Re
 	var ir InspectResult
 	var ierr error = ErrUnsupported
 	started := time.Now()
-	if ok && exec.Descriptor().IdempotencyMode != IdemNone {
+	if ok && matchesExecutor(rec, exec) && exec.Descriptor().IdempotencyMode != IdemNone {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		ir, ierr = exec.Inspect(cctx, rec.Plan)
 		cancel()
@@ -901,6 +992,11 @@ func (rt *Runtime) Reconcile(ctx context.Context, tenantID, actionID string) (Re
 	return rt.Store.UpdateAction(ctx, rec, prev)
 }
 
+func matchesExecutor(rec Record, exec Executor) bool {
+	d := exec.Descriptor()
+	return d.Version == rec.ActionVersion && (rec.DescriptorHash == "" || d.ContractHash() == rec.DescriptorHash)
+}
+
 // Resolve is the human reconciliation of an uncertain action: applied=true
 // moves it to APPLIED (verification continues), false to FAILED.
 func (rt *Runtime) Resolve(ctx context.Context, tenantID, actionID, actor string, applied bool, comment string) (Record, error) {
@@ -929,10 +1025,9 @@ func (rt *Runtime) Resolve(ctx context.Context, tenantID, actionID, actor string
 	return out, err
 }
 
-// VerifyEffect evaluates the action's effect spec. It returns the record
-// (VERIFIED, DEGRADED, or still VERIFYING when inconclusive before the
-// deadline). Without an effect spec, a positive Inspect verifies; an
-// executor that cannot inspect is verified by its own result only.
+// VerifyEffect evaluates the effect spec or inspects the result independently.
+// An inconclusive result remains VERIFYING up to the deadline. Compatibility
+// mode can accept an executor result when no effect spec or inspection is available.
 func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, deadline time.Time) (out Record, err error) {
 	ctx, sp := span(ctx, "action.effect_verify", attribute.String("action_id", actionID))
 	defer func() { endSpan(sp, &out, &err) }()
@@ -946,29 +1041,47 @@ func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, 
 	now := rt.now()
 	prev := rec.Version
 	rec.UpdatedAt = now
-	if rec.Effect == nil {
+	switch {
+	case rec.DryRun || reportsDryRun(rec.Result):
+		rec.EffectEval = &outcome.Evaluation{Verdict: outcome.NotSatisfied, RawVerdict: outcome.NotSatisfied,
+			EvaluatedAt: now, Reasons: []string{ErrSimulated.Error()}}
+	case rec.Effect == nil:
 		verdict := outcome.Satisfied
 		reason := "executor result (no effect check configured)"
-		if exec, ok := rt.Registry.Lookup(rec.ActionName); ok {
+		if rt.RequireEffectVerification {
+			verdict, reason = outcome.Inconclusive, "no independent inspection confirmed the effect"
+		}
+		if exec, ok := rt.Registry.Lookup(rec.ActionName); ok && matchesExecutor(rec, exec) {
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			ir, ierr := exec.Inspect(cctx, rec.Plan)
 			cancel()
 			switch {
 			case ierr == nil && ir.Applied != nil && !*ir.Applied:
 				verdict, reason = outcome.NotSatisfied, "inspect: effect not present"
+			case ierr == nil && ir.Applied != nil && ir.Ready != nil && !*ir.Ready:
+				verdict, reason = outcome.Inconclusive, "provider has not confirmed convergence"
+				rec.Inspect = &ir
 			case ierr == nil && ir.Applied != nil:
-				reason = "inspect confirmed the effect"
+				verdict, reason = outcome.Satisfied, "inspect confirmed the effect"
 				rec.Inspect = &ir
 			}
 		}
 		rec.EffectEval = &outcome.Evaluation{Verdict: verdict, RawVerdict: verdict, EvaluatedAt: now, Reasons: []string{reason}}
-	} else {
+	case rt.Outcomes == nil:
+		rec.EffectEval = &outcome.Evaluation{Verdict: outcome.Inconclusive, RawVerdict: outcome.Inconclusive,
+			EvaluatedAt: now, Reasons: []string{"effect evaluator is unavailable"}}
+	default:
 		var prevEval *outcome.Evaluation
 		if rec.EffectEval != nil {
 			prevEval = rec.EffectEval
 		}
 		ev := rt.Outcomes.Evaluate(ctx, *rec.Effect, outcome.Input{TenantID: tenantID, WorkID: rec.WorkID, Now: now,
 			DefaultTarget: rec.TargetRef, Previous: prevEval})
+		if rt.RequireEffectVerification && ev.Verdict == outcome.Satisfied &&
+			(rec.DispatchedAt == nil || ev.ObservedThrough == nil || !ev.ObservedThrough.After(*rec.DispatchedAt)) {
+			ev.Verdict = outcome.Inconclusive
+			ev.Reasons = append(ev.Reasons, "effect requires an observation after dispatch")
+		}
 		rec.EffectEval = &ev
 	}
 	switch v := rec.EffectEval.Verdict; {
@@ -1041,16 +1154,32 @@ func (rt *Runtime) SettleCompensation(ctx context.Context, tenantID, actionID st
 	return rt.Store.UpdateAction(ctx, rec, prev)
 }
 
-// RecoverStale turns DISPATCHED actions older than age into reconciled
-// records (crash recovery sweep). It returns how many it touched.
+// RecoverStale reconciles interrupted dispatches and verifies orphaned results.
 func (rt *Runtime) RecoverStale(ctx context.Context, age time.Duration, limit int) (int, error) {
-	recs, err := rt.Store.ListStaleDispatched(ctx, rt.now().Add(-age), limit)
+	now := rt.now()
+	recs, err := rt.Store.ListActionRecovery(ctx, now.Add(-age), limit)
 	if err != nil {
 		return 0, err
 	}
 	n := 0
 	for _, r := range recs {
-		if _, err := rt.Reconcile(ctx, r.TenantID, r.ID); err != nil && !errors.Is(err, ErrVersionConflict) {
+		if r.State == StateDispatched && now.Before(r.ReconcileAfter()) {
+			continue
+		}
+		var err error
+		if r.State == StateApplied || r.State == StateVerifying {
+			started := r.CreatedAt
+			if r.DispatchedAt != nil {
+				started = *r.DispatchedAt
+			}
+			_, err = rt.VerifyEffect(ctx, r.TenantID, r.ID, started.Add(10*time.Minute))
+		} else {
+			_, err = rt.Reconcile(ctx, r.TenantID, r.ID)
+		}
+		if errors.Is(err, ErrVersionConflict) || errors.Is(err, ErrInvalidState) {
+			continue
+		}
+		if err != nil {
 			rt.log().Warn("action reconcile", "action_id", r.ID, "err", err)
 			continue
 		}

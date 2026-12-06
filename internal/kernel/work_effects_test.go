@@ -67,7 +67,7 @@ func TestWorkOwnedDirectEffects(t *testing.T) {
 				}
 				store = pg.New(pool, pg.Config{})
 			}
-			for _, mode := range []string{"owned", "legacy", "standalone"} {
+			for _, mode := range []string{"owned", "legacy", "standalone", "production", "production-queued"} {
 				for _, child := range []bool{false, true} {
 					for _, risk := range []domain.RiskClass{domain.RiskR0, domain.RiskR1} {
 						name := mode + "/" + string(risk)
@@ -85,7 +85,7 @@ func TestWorkOwnedDirectEffects(t *testing.T) {
 								t.Fatal(err)
 							}
 							req := domain.CreateRunRequest{TenantID: tenant, ProfileID: "p", ProfileVersion: 1, IdempotencyKey: "root", GoalRef: ref, GoalHash: hash, InitiatorType: "user", InitialSteps: []domain.PlannedStep{{Kind: domain.StepReason, Executor: "reasoner", InputRef: ref, InputHash: hash, Status: domain.StepPending}}}
-							if mode != "standalone" {
+							if mode == "owned" || mode == "legacy" {
 								req.InitiatorType, req.InitiatorID = "work", "work:incident"
 							}
 							if mode == "owned" {
@@ -124,8 +124,15 @@ func TestWorkOwnedDirectEffects(t *testing.T) {
 								return finalDecision("done"), nil
 							}}
 							counted := &prepareCounter{StateStore: store}
-							worker := kernel.NewWorker(kernel.Config{ID: "test"}, counted, arts, agent, tools.NewRegistry(tool), policy.Engine{Environment: "staging", AllowR1WithoutApproval: true}, nil)
+							newWorker := func(actionOnly bool) *kernel.Worker {
+								return kernel.NewWorker(kernel.Config{ID: "test", ActionOnlyWrites: actionOnly},
+									counted, arts, agent, tools.NewRegistry(tool), policy.Engine{Environment: "staging", AllowR1WithoutApproval: true}, nil)
+							}
+							worker := newWorker(mode == "production")
 							for i := 0; i < 2; i++ {
+								if i == 1 && mode == "production-queued" {
+									worker = newWorker(true)
+								}
 								if err := worker.ExecuteOne(ctx, run.ID); err != nil {
 									t.Fatal(err)
 								}
