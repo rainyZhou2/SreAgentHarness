@@ -129,6 +129,16 @@ func (s *Store) CreateAction(ctx context.Context, r action.Record) (action.Recor
 		if err != nil {
 			return err
 		}
+		if r.CompensatesID != "" {
+			pending, err := s.linkCompensation(ctx, tx, &w, r)
+			if err != nil {
+				return err
+			}
+			if pending != nil {
+				out = *pending
+				return nil
+			}
+		}
 		_, err = tx.ExecContext(ctx, s.q(`INSERT INTO work_actions (id, tenant_id, work_id, run_id, stage_id, generation,
 			action_name, action_version, target_ref, plan_hash, intent_hash, effect_key, state, record, version,
 			dispatched_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`),
@@ -143,6 +153,11 @@ func (s *Store) CreateAction(ctx context.Context, r action.Record) (action.Recor
 		}
 		if err := s.appendActionAudit(ctx, tx, &w, r, ""); err != nil {
 			return err
+		}
+		if r.CompensatesID != "" {
+			if err := s.wakeCompensation(ctx, tx, w, r.UpdatedAt); err != nil {
+				return err
+			}
 		}
 		out, created = r, true
 		return nil
@@ -221,6 +236,11 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 			if stored.State != action.StateReady {
 				return action.ErrInvalidState
 			}
+			if stored.CompensatesID != "" {
+				if err := s.checkCompensationDispatch(ctx, tx, stored); err != nil {
+					return err
+				}
+			}
 			preauthorized, err := s.validateActionDispatch(ctx, tx, w, stored)
 			if err != nil {
 				return err
@@ -245,7 +265,10 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		if n, _ := res.RowsAffected(); n != 1 {
 			return action.ErrVersionConflict
 		}
-		return s.appendActionAudit(ctx, tx, &w, r, stored.State)
+		if err := s.appendActionAudit(ctx, tx, &w, r, stored.State); err != nil {
+			return err
+		}
+		return s.settleCompensationResult(ctx, tx, &w, r)
 	})
 	return r, err
 }

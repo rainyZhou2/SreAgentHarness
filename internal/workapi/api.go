@@ -231,7 +231,8 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 		writeErr(w, http.StatusConflict, "limit_reached", err.Error())
 	case errors.Is(err, work.ErrOwnerConflict):
 		writeErr(w, http.StatusConflict, "owner_conflict", err.Error())
-	case errors.Is(err, action.ErrInvalidState), errors.Is(err, action.ErrTargetBusy), errors.Is(err, action.ErrPendingEffect):
+	case errors.Is(err, action.ErrInvalidState), errors.Is(err, action.ErrTargetBusy), errors.Is(err, action.ErrPendingEffect),
+		errors.Is(err, action.ErrPrecondition), errors.Is(err, action.ErrUnsupported):
 		writeErr(w, http.StatusConflict, "invalid_action_state", err.Error())
 	case errors.Is(err, action.ErrApprovalMismatch):
 		writeErr(w, http.StatusUnprocessableEntity, "approval_mismatch", err.Error())

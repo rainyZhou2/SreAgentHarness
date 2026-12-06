@@ -172,6 +172,16 @@ type Executor interface {
 	Inspect(ctx context.Context, p Plan) (InspectResult, error)
 }
 
+type CompensationPlanner interface {
+	PlanCompensation(context.Context, Record) (CompensationPlan, error)
+}
+
+type CompensationPlan struct {
+	Args          json.RawMessage
+	TargetUID     string
+	TargetVersion string
+}
+
 // Plan is the server-built, immutable description of one action.
 type Plan struct {
 	ID             string           `json:"id"`
@@ -215,6 +225,8 @@ type Plan struct {
 	// DescriptorHash pins the executor contract (schema, risk, idempotency)
 	// the plan was built against; a changed contract invalidates the plan.
 	DescriptorHash string `json:"descriptor_hash,omitempty"`
+
+	RestoreEffectKey string `json:"restore_effect_key,omitempty"`
 }
 
 // IntentSchemaVersion of IntentHash.
@@ -224,6 +236,10 @@ const IntentSchemaVersion = 2
 // on is inside IntentHash (RFC §10.5).
 func (p *Plan) Seal() {
 	p.ArgsHash = cpkit.MustHash(p.Args)
+	var restoreUID string
+	if p.RestoreEffectKey != "" {
+		restoreUID = p.TargetUID
+	}
 	p.IntentHash = cpkit.MustHash(struct {
 		V              int    `json:"intent_schema_version"`
 		Tenant         string `json:"tenant_id"`
@@ -243,11 +259,14 @@ func (p *Plan) Seal() {
 		Expiry         int64  `json:"approval_expiry"`
 		// Omitted when empty, so plans sealed before these fields existed
 		// keep their hash.
-		Identity   string `json:"target_identity,omitempty"`
-		Descriptor string `json:"descriptor_hash,omitempty"`
+		Identity    string `json:"target_identity,omitempty"`
+		Descriptor  string `json:"descriptor_hash,omitempty"`
+		Compensates string `json:"compensates_id,omitempty"`
+		RestoreKey  string `json:"restore_effect_key,omitempty"`
+		RestoreUID  string `json:"restore_target_uid,omitempty"`
 	}{IntentSchemaVersion, p.TenantID, p.ActorScope, p.WorkID, p.RunID, p.ActionName, p.ActionVersion, p.TargetRef,
 		p.TargetVersion, p.ArgsHash, p.PolicyVersion, string(p.Risk), p.BlastRadius, p.SnapshotDigest, p.Generation,
-		p.ExpiresAt.Unix(), p.TargetIdentity, p.DescriptorHash})
+		p.ExpiresAt.Unix(), p.TargetIdentity, p.DescriptorHash, p.CompensatesID, p.RestoreEffectKey, restoreUID})
 	p.PlanHash = cpkit.MustHash(struct {
 		Intent  string
 		Stage   string

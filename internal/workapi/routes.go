@@ -116,6 +116,7 @@ func (a *API) routes() []route {
 		{pattern: "GET /api/actions/{id}/effects", role: auth.Viewer, handler: a.actionEffects},
 		{pattern: "POST /api/actions/{id}/approve", role: auth.Approver, handler: a.approve},
 		{pattern: "POST /api/actions/{id}/reconcile", role: auth.Operator, handler: a.reconcile},
+		{pattern: "POST /api/actions/{id}/compensate", role: auth.Operator, handler: a.compensate},
 		{pattern: "POST /api/actions/{id}/resolve", role: auth.Approver, handler: a.resolve},
 		{pattern: "POST /api/actions/{id}/break-glass", role: auth.BreakGlass, handler: a.breakGlass},
 		{pattern: "POST /api/works/{id}/evidence", role: auth.Operator, handler: a.addEvidence},
