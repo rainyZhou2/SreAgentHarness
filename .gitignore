@@ -1,24 +1,57 @@
-# runtime data (local artifact store)
+# Local runtime data
 /data/
+/logs/
+harness.db
+harness.db-wal
+harness.db-shm
+harness.db-journal
+harness.db.v*.bak
 
-# build output
-/desktop/build/bin/
+# Build output and local workspace
 /harness
+/harness.exe
+/dist/
+/.tmp/
+/.cache/
+/go.work
+/go.work.sum
 *.test
 *.out
 
-# editors / OS
+# Editors and OS
 .DS_Store
 .idea/
 .vscode/
 
-# local env and secrets
+# Local configuration and credentials
 .env
 .env.*
+!.env.example
+!.env.sample
+!.env.template
+local.env
+/tokens.json
+/tools.json
+/harness.yaml
+/harness.yml
+/harness.json
+/deploy/tokens.json
+/deploy/tools.json
+/deploy/harness.yaml
+/deploy/harness.yml
+/deploy/harness.json
+/kubeconfig
+/.kube/
+/.aws/
 
-# test output
+# Test and release checks
 coverage.*
 *.coverprofile
+/*.log
+/bench-results.json
+/load-sqlite.json
+/load-postgres.json
+/attestation.json
 
 # design RFC stays local
 /GoAgentHarness.md
@@ -32,3 +65,6 @@ coverage.*
 
 # workspace-local MCP/IDE config
 /.comate/
+/.mcp.json
+/.codex/config.toml
+/.claude/settings.local.json
