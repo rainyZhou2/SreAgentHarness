@@ -107,7 +107,7 @@ var engines = map[string]engineMetrics{
 }
 
 // inferenceQueries are the named queries of the "inference" metric source.
-var inferenceQueries = []string{"ttft_p95", "ttft_p99", "queue_depth", "running", "kv_cache_usage", "gen_tokens_per_s",
+var inferenceQueries = []string{"ttft_p95", "ttft_p99", "ttft_request_rate", "queue_depth", "running", "kv_cache_usage", "gen_tokens_per_s",
 	"tpot_p95", "e2e_p95", "prompt_tokens_per_s", "cache_hit_rate", "prefill_queue", "decode_queue", "gpu_count",
 	"tokens_per_gpu_second", "hourly_cost_usd"}
 
@@ -129,6 +129,9 @@ func (s InferenceService) expr(query string) (string, error) {
 			q = "0.99"
 		}
 		return fmt.Sprintf("histogram_quantile(%s, sum by (le) (rate(%s%s[5m])))", q, m.ttft, sel), nil
+	case "ttft_request_rate":
+		count := strings.TrimSuffix(m.ttft, "_bucket") + "_count"
+		return fmt.Sprintf("sum(rate(%s%s[5m]))", count, sel), nil
 	case "queue_depth":
 		return fmt.Sprintf("sum(%s%s)", m.queue, sel), nil
 	case "running":
@@ -819,14 +822,16 @@ func InferenceLatencyTemplate() work.Template {
 	}}
 }
 
-// TTFTSuccess is the success spec of a TTFT Work: p95 TTFT under the SLO
-// for 10 minutes with the work queue drained.
+// TTFTSuccess requires healthy latency, queue depth and observed traffic.
 func TTFTSuccess(ref string, slo float64) outcome.Spec {
+	window, freshness := cpkit.Duration(10*time.Minute), cpkit.Duration(time.Minute)
 	return outcome.Spec{Version: 1, StableFor: cpkit.Duration(10 * time.Minute), AllOf: []outcome.Objective{
-		{ID: "ttft", Kind: outcome.KindMetric, TargetRef: ref, Window: cpkit.Duration(10 * time.Minute), MinSamples: 3,
+		{ID: "ttft", Kind: outcome.KindMetric, TargetRef: ref, Window: window, Freshness: freshness, MinSamples: 3,
 			Metric: &outcome.MetricExpr{Source: "inference", Query: "ttft_p95", Aggregate: outcome.AggMax, Operator: "<", Threshold: slo}},
-		{ID: "queue", Kind: outcome.KindMetric, TargetRef: ref, Window: cpkit.Duration(10 * time.Minute), Optional: true,
-			Metric: &outcome.MetricExpr{Source: "inference", Query: "queue_depth", Aggregate: outcome.AggAvg, Operator: "<", Threshold: 4}},
+		{ID: "queue", Kind: outcome.KindMetric, TargetRef: ref, Window: window, Freshness: freshness, MinSamples: 3,
+			Metric: &outcome.MetricExpr{Source: "inference", Query: "queue_depth", Aggregate: outcome.AggMax, Operator: "<", Threshold: 4}},
+		{ID: "traffic", Kind: outcome.KindMetric, TargetRef: ref, Window: window, Freshness: freshness, MinSamples: 3,
+			Metric: &outcome.MetricExpr{Source: "inference", Query: "ttft_request_rate", Aggregate: outcome.AggMin, Operator: ">", Threshold: 0}},
 	}}
 }
 
