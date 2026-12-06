@@ -1,18 +1,151 @@
+<h1 align="center">SreAgentHarness</h1>
+
+<p align="center">
+  <strong>Durable execution for SRE agents</strong><br>
+  Investigate alerts, approve production changes, and verify recovery in a single, auditable workflow.
+</p>
+
+<p align="center">
+  <a href="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="go.mod"><img alt="Go 1.26" src="https://img.shields.io/badge/Go-1.26-007D9C?logo=go&amp;logoColor=white"></a>
+  <a href="desktop/README.md"><img alt="Desktop · Wails" src="https://img.shields.io/badge/Desktop-Wails-9C2B3D?logo=wails&amp;logoColor=white"></a>
+  <a href="#quick-start"><img alt="Storage · SQLite and PostgreSQL" src="https://img.shields.io/badge/Storage-SQLite%20%2F%20PostgreSQL-4169A1?logo=postgresql&amp;logoColor=white"></a>
+  <a href="deploy/k8s/harness.yaml"><img alt="Deploy · Kubernetes" src="https://img.shields.io/badge/Deploy-Kubernetes-326CE5?logo=kubernetes&amp;logoColor=white"></a>
+</p>
+
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
+
 <div align="center">
 
-# go-sre-harness
-
-**English** | [简体中文](README.zh-CN.md)
-
-An enterprise-grade, long-running autonomous SRE Agent Runtime: one durable execution kernel carries long-lived goals, making every reasoning step, tool call and production change recoverable, auditable and verifiable.
-
-**Durable Agent Runtime · Continuous Work · Safe Production Execution · Verifiable Decision & Outcome**
-
-<img src="docs/images/desktop-diagnosis.png" alt="Desktop client: a diagnosis with its work log, tool calls and verified hypotheses" width="900">
-
-[Core strengths](#core-strengths) · [Desktop client](#desktop-client) · [Quick start](#quick-start) · [Architecture](#architecture) · [Agent runtime](#agent-runtime) · [Memory](#memory) · [Reasoning quality](#reasoning-quality) · [Triggers & policy](#triggers-policy-rules-and-the-action-loop) · [Deployment](#deployment) · [Configuration](#configuration) · [API](#api)
+[Quick start](#quick-start) · [Incident demo](#incident-demo) · [Desktop](#desktop-client) · [Architecture](#architecture) · [Deployment](#deployment) · [Configuration](#configuration) · [API](#api)
 
 </div>
+
+<p align="center">
+  <a href="docs/images/desktop-work-outcome.png"><img src="docs/images/desktop-work-outcome.png" alt="Desktop Works view showing the succeeded Work, verified error-rate outcome, and applied rollback" width="900"></a><br>
+  <sub>Verified recovery in the desktop Work view for a simulated checkout incident.</sub>
+</p>
+
+## Quick start
+
+### Desktop
+
+Get a desktop build from [GitHub Releases](https://github.com/rainyZhou2/SreAgentHarness/releases), or build and run the app from the repository root.
+
+```bash
+desktop/build.sh run
+```
+
+The desktop app starts a bundled SQLite runtime. For platform dependencies and packaging, see the [desktop guide](desktop/README.md).
+
+### Local CLI
+
+From the repository root, use Go 1.26 to start the single-user runtime with built-in SQLite.
+
+```bash
+go run ./cmd/harness local
+```
+
+In a second terminal, start a chat and try `diagnose high latency service=checkout`.
+
+```bash
+go run ./cmd/harness chat
+```
+
+On first run, the runtime creates its data directory and a private token, prints how to call the API, and uses the built-in rule-based model unless `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `HARNESS_OPENAI_BASE_URL` is set. Set `HARNESS_LOCAL_WEB=off` to disable the default `web.fetch` tool, or set `HARNESS_LOCAL_PROMETHEUS_URL` to add read-only `prom.query` and `prom.alerts`. Use `-data DIR` and `-addr HOST:PORT` to override local defaults. Binding outside loopback requires `HARNESS_LOCAL_ALLOW_REMOTE=true`.
+
+### Team server
+
+The multi-tenant server requires Go 1.26 and PostgreSQL 14 or later. NATS is optional.
+
+```bash
+createdb harness
+HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
+```
+
+With a model:
+
+```bash
+ANTHROPIC_API_KEY=sk-ant-... HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
+```
+
+Demo (create a run → R2 approval → SSE → conclusion):
+
+```bash
+scripts/demo.sh "remediate high latency service=checkout"
+```
+
+The default `dev` authentication mode only listens on loopback addresses.
+
+<details>
+<summary>Local CLI commands and maintenance</summary>
+
+| Command | What it does |
+|---|---|
+| `harness local init` | Choose a model provider, test the key with a read-only call (no tokens spent) and save it to `<data>/local.env` (mode 0600). The real environment always overrides the file. |
+| `harness chat` | Interactive chat in the terminal with inline approvals (`/approvals`, `/approve N`, `/resume`, `--yes`). Works against a team server too (`-server`, `-token`). |
+| `harness memory list \| set KEY VALUE \| rm KEY` | View and edit the personal memory the agent keeps about you (the desktop app has the same in its **Memory** view). |
+| `harness memory review \| show ID \| approve ID \| reject ID [REASON] \| archive ID` | Review what the agent proposes to remember (CANDIDATE and machine-verified VERIFIED memories). Human approval accepts VERIFIED memories and publishes them as APPROVED through the pinned-version endpoint. Semantic memories can be recalled as VERIFIED or APPROVED; procedural memories require APPROVED. Reject and archive revoke a memory, while STALE memories cannot be republished directly from the CLI. IDs may be shortened to a unique prefix. |
+| `harness memory curate \| suggestions \| apply ID \| dismiss ID` | Look for memories worth setting aside and review the suggestions (see *Memory curation*). `apply` marks them STALE; restoration requires new evidence and fresh machine verification. `dismiss` keeps them and the same finding is not raised again. |
+| `harness compact-eval [-runs N]` | Measures what a compactor keeps from fixed investigation histories: key-fact recall, what the model is shown, citations, injection leakage. With no model configured it measures only the deterministic baseline and says the model-backed one was not run. |
+| `harness local doctor` | Checks the data directory, token, database integrity and schema, port, disk use, model keys and Prometheus. Exits 1 on a failure. |
+| `harness local backup [-out F]` | Consistent backup while running (database snapshot, event logs, artifacts). Tokens and API keys are never included. |
+| `harness local restore FILE` | Restores a backup; the previous data directory is kept as `<dir>.before-restore-<time>`. Credentials stay with the installation. |
+| `harness local prune [-older-than 30d] [-yes]` | Deletes old replay-only artifacts (full prompts, raw model responses, manifests). Results, steps, tool output, memories and event logs are kept. Dry run unless `-yes`. |
+| `harness version` | Build version. |
+
+Only one harness may use a data directory at a time (a lock refuses the second). The database records its schema version: an upgrade first copies the file to `harness.db.v<N>.bak`, and a database written by a newer harness is refused instead of being modified. With a real model configured, long investigations are compacted by a model-written summary (`HARNESS_LOCAL_LLM_COMPACT=off` keeps the deterministic one): citations (`obs:stepN`) are preserved, tool output is passed as data, and any model failure falls back to the deterministic summary. The kernel still appends the denied/failed/executed-action facts itself. The model is shown a *salient* excerpt of each long output (unusual lines and failure vocabulary, plus head and tail) rather than its first bytes, so a decisive line buried in a log still reaches it.
+
+</details>
+
+<details>
+<summary>Release packaging</summary>
+
+Pushing a `v*` tag publishes the command-line binary for linux/darwin/windows and the desktop app (macOS `.dmg`/`.zip`, Linux `.tar.gz`, Windows `.zip`) with `SHA256SUMS.txt`. The macOS app is ad-hoc signed, not notarized, and the Windows build is unsigned, so the OS asks for confirmation on first launch. Build locally with `desktop/build.sh && desktop/package.sh` (`DESKTOP_VERSION=v1.2.3` sets the version).
+
+</details>
+
+## Incident demo
+
+A simulated increase in checkout errors opens a durable Work. An R2 rollback waits for approval tied to the plan's intent hash. After the rollback, the Work verifies the error rate before it succeeds.
+
+<p align="center">
+  <a href="docs/images/incident-work-demo.gif"><img src="docs/images/incident-work-demo.gif" alt="Terminal demo: an alert opens a Work, an incorrect approval hash is rejected, the rollback is approved, and the measured recovery is verified" width="900"></a>
+</p>
+
+Run the [offline simulator](scripts/work/demo.sh) from the repository root with Go, Python 3, and curl. It uses temporary SQLite data and the built-in simulator, with no model credentials or cluster required. The GIF condenses the verification wait.
+
+```bash
+scripts/work/demo.sh
+```
+
+## Desktop client
+
+[`desktop/`](desktop/README.md) is a native Wails client. It starts in **Local runtime** mode: the app launches a bundled SQLite-backed harness core, commits execution events and runtime state together in SQLite. No Docker, PostgreSQL, NATS or terminal is needed. Switch to **Team server** to use a shared harness. Sessions, streamed reasoning, tool-call cards, inline approvals, an approval inbox, a Works view for continuous Works, and model / MCP / HTTP tool / skill management are the same in both modes; local mode implements the same `/api/extensions`, command, checkpoint/fork, memory, graph and evaluation APIs. Commands are version-guarded and idempotent across restarts, cancelling a flow cascades to child runs, and compaction summaries, memory hits, checkpoints and step output revisions are persisted in the local store.
+
+### Screenshots
+
+All gallery screenshots come from the local runtime with the built-in rule-based strategy. See the [diagnosis screenshot](docs/images/desktop-diagnosis.png) for the work log, tool calls, and hypotheses.
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/desktop-approval.png" alt="Inline approval"><br><b>Inline approval</b> — a generated plan with side effects waits for review: risk class, plan hash, expiry and action hash</td>
+<td width="50%" valign="top"><img src="docs/images/desktop-inbox.png" alt="Approvals inbox"><br><b>Approvals inbox</b> — pending approvals from every chat, with a badge and system notifications</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/desktop-gallery.png" alt="Gallery"><br><b>Gallery</b> — ready-made SRE skills (latency, error spikes, dependencies, rollouts…) added with one click</td>
+<td width="50%" valign="top"><img src="docs/images/desktop-graph.png" alt="Graph"><br><b>Graph</b> — search the links between runs, steps, tools, memories and services</td>
+</tr>
+</table>
+
+### Answer cards
+
+The final answer is shown as a card, not plain text, in both modes:
+
+- **Markdown**: headings, lists, code blocks, GFM tables, math (KaTeX) and mermaid diagrams. Raw HTML is never rendered (it shows as text). Links open in the system browser through `OpenURL`, which accepts only `http`, `https` and `mailto`. `javascript:`, `file:` and other schemes are not linked or opened, and links to files (`.pdf`, `.csv`, `.json`, …) get a type badge.
+- **Structured attachments**: `submit_conclusion` takes an optional `attachments` list of `{type: table|image|link|file, title, caption, url | ref, mime_type, columns, rows}`. The kernel validates the list before it reaches the run result (`result.attachments`). URLs must be absolute `http(s)` with no credentials. A `ref` must name an offloaded tool output of the same tenant (`obs:step<N>` resolves to its handle). Text and tables are capped (12 attachments, 20 columns × 200 rows), and anything else is dropped. Conclusions without attachments are unchanged.
+- **Client rendering**: a table becomes a scrollable card with *Copy CSV*. An image from a URL loads lazily with no referrer, and a stored image (PNG, JPEG, GIF or WebP only, never SVG) is fetched by the Go side and shown inline. A link becomes a tile with its host, and a file becomes a tile with name, type and size plus *Open* (URL) or *Download* (stored output, saved through a save dialog). The WebView never holds the API token. Exported chats include the attachments.
+- **API consumers**: attachments arrive in `GET /api/runs/{id}` (`result.attachments`) and in session messages (the assistant message's content is the result artifact). `GET /api/runs/{id}/attachments/{index}` (viewer) serves a stored attachment of that run's result. It serves only refs the kernel accepted, at most 32 MiB, with `nosniff` and a sandbox CSP, and always as a download except for an inline raster image.
 
 ## Core strengths
 
@@ -42,89 +175,6 @@ An enterprise-grade, long-running autonomous SRE Agent Runtime: one durable exec
 | **Plugin system** | Capability Descriptors, semantic-version compatibility, permission and data-class declarations, resource budgets, health checks and one Host lifecycle |
 | **Evaluation & evolution** | Real-Run datasets, offline replay, reasoning-quality scores, non-inferiority gates, canaries and automatic rollback |
 | **Clients** | Session／Turn／Branch, streaming, inline approvals and structured attachments; Desktop, CLI, Web and Go SDK share domain semantics |
-
-## Desktop client
-
-[`desktop/`](desktop/README.md) is a native Wails client. It starts in **Local runtime** mode: the app launches a bundled SQLite-backed harness core, commits execution events and runtime state together in SQLite. No Docker, PostgreSQL, NATS or terminal is needed. Switch to **Team server** to use a shared harness. Sessions, streamed reasoning, tool-call cards, inline approvals, an approval inbox, a Works view for continuous Works, and model / MCP / HTTP tool / skill management are the same in both modes; local mode implements the same `/api/extensions`, command, checkpoint/fork, memory, graph and evaluation APIs. Commands are version-guarded and idempotent across restarts, cancelling a flow cascades to child runs, and compaction summaries, memory hits, checkpoints and step output revisions are persisted in the local store.
-
-```bash
-desktop/build.sh run
-```
-
-### Screenshots
-
-All screenshots are the local runtime with no model configured (the rule-based strategy).
-
-<table>
-<tr>
-<td width="50%" valign="top"><img src="docs/images/desktop-approval.png" alt="Inline approval"><br><b>Inline approval</b> — a generated plan with side effects waits for review: risk class, plan hash, expiry and action hash</td>
-<td width="50%" valign="top"><img src="docs/images/desktop-inbox.png" alt="Approvals inbox"><br><b>Approvals inbox</b> — pending approvals from every chat, with a badge and system notifications</td>
-</tr>
-<tr>
-<td width="50%" valign="top"><img src="docs/images/desktop-gallery.png" alt="Gallery"><br><b>Gallery</b> — ready-made SRE skills (latency, error spikes, dependencies, rollouts…) added with one click</td>
-<td width="50%" valign="top"><img src="docs/images/desktop-graph.png" alt="Graph"><br><b>Graph</b> — search the links between runs, steps, tools, memories and services</td>
-</tr>
-</table>
-
-### Answer cards
-
-The final answer is shown as a card, not plain text, in both modes:
-
-- **Markdown**: headings, lists, code blocks, GFM tables, math (KaTeX) and mermaid diagrams. Raw HTML is never rendered (it shows as text). Links open in the system browser through `OpenURL`, which accepts only `http`, `https` and `mailto`. `javascript:`, `file:` and other schemes are not linked or opened, and links to files (`.pdf`, `.csv`, `.json`, …) get a type badge.
-- **Structured attachments**: `submit_conclusion` takes an optional `attachments` list of `{type: table|image|link|file, title, caption, url | ref, mime_type, columns, rows}`. The kernel validates the list before it reaches the run result (`result.attachments`). URLs must be absolute `http(s)` with no credentials. A `ref` must name an offloaded tool output of the same tenant (`obs:step<N>` resolves to its handle). Text and tables are capped (12 attachments, 20 columns × 200 rows), and anything else is dropped. Conclusions without attachments are unchanged.
-- **Client rendering**: a table becomes a scrollable card with *Copy CSV*. An image from a URL loads lazily with no referrer, and a stored image (PNG, JPEG, GIF or WebP only, never SVG) is fetched by the Go side and shown inline. A link becomes a tile with its host, and a file becomes a tile with name, type and size plus *Open* (URL) or *Download* (stored output, saved through a save dialog). The WebView never holds the API token. Exported chats include the attachments.
-- **API consumers**: attachments arrive in `GET /api/runs/{id}` (`result.attachments`) and in session messages (the assistant message's content is the result artifact). `GET /api/runs/{id}/attachments/{index}` (viewer) serves a stored attachment of that run's result. It serves only refs the kernel accepted, at most 32 MiB, with `nosniff` and a sandbox CSP, and always as a download except for an inline raster image.
-
-## Quick start
-
-**One command, no database** (single user, SQLite, loopback only):
-
-```bash
-go run ./cmd/harness local
-```
-
-It creates its data directory and a private token on first run, prints how to call the API, and uses the built-in rule-based model unless `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `HARNESS_OPENAI_BASE_URL` is set. `web.fetch` is available by default (`HARNESS_LOCAL_WEB=off` removes it); `HARNESS_LOCAL_PROMETHEUS_URL` adds read-only `prom.query` / `prom.alerts`. Flags: `-data DIR`, `-addr HOST:PORT`. A non-loopback address is refused unless `HARNESS_LOCAL_ALLOW_REMOTE=true`.
-
-Day-to-day commands for local mode:
-
-| Command | What it does |
-|---|---|
-| `harness local init` | Choose a model provider, test the key with a read-only call (no tokens spent) and save it to `<data>/local.env` (mode 0600). The real environment always overrides the file. |
-| `harness chat` | Interactive chat in the terminal with inline approvals (`/approvals`, `/approve N`, `/resume`, `--yes`). Works against a team server too (`-server`, `-token`). |
-| `harness memory list \| set KEY VALUE \| rm KEY` | View and edit the personal memory the agent keeps about you (the desktop app has the same in its **Memory** view). |
-| `harness memory review \| show ID \| approve ID \| reject ID [REASON] \| archive ID` | Review what the agent proposes to remember (CANDIDATE and machine-verified VERIFIED memories). Human approval accepts VERIFIED memories and publishes them as APPROVED through the pinned-version endpoint. Semantic memories can be recalled as VERIFIED or APPROVED; procedural memories require APPROVED. Reject and archive revoke a memory, while STALE memories cannot be republished directly from the CLI. IDs may be shortened to a unique prefix. |
-| `harness memory curate \| suggestions \| apply ID \| dismiss ID` | Look for memories worth setting aside and review the suggestions (see *Memory curation*). `apply` marks them STALE; restoration requires new evidence and fresh machine verification. `dismiss` keeps them and the same finding is not raised again. |
-| `harness compact-eval [-runs N]` | Measures what a compactor keeps from fixed investigation histories: key-fact recall, what the model is shown, citations, injection leakage. With no model configured it measures only the deterministic baseline and says the model-backed one was not run. |
-| `harness local doctor` | Checks the data directory, token, database integrity and schema, port, disk use, model keys and Prometheus. Exits 1 on a failure. |
-| `harness local backup [-out F]` | Consistent backup while running (database snapshot, event logs, artifacts). Tokens and API keys are never included. |
-| `harness local restore FILE` | Restores a backup; the previous data directory is kept as `<dir>.before-restore-<time>`. Credentials stay with the installation. |
-| `harness local prune [-older-than 30d] [-yes]` | Deletes old replay-only artifacts (full prompts, raw model responses, manifests). Results, steps, tool output, memories and event logs are kept. Dry run unless `-yes`. |
-| `harness version` | Build version. |
-
-Only one harness may use a data directory at a time (a lock refuses the second). The database records its schema version: an upgrade first copies the file to `harness.db.v<N>.bak`, and a database written by a newer harness is refused instead of being modified. With a real model configured, long investigations are compacted by a model-written summary (`HARNESS_LOCAL_LLM_COMPACT=off` keeps the deterministic one): citations (`obs:stepN`) are preserved, tool output is passed as data, and any model failure falls back to the deterministic summary. The kernel still appends the denied/failed/executed-action facts itself. The model is shown a *salient* excerpt of each long output (unusual lines and failure vocabulary, plus head and tail) rather than its first bytes, so a decisive line buried in a log still reaches it.
-
-**Releases.** Pushing a `v*` tag publishes the command-line binary for linux/darwin/windows and the desktop app (macOS `.dmg`/`.zip`, Linux `.tar.gz`, Windows `.zip`) with `SHA256SUMS.txt`. The macOS app is ad-hoc signed, not notarized, and the Windows build is unsigned, so the OS asks for confirmation on first launch. Build locally with `desktop/build.sh && desktop/package.sh` (`DESKTOP_VERSION=v1.2.3` sets the version).
-
-**Team server** (PostgreSQL, multi-tenant). Requires Go 1.26+ and PostgreSQL 14+; NATS is optional.
-
-```bash
-createdb harness
-HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
-```
-
-With a model:
-
-```bash
-ANTHROPIC_API_KEY=sk-ant-... HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
-```
-
-Demo (create a run → R2 approval → SSE → conclusion):
-
-```bash
-scripts/demo.sh "remediate high latency service=checkout"
-```
-
-The default `dev` authentication mode only listens on loopback addresses.
 
 ## Architecture
 

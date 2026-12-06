@@ -1,18 +1,151 @@
+<h1 align="center">SreAgentHarness</h1>
+
+<p align="center">
+  <strong>面向 SRE Agent 的持久执行运行时</strong><br>
+  从告警排查、生产变更审批到恢复验证，全流程可追踪、可审计。
+</p>
+
+<p align="center">
+  <a href="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml"><img alt="main 分支的 CI 状态" src="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="go.mod"><img alt="Go 1.26" src="https://img.shields.io/badge/Go-1.26-007D9C?logo=go&amp;logoColor=white"></a>
+  <a href="desktop/README.zh-CN.md"><img alt="桌面端 · Wails" src="https://img.shields.io/badge/Desktop-Wails-9C2B3D?logo=wails&amp;logoColor=white"></a>
+  <a href="#快速开始"><img alt="存储 · SQLite 和 PostgreSQL" src="https://img.shields.io/badge/Storage-SQLite%20%2F%20PostgreSQL-4169A1?logo=postgresql&amp;logoColor=white"></a>
+  <a href="deploy/k8s/harness.yaml"><img alt="部署 · Kubernetes" src="https://img.shields.io/badge/Deploy-Kubernetes-326CE5?logo=kubernetes&amp;logoColor=white"></a>
+</p>
+
+<p align="center"><a href="README.md">English</a> · 简体中文</p>
+
 <div align="center">
 
-# go-sre-harness
-
-[English](README.md) | **简体中文**
-
-企业级长期自治 SRE Agent Runtime：以统一持久执行内核承载长期目标，让每一次推理、工具调用和生产变更都可恢复、可审计、可验证。
-
-**Durable Agent Runtime · Continuous Work · Safe Production Execution · Verifiable Decision & Outcome**
-
-<img src="docs/images/desktop-diagnosis.zh-CN.png" alt="桌面客户端：一次排查的工作日志、工具调用和已验证的假设" width="900">
-
-[核心优势](#核心优势) · [桌面客户端](#桌面客户端) · [快速开始](#快速开始) · [架构](#架构) · [Agent 运行时](#agent-运行时) · [记忆](#记忆) · [推理质量](#推理质量) · [触发器与策略](#触发器策略规则与动作闭环) · [部署](#部署) · [配置](#配置) · [API](#api)
+[快速开始](#快速开始) · [事故演示](#事故演示) · [桌面客户端](#桌面客户端) · [架构](#架构) · [部署](#部署) · [配置](#配置) · [API](#api)
 
 </div>
+
+<p align="center">
+  <a href="docs/images/desktop-work-outcome.zh-CN.png"><img src="docs/images/desktop-work-outcome.zh-CN.png" alt="桌面端 Work 详情页显示事故处理成功、错误率恢复已验证、回滚动作已执行" width="900"></a><br>
+  <sub>模拟 checkout 事故通过恢复验证后，桌面端显示 Work 成功。</sub>
+</p>
+
+## 快速开始
+
+### 桌面应用
+
+可以从 [GitHub Releases](https://github.com/rainyZhou2/SreAgentHarness/releases) 获取桌面构建，也可以在仓库根目录从源码构建并启动。
+
+```bash
+desktop/build.sh run
+```
+
+桌面应用会启动内置的 SQLite 运行时。各平台依赖和打包方法见[桌面端指南](desktop/README.zh-CN.md)。
+
+### 本地 CLI
+
+在仓库根目录使用 Go 1.26 启动单用户运行时，数据保存在内置 SQLite 中。
+
+```bash
+go run ./cmd/harness local
+```
+
+另开一个终端启动对话，可以输入 `diagnose high latency service=checkout` 试用。
+
+```bash
+go run ./cmd/harness chat
+```
+
+运行时首次启动会创建数据目录和私有 token，并打印 API 调用方式。未设置 `ANTHROPIC_API_KEY`、`GEMINI_API_KEY` 或 `HARNESS_OPENAI_BASE_URL` 时使用内置规则模型。可设置 `HARNESS_LOCAL_WEB=off` 关闭默认的 `web.fetch` 工具，或设置 `HARNESS_LOCAL_PROMETHEUS_URL` 加入只读的 `prom.query` 和 `prom.alerts`。使用 `-data DIR` 和 `-addr HOST:PORT` 可覆盖本地默认值。监听非回环地址需设置 `HARNESS_LOCAL_ALLOW_REMOTE=true`。
+
+### 团队服务端
+
+多租户服务端需要 Go 1.26 和 PostgreSQL 14 或更高版本，NATS 可选。
+
+```bash
+createdb harness
+HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
+```
+
+接入模型：
+
+```bash
+ANTHROPIC_API_KEY=sk-ant-... HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
+```
+
+演示（创建 Run → R2 审批 → SSE → 结论）：
+
+```bash
+scripts/demo.sh "remediate high latency service=checkout"
+```
+
+默认使用 `dev` 认证，只监听回环地址。
+
+<details>
+<summary>本地 CLI 命令与维护</summary>
+
+| 命令 | 作用 |
+|---|---|
+| `harness local init` | 选择模型提供方，用只读请求（不消耗 token）测试密钥，并保存到 `<data>/local.env`（权限 0600）。真实环境变量始终优先于该文件。 |
+| `harness chat` | 终端内交互聊天，审批内联完成（`/approvals`、`/approve N`、`/resume`、`--yes`）；也可连接团队服务端（`-server`、`-token`）。 |
+| `harness memory list \| set KEY VALUE \| rm KEY` | 查看和编辑智能体记住的个人偏好（桌面端在**记忆**页提供同样功能）。 |
+| `harness memory review \| show ID \| approve ID \| reject ID [原因] \| archive ID` | 审核智能体提议记住的内容（CANDIDATE 与已机器验证的 VERIFIED 记忆）。人工 approve 只接受 VERIFIED，并通过固定版本审批端点发布为 APPROVED；普通 semantic 可召回 VERIFIED/APPROVED，procedural 必须 APPROVED。reject/archive 统一撤销，STALE 不能由 CLI 直接恢复发布。ID 可缩写为唯一前缀。 |
+| `harness memory curate \| suggestions \| apply ID \| dismiss ID` | 查找值得搁置的记忆并审核建议（见“记忆整理”）。`apply` 把它们置为 STALE，恢复需要新证据和重新机器验证；`dismiss` 保留它们，同一发现不会再次提出。 |
+| `harness compact-eval [-runs N]` | 用固定的排障历史衡量压缩器保留了什么：关键事实召回、模型看到的内容、引用保留、注入泄漏。未配置模型时只测确定性基线，并明确说明模型压缩器没有运行。 |
+| `harness local doctor` | 检查数据目录、token、数据库完整性与版本、端口、磁盘占用、模型密钥和 Prometheus；有失败项时退出码为 1。 |
+| `harness local backup [-out F]` | 运行中也能做一致性备份（数据库快照、事件日志、产物）；备份不含 token 和 API key。 |
+| `harness local restore FILE` | 恢复备份；原数据目录保留为 `<dir>.before-restore-<时间>`，凭据保留在本机安装上。 |
+| `harness local prune [-older-than 30d] [-yes]` | 删除过期的仅用于回放的产物（完整提示词、原始模型响应、清单）；运行结果、步骤、工具输出、记忆和事件日志保留。不加 `-yes` 只预览。 |
+| `harness version` | 构建版本。 |
+
+同一数据目录同一时间只能有一个 harness（加锁，第二个会被拒绝）。数据库记录结构版本：升级前会先复制为 `harness.db.v<N>.bak`，由更新版本写入的数据库会被拒绝而不是被改写。配置了真实模型时，长时间诊断会用模型生成的摘要压缩历史（`HARNESS_LOCAL_LLM_COMPACT=off` 可保持确定性摘要）：`obs:stepN` 引用会保留，工具输出作为数据传入，模型失败会回退到确定性摘要；被拒绝、失败和已执行动作的事实仍由内核自己追加。模型看到的是每段长输出的“显著摘录”（罕见行和故障词行，加上头尾），而不是前几百字节，所以埋在日志深处的关键行也能到达模型。
+
+</details>
+
+<details>
+<summary>发布与安装包</summary>
+
+推送 `v*` 标签会发布三平台的命令行二进制和桌面应用（macOS `.dmg`/`.zip`、Linux `.tar.gz`、Windows `.zip`），并附 `SHA256SUMS.txt`。macOS 应用仅做了 ad-hoc 签名、未公证，Windows 版未签名，首次启动系统会要求确认。本地构建：`desktop/build.sh && desktop/package.sh`（`DESKTOP_VERSION=v1.2.3` 指定版本）。
+
+</details>
+
+## 事故演示
+
+模拟的 checkout 错误率升高后，系统创建一个持久化 Work。R2 回滚需要审批，审批绑定计划的意图哈希。执行回滚后，Work 持续验证错误率，直到达到恢复条件才标记为成功。
+
+<p align="center">
+  <a href="docs/images/incident-work-demo.gif"><img src="docs/images/incident-work-demo.gif" alt="终端演示：告警创建 Work，系统拒绝错误哈希对应的审批，回滚获批后验证服务已恢复" width="900"></a>
+</p>
+
+在仓库根目录运行[离线模拟脚本](scripts/work/demo.sh)，需要 Go、Python 3 和 curl。脚本使用临时 SQLite 数据和内置模拟器，无需模型密钥或集群。GIF 缩短了等待验证的过程。
+
+```bash
+scripts/work/demo.sh
+```
+
+## 桌面客户端
+
+[`desktop/`](desktop/README.zh-CN.md) 是 Wails 原生客户端。默认进入 **本地运行** 模式：应用会启动自带的 SQLite harness core，执行事件与运行状态在同一个 SQLite 事务中提交，不需要 Docker、PostgreSQL、NATS 或命令行。切换到 **团队服务** 即可连接共享 harness。会话、流式推理、工具调用卡片、对话内审批、审批收件箱，以及模型 / MCP / HTTP 工具 / 技能管理在两种模式下一致；本地模式实现了同一套 `/api/extensions`、命令、checkpoint/fork、memory、graph 和评测 API。命令带版本校验并支持跨重启幂等，取消 flow 会级联到子 Run，压缩摘要、记忆命中、checkpoint 和步骤输出修订都持久化在本地存储中。
+
+### 界面截图
+
+以下截图来自本地运行模式的内置规则策略，界面为中文。工作日志、工具调用和排查假设见[诊断截图](docs/images/desktop-diagnosis.zh-CN.png)。
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/desktop-approval.zh-CN.png" alt="对话内审批"><br><b>对话内审批</b> — 带副作用的生成计划等待审核：风险等级、计划哈希、过期时间和操作哈希</td>
+<td width="50%" valign="top"><img src="docs/images/desktop-inbox.zh-CN.png" alt="审批收件箱"><br><b>审批收件箱</b> — 汇总所有对话中待处理的审批，带角标和系统通知</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="docs/images/desktop-gallery.zh-CN.png" alt="广场"><br><b>广场</b> — 常用 SRE 技能（延迟、错误突增、依赖、发布检查等），一键添加</td>
+<td width="50%" valign="top"><img src="docs/images/desktop-graph.zh-CN.png" alt="图谱"><br><b>图谱</b> — 检索 Run、步骤、工具、记忆和服务之间的关联</td>
+</tr>
+</table>
+
+### 回答卡片
+
+在两种模式下，最终回答都以卡片形式展示，不再是一段纯文本：
+
+- **Markdown**：支持标题、列表、代码块、GFM 表格、数学公式（KaTeX）和 mermaid 图。原始 HTML 不会被渲染，而是按文本显示。链接通过 `OpenURL` 在系统浏览器中打开，只接受 `http`、`https` 和 `mailto`；`javascript:`、`file:` 等其他协议不会生成链接，也不会被打开。指向文件（`.pdf`、`.csv`、`.json` 等）的链接带类型标记。
+- **结构化附件**：`submit_conclusion` 新增可选的 `attachments` 列表，每项为 `{type: table|image|link|file, title, caption, url | ref, mime_type, columns, rows}`。内核先校验，再把它写入 run 结果（`result.attachments`）：URL 必须是不带凭据的绝对 `http(s)` 地址；`ref` 必须指向同一租户已外存的工具输出（`obs:step<N>` 会解析成对应的 handle）；文本和表格有上限（最多 12 个附件，表格最多 20 列 × 200 行），不符合要求的一律丢弃。不带附件的结论和以前完全一样。
+- **客户端渲染**：表格显示为可滚动的卡片，带“复制为 CSV”按钮。URL 图片懒加载，不发送 Referer；存储的图片只支持 PNG、JPEG、GIF、WebP（不支持 SVG），由 Go 端拉取后内联显示。链接显示为带主机名的卡片；文件显示为带文件名、类型和大小的卡片，URL 文件可以“打开”，存储的输出可以“下载”（通过保存对话框）。WebView 不会接触 API token。导出的对话也包含附件。
+- **API 使用方**：附件可以从 `GET /api/runs/{id}`（`result.attachments`）和会话消息中拿到（助手消息的内容就是结果 artifact）。`GET /api/runs/{id}/attachments/{index}`（viewer）提供该 run 结果里存储的附件：只提供内核接受过的 ref，大小不超过 32 MiB，带 `nosniff` 和 sandbox CSP；除可内联显示的位图外，一律作为下载返回。
 
 ## 核心优势
 
@@ -42,89 +175,6 @@
 | **插件体系** | Capability Descriptor、语义版本兼容、权限与数据级别声明、资源预算、健康检查和统一 Host 生命周期 |
 | **评估与演进** | 真实 Run 数据集、离线回放、推理质量评分、非劣性门禁、金丝雀与自动回滚 |
 | **客户端** | Session／Turn／Branch、流式输出、对话内审批、结构化附件；Desktop、CLI、Web 与 Go SDK 共享领域语义 |
-
-## 桌面客户端
-
-[`desktop/`](desktop/README.zh-CN.md) 是 Wails 原生客户端。默认进入 **本地运行** 模式：应用会启动自带的 SQLite harness core，执行事件与运行状态在同一个 SQLite 事务中提交，不需要 Docker、PostgreSQL、NATS 或命令行。切换到 **团队服务** 即可连接共享 harness。会话、流式推理、工具调用卡片、对话内审批、审批收件箱，以及模型 / MCP / HTTP 工具 / 技能管理在两种模式下一致；本地模式实现了同一套 `/api/extensions`、命令、checkpoint/fork、memory、graph 和评测 API。命令带版本校验并支持跨重启幂等，取消 flow 会级联到子 Run，压缩摘要、记忆命中、checkpoint 和步骤输出修订都持久化在本地存储中。
-
-```bash
-desktop/build.sh run
-```
-
-### 界面截图
-
-截图均来自本地运行模式，未配置模型（使用规则策略），界面为中文。
-
-<table>
-<tr>
-<td width="50%" valign="top"><img src="docs/images/desktop-approval.zh-CN.png" alt="对话内审批"><br><b>对话内审批</b> — 带副作用的生成计划等待审核：风险等级、计划哈希、过期时间和操作哈希</td>
-<td width="50%" valign="top"><img src="docs/images/desktop-inbox.zh-CN.png" alt="审批收件箱"><br><b>审批收件箱</b> — 汇总所有对话中待处理的审批，带角标和系统通知</td>
-</tr>
-<tr>
-<td width="50%" valign="top"><img src="docs/images/desktop-gallery.zh-CN.png" alt="广场"><br><b>广场</b> — 常用 SRE 技能（延迟、错误突增、依赖、发布检查等），一键添加</td>
-<td width="50%" valign="top"><img src="docs/images/desktop-graph.zh-CN.png" alt="图谱"><br><b>图谱</b> — 检索 Run、步骤、工具、记忆和服务之间的关联</td>
-</tr>
-</table>
-
-### 回答卡片
-
-在两种模式下，最终回答都以卡片形式展示，不再是一段纯文本：
-
-- **Markdown**：支持标题、列表、代码块、GFM 表格、数学公式（KaTeX）和 mermaid 图。原始 HTML 不会被渲染，而是按文本显示。链接通过 `OpenURL` 在系统浏览器中打开，只接受 `http`、`https` 和 `mailto`；`javascript:`、`file:` 等其他协议不会生成链接，也不会被打开。指向文件（`.pdf`、`.csv`、`.json` 等）的链接带类型标记。
-- **结构化附件**：`submit_conclusion` 新增可选的 `attachments` 列表，每项为 `{type: table|image|link|file, title, caption, url | ref, mime_type, columns, rows}`。内核先校验，再把它写入 run 结果（`result.attachments`）：URL 必须是不带凭据的绝对 `http(s)` 地址；`ref` 必须指向同一租户已外存的工具输出（`obs:step<N>` 会解析成对应的 handle）；文本和表格有上限（最多 12 个附件，表格最多 20 列 × 200 行），不符合要求的一律丢弃。不带附件的结论和以前完全一样。
-- **客户端渲染**：表格显示为可滚动的卡片，带“复制为 CSV”按钮。URL 图片懒加载，不发送 Referer；存储的图片只支持 PNG、JPEG、GIF、WebP（不支持 SVG），由 Go 端拉取后内联显示。链接显示为带主机名的卡片；文件显示为带文件名、类型和大小的卡片，URL 文件可以“打开”，存储的输出可以“下载”（通过保存对话框）。WebView 不会接触 API token。导出的对话也包含附件。
-- **API 使用方**：附件可以从 `GET /api/runs/{id}`（`result.attachments`）和会话消息中拿到（助手消息的内容就是结果 artifact）。`GET /api/runs/{id}/attachments/{index}`（viewer）提供该 run 结果里存储的附件：只提供内核接受过的 ref，大小不超过 32 MiB，带 `nosniff` 和 sandbox CSP；除可内联显示的位图外，一律作为下载返回。
-
-## 快速开始
-
-**一条命令，无需数据库**（单用户、SQLite、仅监听本机回环地址）：
-
-```bash
-go run ./cmd/harness local
-```
-
-首次运行会创建数据目录和私有 token，并打印调用方式；未设置 `ANTHROPIC_API_KEY`、`GEMINI_API_KEY` 或 `HARNESS_OPENAI_BASE_URL` 时使用内置规则模型。默认提供 `web.fetch`（`HARNESS_LOCAL_WEB=off` 可移除）；设置 `HARNESS_LOCAL_PROMETHEUS_URL` 会加入只读的 `prom.query` / `prom.alerts`。参数：`-data DIR`、`-addr HOST:PORT`。非回环地址默认被拒绝，需设置 `HARNESS_LOCAL_ALLOW_REMOTE=true`。
-
-本地模式的日常命令：
-
-| 命令 | 作用 |
-|---|---|
-| `harness local init` | 选择模型提供方，用只读请求（不消耗 token）测试密钥，并保存到 `<data>/local.env`（权限 0600）。真实环境变量始终优先于该文件。 |
-| `harness chat` | 终端内交互聊天，审批内联完成（`/approvals`、`/approve N`、`/resume`、`--yes`）；也可连接团队服务端（`-server`、`-token`）。 |
-| `harness memory list \| set KEY VALUE \| rm KEY` | 查看和编辑智能体记住的个人偏好（桌面端在**记忆**页提供同样功能）。 |
-| `harness memory review \| show ID \| approve ID \| reject ID [原因] \| archive ID` | 审核智能体提议记住的内容（CANDIDATE 与已机器验证的 VERIFIED 记忆）。人工 approve 只接受 VERIFIED，并通过固定版本审批端点发布为 APPROVED；普通 semantic 可召回 VERIFIED/APPROVED，procedural 必须 APPROVED。reject/archive 统一撤销，STALE 不能由 CLI 直接恢复发布。ID 可缩写为唯一前缀。 |
-| `harness memory curate \| suggestions \| apply ID \| dismiss ID` | 查找值得搁置的记忆并审核建议（见“记忆整理”）。`apply` 把它们置为 STALE，恢复需要新证据和重新机器验证；`dismiss` 保留它们，同一发现不会再次提出。 |
-| `harness compact-eval [-runs N]` | 用固定的排障历史衡量压缩器保留了什么：关键事实召回、模型看到的内容、引用保留、注入泄漏。未配置模型时只测确定性基线，并明确说明模型压缩器没有运行。 |
-| `harness local doctor` | 检查数据目录、token、数据库完整性与版本、端口、磁盘占用、模型密钥和 Prometheus；有失败项时退出码为 1。 |
-| `harness local backup [-out F]` | 运行中也能做一致性备份（数据库快照、事件日志、产物）；备份不含 token 和 API key。 |
-| `harness local restore FILE` | 恢复备份；原数据目录保留为 `<dir>.before-restore-<时间>`，凭据保留在本机安装上。 |
-| `harness local prune [-older-than 30d] [-yes]` | 删除过期的仅用于回放的产物（完整提示词、原始模型响应、清单）；运行结果、步骤、工具输出、记忆和事件日志保留。不加 `-yes` 只预览。 |
-| `harness version` | 构建版本。 |
-
-同一数据目录同一时间只能有一个 harness（加锁，第二个会被拒绝）。数据库记录结构版本：升级前会先复制为 `harness.db.v<N>.bak`，由更新版本写入的数据库会被拒绝而不是被改写。配置了真实模型时，长时间诊断会用模型生成的摘要压缩历史（`HARNESS_LOCAL_LLM_COMPACT=off` 可保持确定性摘要）：`obs:stepN` 引用会保留，工具输出作为数据传入，模型失败会回退到确定性摘要；被拒绝、失败和已执行动作的事实仍由内核自己追加。模型看到的是每段长输出的“显著摘录”（罕见行和故障词行，加上头尾），而不是前几百字节，所以埋在日志深处的关键行也能到达模型。
-
-**发布。** 推送 `v*` 标签会发布三平台的命令行二进制和桌面应用（macOS `.dmg`/`.zip`、Linux `.tar.gz`、Windows `.zip`），并附 `SHA256SUMS.txt`。macOS 应用仅做了 ad-hoc 签名、未公证，Windows 版未签名，首次启动系统会要求确认。本地构建：`desktop/build.sh && desktop/package.sh`（`DESKTOP_VERSION=v1.2.3` 指定版本）。
-
-**团队服务端**（PostgreSQL、多租户）：需要 Go 1.26+ 和 PostgreSQL 14+，NATS 可选。
-
-```bash
-createdb harness
-HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
-```
-
-接入模型：
-
-```bash
-ANTHROPIC_API_KEY=sk-ant-... HARNESS_DATABASE_URL=postgres://localhost/harness go run ./cmd/harness all
-```
-
-演示（创建 Run → R2 审批 → SSE → 结论）：
-
-```bash
-scripts/demo.sh "remediate high latency service=checkout"
-```
-
-默认使用 `dev` 认证，只监听回环地址。
 
 ## 架构
 
