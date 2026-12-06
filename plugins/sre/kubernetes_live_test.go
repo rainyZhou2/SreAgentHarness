@@ -26,6 +26,8 @@ import (
 	"go-sre-harness/internal/world"
 )
 
+const kubeAcceptanceImage = "registry.k8s.io/pause:3.10"
+
 func kubeLiveConfig(t *testing.T) (string, capability.HTTPConfig) {
 	t.Helper()
 	endpoint, namespace := os.Getenv("HARNESS_KUBE_TEST_URL"), os.Getenv("HARNESS_KUBE_TEST_NAMESPACE")
@@ -103,10 +105,16 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 	}
 	image, rollbackImage := os.Getenv("HARNESS_KUBE_TEST_IMAGE"), os.Getenv("HARNESS_KUBE_TEST_ROLLBACK_IMAGE")
 	if image == "" {
-		image = "registry.k8s.io/pause:3.9"
+		image = kubeAcceptanceImage
 	}
 	if rollbackImage == "" {
-		rollbackImage = "registry.k8s.io/pause:3.10"
+		rollbackImage = "registry.k8s.io/pause:3.9"
+		if rollbackImage == image {
+			rollbackImage = kubeAcceptanceImage
+		}
+	}
+	if rollbackImage == image {
+		t.Fatal("rollback acceptance requires a different image from the initial Deployment image")
 	}
 	convergence := os.Getenv("HARNESS_KUBE_TEST_CONVERGENCE") == "1"
 	transport := cfg.HTTP.Transport
@@ -117,7 +125,7 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 		t.Run(scenario.action+"/"+scenario.change, func(t *testing.T) {
 			scheduled := scenario.change == "controller-convergence"
 			if scheduled && !convergence {
-				t.Skip("deployment controller convergence requires a cluster with worker nodes")
+				t.Skip("deployment convergence requires Pod scheduling")
 			}
 			name := "harness-p0-" + cpkit.NewID()
 			collection := "/apis/apps/v1/namespaces/" + namespace + "/deployments"
@@ -181,11 +189,9 @@ func TestKubernetesDeploymentAgainstAPIServer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if convergence {
-				original = waitForDeploymentObserved(t, ctx, k.k, namespace, name, scheduled)
-				if original.Metadata.UID != activeUID {
-					t.Fatal("deployment was replaced during controller observation")
-				}
+			original = waitForDeploymentObserved(t, ctx, k.k, namespace, name, convergence, scheduled)
+			if original.Metadata.UID != activeUID {
+				t.Fatal("deployment was replaced during controller observation")
 			}
 			var ex action.Executor = &k8sScale{k}
 			args := json.RawMessage(`{"replicas":2}`)
@@ -259,10 +265,16 @@ func kubeAcceptanceDeployment(name, image string, scheduled bool) map[string]any
 			"template": map[string]any{"metadata": map[string]any{"labels": labels}, "spec": pod}}}
 }
 
-func waitForDeploymentObserved(t *testing.T, ctx context.Context, kube *kube, namespace, name string, ready bool) k8sDeployment {
+func waitForDeploymentObserved(t *testing.T, ctx context.Context, kube *kube, namespace, name string, requireController, ready bool) k8sDeployment {
 	t.Helper()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var observationDeadline <-chan time.Time
+	if !requireController {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		observationDeadline = timer.C
+	}
 	for {
 		d, err := kube.deployment(ctx, namespace, name)
 		if err != nil {
@@ -275,6 +287,8 @@ func waitForDeploymentObserved(t *testing.T, ctx context.Context, kube *kube, na
 		select {
 		case <-ctx.Done():
 			t.Fatalf("initial deployment failed to converge: %v", ctx.Err())
+		case <-observationDeadline:
+			return d
 		case <-ticker.C:
 		}
 	}
