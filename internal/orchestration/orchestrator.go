@@ -680,7 +680,7 @@ func (o *Orchestrator) admit(ctx context.Context, w *work.Work, stage work.Stage
 	if qcap <= 0 && total <= 0 {
 		return nil, "", nil
 	}
-	base := quota.LeaseRequest{TenantID: w.TenantID, WorkID: w.ID, Resource: quota.ResourceModelRun, Units: int64(n),
+	base := quota.LeaseRequest{TenantID: w.TenantID, WorkID: w.ID, WorkGeneration: w.Generation, Resource: quota.ResourceModelRun, Units: int64(n),
 		TTL: o.reservationTTL(), Owner: o.Owner, Oversize: true, Now: o.now()}
 	var reqs []quota.LeaseRequest
 	if qcap > 0 {

@@ -46,11 +46,12 @@ func ValidResource(r string) bool {
 
 // LeaseRequest asks for units of one budget.
 type LeaseRequest struct {
-	TenantID string
-	WorkID   string
-	Queue    string
-	Resource string // model_run|tool_query|action_dispatch|gpu_query
-	Units    int64
+	TenantID       string
+	WorkID         string
+	WorkGeneration int
+	Queue          string
+	Resource       string // model_run|tool_query|action_dispatch|gpu_query
+	Units          int64
 	// DedupKey identifies the admitted work (e.g. the run idempotency key);
 	// the same key never holds units twice.
 	DedupKey string
@@ -73,6 +74,8 @@ func (r LeaseRequest) Validate() error {
 	switch {
 	case r.TenantID == "" || r.WorkID == "" || r.Queue == "":
 		return fmt.Errorf("%w: tenant, work and queue are required", ErrInvalid)
+	case r.WorkGeneration < 0:
+		return fmt.Errorf("%w: work generation must not be negative", ErrInvalid)
 	case !ValidResource(r.Resource):
 		return fmt.Errorf("%w: unknown resource %q", ErrInvalid, r.Resource)
 	case r.Units <= 0:
@@ -95,11 +98,12 @@ type Reservation struct {
 	Owner     string    `json:"owner"`
 	Units     int64     `json:"units"`
 	// The fields below locate the reservation for release and diagnostics.
-	TenantID string `json:"tenant_id"`
-	WorkID   string `json:"work_id"`
-	Queue    string `json:"queue"`
-	Resource string `json:"resource"`
-	DedupKey string `json:"dedup_key"`
+	TenantID       string `json:"tenant_id"`
+	WorkID         string `json:"work_id"`
+	WorkGeneration int    `json:"work_generation,omitempty"`
+	Queue          string `json:"queue"`
+	Resource       string `json:"resource"`
+	DedupKey       string `json:"dedup_key"`
 	// Existing is true when Reserve returned a reservation it already held.
 	Existing bool `json:"existing,omitempty"`
 }

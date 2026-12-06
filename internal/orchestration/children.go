@@ -69,7 +69,7 @@ func (s *Service) CreateChild(ctx context.Context, req ChildRequest) (work.Work,
 	if actorType == "" {
 		actorType = "user"
 	}
-	n := work.NewChild{ParentID: parent.ID, Work: work.NewWork{TenantID: req.TenantID, Kind: kind, Title: req.Title, Goal: req.Goal,
+	n := work.NewChild{ParentID: parent.ID, ParentGeneration: parent.Generation, Work: work.NewWork{TenantID: req.TenantID, Kind: kind, Title: req.Title, Goal: req.Goal,
 		Template: tpl, Queue: req.Queue, ActorType: actorType, ActorID: req.ActorID, IdempotencyKey: req.IdempotencyKey,
 		Subjects: []work.SubjectLink{{Kind: "parent_work", ID: parent.ID}}, Now: s.Clock.Now()}}
 	for _, d := range req.DependsOn {
@@ -235,7 +235,7 @@ func (d *driver) spawnChild(ctx context.Context, stage work.Stage, c work.ChildS
 		return work.Work{}, err
 	}
 	title := cpkit.Truncate(work.Render(firstNonEmpty(c.Title, c.Key+": ${title}"), w, nil), work.MaxTitle)
-	n := work.NewChild{ParentID: w.ID, Key: c.Key, Work: work.NewWork{TenantID: w.TenantID, Kind: kind, Title: title, Goal: goal,
+	n := work.NewChild{ParentID: w.ID, ParentGeneration: w.Generation, Key: c.Key, Work: work.NewWork{TenantID: w.TenantID, Kind: kind, Title: title, Goal: goal,
 		Template: tpl, Queue: c.Queue, ActorType: "system", ActorID: "work:" + w.ID, Now: d.o.now(),
 		IdempotencyKey: fmt.Sprintf("child:%s:g%d:%s:%s", w.ID, w.Generation, stage.ID, c.Key),
 		Subjects:       []work.SubjectLink{{Kind: "parent_work", ID: w.ID}}}}

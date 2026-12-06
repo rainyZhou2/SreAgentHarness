@@ -105,6 +105,11 @@ func (r *Reconciler) FireDue(ctx context.Context) (int, error) {
 
 // Sweep runs the recovery sweeps once.
 func (r *Reconciler) Sweep(ctx context.Context) {
+	cleanupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := recoverWorkRevocations(cleanupCtx, r.Store, r.Runs, "", "", 0, 100); err != nil && ctx.Err() == nil {
+		r.log().Warn("work revocation recovery failed", "err", err)
+	}
+	cancel()
 	if err := r.RecoverRuns(ctx); err != nil && ctx.Err() == nil {
 		r.log().Warn("work run recovery failed", "err", err)
 	}

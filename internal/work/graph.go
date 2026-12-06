@@ -397,6 +397,8 @@ type NewChild struct {
 	// waits for (same tenant; typically siblings).
 	ParentID  string
 	DependsOn []Dependency
+	// ParentGeneration fences children built from an earlier parent snapshot.
+	ParentGeneration int
 	// Key is the child's key in the parent's template graph ("" for a
 	// child created through the API).
 	Key string
