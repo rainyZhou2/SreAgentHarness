@@ -69,6 +69,16 @@ func ApplyUntil(ctx context.Context, pool *pgxpool.Pool, last string) error {
 	}
 	defer conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(7242001)`) //nolint:errcheck
 
+	var ledgerKind string
+	if err := conn.QueryRow(ctx, `SELECT coalesce((
+		SELECT relkind::text FROM pg_catalog.pg_class
+		WHERE oid = pg_catalog.to_regclass('schema_migrations')
+	), '')`).Scan(&ledgerKind); err != nil {
+		return err
+	}
+	if ledgerKind != "" && ledgerKind != "r" && ledgerKind != "p" {
+		return fmt.Errorf("migration ledger is not a table: run migrations with the canonical database connection")
+	}
 	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`); err != nil {
 		return err

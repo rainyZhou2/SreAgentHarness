@@ -454,6 +454,23 @@ ANTHROPIC_API_KEY=sk-ant-... go run ./cmd/plancheck -goal "restart checkout afte
 - **Safe rollout**: progressively expand automation through deployment tiers, read-only investigation, Shadow, DryRun, approvals, bounded scopes and canaries. Rollback switches activation paths while preserving committed facts and compatible reads.
 
 
+### PostgreSQL runtime rollback after migration 0045
+
+Migration `0045_legacy_runtime_schema_views` permits the unchanged 0041 and 0044 binaries to start during a rollout. Give each historical runtime its own PostgreSQL login with its existing runtime privileges. Keep automatic migration disabled for runtime Pods. Run the migration Job with the canonical connection and a login that has `CREATE` on the database to create the compatibility schemas. Let the new Pods use the canonical schema.
+
+After the migration Job succeeds, grant the historical runtime access to its compatibility view. For an installation whose application tables are in `public`, use the following commands with the corresponding login and database names.
+
+```sql
+GRANT USAGE ON SCHEMA harness_compat_0041 TO harness_runtime_0041;
+GRANT SELECT ON harness_compat_0041.schema_migrations TO harness_runtime_0041;
+ALTER ROLE harness_runtime_0041 IN DATABASE harness
+  SET search_path TO harness_compat_0041, public;
+```
+
+Use `harness_compat_0044` for the 0044 binary. The view exposes actual migration entries through that baseline while the database remains at 0045. Work and action records continue to use the same application tables. A later migration requires an explicit compatibility review and view update before enabling these old binaries again.
+
+Roll back the Deployment to the image and runtime login for the verified baseline. Keep the database at 0045 so the action and Work fences stay active. Keep a 0044 or newer scheduler running until guarded compensations have settled if the rollback target is 0041.
+
 ## Production control plane
 
 The Work engine and Action Runtime are enabled by default; event Shadow mode is off by default. The Work engine runs long-lived goals on the durable run kernel. `HARNESS_WORK_ENGINE_ENABLED=false` disables the capabilities below without changing the run API. `HARNESS_EVENT_SHADOW_MODE=true` explicitly restores the rollout path that records routing without creating Works, and `HARNESS_ACTIONS_ENABLED` controls Action Runtime availability. Production dispatch still requires the governance gate, policy, approvals, target checks, allow-lists and scope checks.
