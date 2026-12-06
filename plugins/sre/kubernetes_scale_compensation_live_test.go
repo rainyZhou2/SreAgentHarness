@@ -20,8 +20,6 @@ import (
 
 func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 	namespace, cfg := kubeLiveConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
 	base, err := capability.NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -29,15 +27,21 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 	observeController := os.Getenv("HARNESS_KUBE_TEST_CONVERGENCE") == "1"
 	image := os.Getenv("HARNESS_KUBE_TEST_IMAGE")
 	if image == "" {
-		image = "registry.k8s.io/pause:3.9"
+		image = kubeAcceptanceImage
 	}
-	for _, scenario := range []string{"restore", "lost-reply", "replicas-changed", "recreated", "concurrent-write"} {
+	for _, scenario := range []string{"restore", "controller-convergence", "lost-reply", "replicas-changed", "recreated", "concurrent-write"} {
 		t.Run(scenario, func(t *testing.T) {
+			scheduled := scenario == "controller-convergence"
+			if scheduled && !observeController {
+				t.Skip("compensation convergence requires Pod scheduling")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
 			name := "harness-p0-" + cpkit.NewID()
 			path := deploymentPath(namespace, name)
 			create := func() k8sDeployment {
 				t.Helper()
-				body := kubeAcceptanceDeployment(name, image, false)
+				body := kubeAcceptanceDeployment(name, image, scheduled)
 				body["spec"].(map[string]any)["replicas"] = 3
 				var deployment k8sDeployment
 				if err := base.Do(ctx, capability.Request{Method: http.MethodPost,
@@ -84,18 +88,16 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if observeController {
-				deployment = waitForDeploymentObserved(t, ctx, kube.k, namespace, name, false)
-			}
+			deployment = waitForDeploymentObserved(t, ctx, kube.k, namespace, name, observeController, scheduled)
 			ex := &k8sScale{kube}
 			forward := action.Plan{ID: cpkit.NewID(), TargetRef: "deployment://" + namespace + "/" + name,
 				TargetUID: deployment.Metadata.UID, TargetVersion: strconv.FormatInt(deployment.Metadata.Generation, 10),
 				Args: json.RawMessage(`{"replicas":5}`), EffectKey: cpkit.NewID()}
+			if scheduled {
+				assertReplicaConvergence(t, ctx, kube.k, namespace, name, forward.TargetUID, 3)
+			}
 			record := action.Record{Plan: forward, DispatchClass: action.ConfirmedApplied}
 			record.Result, err = ex.Execute(ctx, forward, forward.EffectKey)
-			if observeController {
-				waitForDeploymentObserved(t, ctx, kube.k, namespace, name, false)
-			}
 			if scenario == "lost-reply" {
 				if !errors.Is(err, io.ErrUnexpectedEOF) {
 					t.Fatalf("expected lost response, got %v", err)
@@ -107,6 +109,12 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 				record.Inspect = &inspection
 			} else if err != nil {
 				t.Fatal(err)
+			}
+			if scheduled {
+				waitForVerifiedDeployment(t, ctx, ex, forward)
+				assertReplicaConvergence(t, ctx, kube.k, namespace, name, forward.TargetUID, 5)
+			} else if deployment.Status.ObservedGeneration != 0 {
+				waitForDeploymentObserved(t, ctx, kube.k, namespace, name, true, false)
 			}
 			restore, err := ex.PlanCompensation(ctx, record)
 			if err != nil || string(restore.Args) != `{"replicas":3}` {
@@ -131,7 +139,8 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 				want = 4
 			}
 			_, err = ex.Execute(ctx, compensation, compensation.EffectKey)
-			if scenario == "restore" || scenario == "lost-reply" {
+			restored := scenario == "restore" || scheduled || scenario == "lost-reply"
+			if restored {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -140,11 +149,29 @@ func TestKubernetesScaleCompensationAgainstAPIServer(t *testing.T) {
 			}
 			final, err := kube.k.deployment(ctx, namespace, name)
 			if err != nil || final.replicas() != want || writes != expectedWrites ||
-				annotated(final.Metadata, compensation.EffectKey) != (scenario == "restore" || scenario == "lost-reply") {
+				annotated(final.Metadata, compensation.EffectKey) != restored {
 				t.Fatalf("deployment replicas=%d, writes=%d, err=%v", final.replicas(), writes, err)
+			}
+			if scheduled {
+				waitForVerifiedDeployment(t, ctx, ex, compensation)
+				assertReplicaConvergence(t, ctx, kube.k, namespace, name, forward.TargetUID, 3)
 			}
 		})
 	}
+}
+
+func assertReplicaConvergence(t *testing.T, ctx context.Context, kube *kube, namespace, name, uid string, want int32) {
+	t.Helper()
+	d, err := kube.deployment(ctx, namespace, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Metadata.UID != uid || d.Status.ObservedGeneration < d.Metadata.Generation ||
+		d.replicas() != want || d.Status.ReadyReplicas != want || d.Status.AvailableReplicas != want || d.Status.Replicas != want {
+		t.Fatalf("deployment did not converge to %d replicas: generation=%d status=%+v", want, d.Metadata.Generation, d.Status)
+	}
+	t.Logf("controller observed generation %d with %d ready and %d available replicas",
+		d.Status.ObservedGeneration, d.Status.ReadyReplicas, d.Status.AvailableReplicas)
 }
 
 func removeScaleFixture(ctx context.Context, client *capability.Client, path, uid string) error {
