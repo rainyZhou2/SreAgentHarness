@@ -93,13 +93,20 @@ func (s *Store) CommitSourceCheckpoint(ctx context.Context, cp eventing.SourceCh
 }
 
 func (s *Store) FailSourceCheckpoint(ctx context.Context, cp eventing.SourceCheckpoint, retryAt time.Time, message string) error {
-	res, err := s.db.ExecContext(ctx, s.q(`UPDATE source_reconcile_checkpoints SET owner=NULL, lease_until=NULL,
-		next_retry_at=?, last_error=?, updated_at=? WHERE tenant_id=? AND source=? AND owner=? AND fencing_token=?`),
-		s.t(retryAt), cpkit.Truncate(message, 2000), s.t(s.now()), cp.TenantID, cp.Source, cp.Owner, cp.FencingToken)
-	if err != nil {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, s.q(`UPDATE source_reconcile_checkpoints SET owner=NULL, lease_until=NULL,
+			next_retry_at=?, last_error=?, updated_at=? WHERE tenant_id=? AND source=? AND owner=? AND fencing_token=?`),
+			s.t(retryAt), cpkit.Truncate(message, 2000), s.t(s.now()), cp.TenantID, cp.Source, cp.Owner, cp.FencingToken)
+		if err != nil {
+			return err
+		}
+		if err := sourceLeaseResult(res); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, s.q(`UPDATE event_source_coverage SET covered_from=NULL, covered_through=NULL
+			WHERE tenant_id=? AND source=?`), cp.TenantID, cp.Source)
 		return err
-	}
-	return sourceLeaseResult(res)
+	})
 }
 
 func (s *Store) ReleaseSourceCheckpoint(ctx context.Context, cp eventing.SourceCheckpoint) error {

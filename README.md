@@ -523,6 +523,21 @@ The Work engine and Action Runtime are enabled by default; event Shadow mode is 
   heartbeats and lease-expiry takeover; recovered events reuse the common
   Ingestor for deduplication and correlation, and a partially failed page never
   advances its cursor.
+- **Event-window evidence.** An absence objective declares its authoritative
+  source IDs in `event.sources`. Configure an explicit tenant allowlist and
+  an HTTPS `history` endpoint under `work.event_sources.<source>`, with
+  `token_env` or `token_file` and an optional `ca_file`. The endpoint accepts
+  a GET with `tenant_id`, `source`, `cursor` and `limit`. Each response
+  echoes the tenant and source, returns normalized `events` with occurrence
+  timestamps, and advances `next_cursor` after each non-empty page. A terminal
+  `high_watermark` can attest a `closed_window` with RFC 3339 `from` and
+  `through` when the consumed cursor prefix includes the complete interval
+  for the source and tenant. Heartbeats and empty pages supply no evidence on
+  their own. Absence is dated at the latest common covered point within
+  `freshness` (one minute by default), with observed events in the more recent
+  tail also checked. A failed source poll clears the coverage until the
+  source seals another window. Gaps, later arrivals within a sealed interval
+  and deleted records invalidate proof for the affected window.
 - **AI infrastructure.** UUID-based GPU identity (replacement and MIG
   changes), ECC/NVLink/PCIe signals, TPOT/E2E/cache/prefill/decode signals,
   prefill/decode diagnosis, guarded `serving.scale_prefill|decode`, a cost

@@ -11,10 +11,12 @@ package outcome
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/eventing"
 )
 
 // Verdict is the result of an evaluation.
@@ -93,8 +95,9 @@ type StateExpr struct {
 // EventExpr checks whether an event of a type arrived (or did not arrive)
 // for the target within the window.
 type EventExpr struct {
-	Type   string `json:"type"`
-	Absent bool   `json:"absent,omitempty"`
+	Type    string   `json:"type"`
+	Absent  bool     `json:"absent,omitempty"`
+	Sources []string `json:"sources,omitempty"`
 }
 
 // Objective is one success condition.
@@ -243,6 +246,11 @@ func (o *Objective) normalize() error {
 		if o.Event == nil || set != 1 || o.Event.Type == "" || o.Window == 0 {
 			return invalid("objective %s: event objectives need a type and a window", o.ID)
 		}
+		if err := eventing.ValidateWindowSources(o.Event.Sources); err != nil {
+			return invalid("objective %s: %v", o.ID, err)
+		}
+		o.Event.Sources = slices.Clone(o.Event.Sources)
+		slices.Sort(o.Event.Sources)
 	case KindHuman:
 		if set != 0 {
 			return invalid("objective %s: human objectives take no expression", o.ID)
