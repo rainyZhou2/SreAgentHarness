@@ -454,9 +454,9 @@ ANTHROPIC_API_KEY=sk-ant-... go run ./cmd/plancheck -goal "restart checkout afte
 - **Safe rollout**: progressively expand automation through deployment tiers, read-only investigation, Shadow, DryRun, approvals, bounded scopes and canaries. Rollback switches activation paths while preserving committed facts and compatible reads.
 
 
-### PostgreSQL runtime rollback after migration 0045
+### PostgreSQL runtime rollback
 
-Migration `0045_legacy_runtime_schema_views` permits the unchanged 0041 and 0044 binaries to start during a rollout. Give each historical runtime its own PostgreSQL login with its existing runtime privileges. Keep automatic migration disabled for runtime Pods. Run the migration Job with the canonical connection and a login that has `CREATE` on the database to create the compatibility schemas. Let the new Pods use the canonical schema.
+Migration `0046_compensation_scheduler_retirement` certifies the unchanged 0041, 0044, and 0045 binaries for startup during a rollout. Give each historical runtime its own PostgreSQL login with its existing runtime privileges. Keep automatic migration disabled for runtime Pods. Run the migration Job with the canonical connection and a login that has `CREATE` on the database to create the compatibility schemas. Let the new Pods use the canonical schema.
 
 After the migration Job succeeds, grant the historical runtime access to its compatibility view. For an installation whose application tables are in `public`, use the following commands with the corresponding login and database names.
 
@@ -467,9 +467,15 @@ ALTER ROLE harness_runtime_0041 IN DATABASE harness
   SET search_path TO harness_compat_0041, public;
 ```
 
-Use `harness_compat_0044` for the 0044 binary. The view exposes actual migration entries through that baseline while the database remains at 0045. Work and action records continue to use the same application tables. A later migration requires an explicit compatibility review and view update before enabling these old binaries again.
+Use `harness_compat_0044` and `harness_compat_0045` for those baselines. The views expose actual migration entries through each certified baseline while the database remains at 0046. Work and action records continue to use the same application tables. A later migration requires a compatibility review and view update before these old binaries can start again.
 
-Roll back the Deployment to the image and runtime login for the verified baseline. Keep the database at 0045 so the action and Work fences stay active. Keep a 0044 or newer scheduler running until guarded compensations have settled if the rollback target is 0041.
+#### Retirement gate for a rollback to 0041
+
+Keep PostgreSQL at 0046 so the action and Work fences stay active. Install [the Kubernetes retirement gate](deploy/k8s/compensation-retirement-gate.yaml) and reserve one compatible scheduler before rolling the regular schedulers back. Create a StatefulSet named `harness-compensation-scheduler` in `sre-harness` using the Pod template of a working 0044 or newer scheduler with compensation processing enabled. Use its headless Service of the same name, the selector `app: harness-compensation-scheduler`, and the `OnDelete` update strategy. Wait for ordinal zero to be Ready. The policy protects that replica and permits positive replica counts.
+
+Prepare the `harness-compensation-retirement` Secret with a `database-url` for a dedicated PostgreSQL login on the canonical schema. Grant the login only `EXECUTE` on `approve_compensation_scheduler_retirement()` in addition to schema and database access. Create [the retirement Job](deploy/k8s/compensation-retirement-job.yaml) with the current image when requesting the final shutdown. It waits through approval, execution, and manual reconciliation. PostgreSQL approves retirement and closes admission of new guarded compensations in the same transaction. The Job publishes approval to the Kubernetes policy, which then permits the final scale-to-zero or deletion. Keep ConfigMap write access restricted to the Job and platform administrators.
+
+The gate covers Kubernetes admission for voluntary scale-down, deletion, eviction, and changes to the retained scheduler template. An unexpected node or process outage still depends on replica replacement. After restoring a compatible release, finish or remove the retirement Jobs, restore the ConfigMap's `approved: "false"` value, and verify the reserved scheduler is Ready before reopening compensation admission with `UPDATE compensation_scheduler_gate SET retirement_approved = FALSE WHERE id` as the migration owner.
 
 ## Production control plane
 

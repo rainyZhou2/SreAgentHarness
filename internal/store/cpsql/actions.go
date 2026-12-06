@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
@@ -170,6 +172,10 @@ func (s *Store) CreateAction(ctx context.Context, r action.Record) (action.Recor
 			return r, false, fmt.Errorf("action conflicts with an existing effect key: %w", action.ErrVersionConflict)
 		}
 		return existing, false, nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "compensation_scheduler_retirement" {
+		return r, false, fmt.Errorf("%w: compatible compensation scheduler retirement approved", action.ErrPrecondition)
 	}
 	return out, created, err
 }
