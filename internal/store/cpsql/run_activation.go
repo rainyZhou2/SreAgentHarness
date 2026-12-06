@@ -98,12 +98,16 @@ func (s *Store) checkRunActivation(ctx context.Context, tx *sql.Tx, req work.Run
 	if w.Version != req.ExpectedVersion {
 		return work.ErrVersionConflict
 	}
-	if w.LeaseOwner != req.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(s.now()) {
-		return work.ErrLeaseLost
-	}
 	stage, ok := w.CurrentStage()
 	if w.Status != work.StatusActive || w.Generation != req.Generation || !ok || stage.ID != req.StageID {
 		return fmt.Errorf("%w: inactive run owner", work.ErrInvalid)
+	}
+	lineage, err := s.lockWorkAncestors(ctx, tx, w)
+	if err != nil {
+		return err
+	}
+	if err := s.checkWorkAuthority(ctx, tx, lineage, req.Generation); err != nil {
+		return err
 	}
 	var n int
 	if err := tx.QueryRowContext(ctx, s.q(`SELECT count(*) FROM work_run_links
@@ -113,6 +117,9 @@ func (s *Store) checkRunActivation(ctx context.Context, tx *sql.Tx, req work.Run
 	}
 	if n != 1 {
 		return fmt.Errorf("%w: run reservation has no matching owner link", work.ErrInvalid)
+	}
+	if w.LeaseOwner != req.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(s.now()) {
+		return work.ErrLeaseLost
 	}
 	return nil
 }

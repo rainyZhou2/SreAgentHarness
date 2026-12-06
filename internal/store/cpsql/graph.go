@@ -156,6 +156,10 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 		if err != nil {
 			return err
 		}
+		lineage, err := s.lockWorkAncestors(ctx, tx, parent)
+		if err != nil {
+			return err
+		}
 		// The ceiling: subjects and constraints can only narrow.
 		child := nw
 		if child.Goal.SubjectRefs, err = work.NarrowSubjects(parent.Goal.SubjectRefs, child.Goal.SubjectRefs); err != nil {
@@ -180,18 +184,17 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 		case !errors.Is(err, work.ErrNotFound):
 			return err
 		}
+		if n.ParentGeneration != 0 && parent.Generation != n.ParentGeneration {
+			return work.ErrVersionConflict
+		}
 		if parent.Status.Terminal() {
 			return fmt.Errorf("%w: a closed Work cannot get children", work.ErrInvalid)
 		}
-		rootID := parent.RootID
-		root := parent
-		if rootID == "" {
-			rootID = parent.ID
-		} else if rootID != parent.ID {
-			if root, err = s.lockWork(ctx, tx, parent.TenantID, rootID); err != nil {
-				return err
-			}
+		if err := s.checkWorkAuthority(ctx, tx, lineage, parent.Generation); err != nil {
+			return err
 		}
+		root := lineage[len(lineage)-1]
+		rootID := root.ID
 		limits := work.GraphLimits{}
 		if root.Template.Graph != nil {
 			limits = root.Template.Graph.Limits
@@ -483,90 +486,108 @@ func (s *Store) release(ctx context.Context, tx *sql.Tx, tenantID, upstream, dow
 func (s *Store) CompleteChild(ctx context.Context, tenantID, childID string, version int64) error {
 	now := s.now()
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		queue := []string{childID}
-		for seen := map[string]bool{}; len(queue) > 0 && len(seen) < 4*work.MaxGraphNodes; {
-			id := queue[0]
-			queue = queue[1:]
-			if seen[id] {
-				continue
+		return s.completeChild(ctx, tx, tenantID, childID, version, now)
+	})
+}
+
+func (s *Store) completeChild(ctx context.Context, tx *sql.Tx, tenantID, childID string, version int64, now time.Time) error {
+	queue := []string{childID}
+	for seen := map[string]bool{}; len(queue) > 0 && len(seen) < 4*work.MaxGraphNodes; {
+		id := queue[0]
+		queue = queue[1:]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		w, err := s.lockWork(ctx, tx, tenantID, id)
+		if err != nil {
+			return err
+		}
+		if !w.Status.Terminal() {
+			if id == childID {
+				return fmt.Errorf("%w: work %s is %s, not terminal", work.ErrInvalid, id, w.Status)
 			}
-			seen[id] = true
-			w, err := s.lockWork(ctx, tx, tenantID, id)
-			if err != nil {
-				return err
-			}
-			if !w.Status.Terminal() {
-				if id == childID {
-					return fmt.Errorf("%w: work %s is %s, not terminal", work.ErrInvalid, id, w.Status)
-				}
-				continue
-			}
-			if id == childID && version != 0 && w.Version != version {
-				return work.ErrVersionConflict
-			}
-			edges, err := s.openEdges(ctx, tx, tenantID, id)
-			if err != nil {
-				return err
-			}
-			for _, e := range edges {
-				ok, never := satisfiedBy(e.kind, w.Status)
-				switch {
-				case ok || (never && !e.required):
-					if err := s.release(ctx, tx, tenantID, id, e.down, now); err != nil {
-						return err
-					}
-				case never:
-					// The downstream can never start: close it, and settle
-					// what waits for it in turn.
-					d, err := s.lockWork(ctx, tx, tenantID, e.down)
-					if err != nil {
-						return err
-					}
-					if d.Status != work.StatusNew {
-						continue
-					}
-					reason := fmt.Sprintf("dependency %s ended %s", id, w.Status)
-					if err := s.appendEvents(ctx, tx, &d, "system", "graph", now, []work.NewEvent{{Type: "work.status_changed",
-						Payload: map[string]any{"from": d.Status, "to": work.StatusCancelled, "reason": reason}}}); err != nil {
-						return err
-					}
-					if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET status='CANCELLED', reason=?, wake_at=NULL,
-						closed_at=?, last_event_seq=?, version=version+1, updated_at=? WHERE tenant_id=? AND id=?`), reason, s.t(now),
-						d.LastSeq, s.t(now), tenantID, d.ID); err != nil {
-						return err
-					}
-					queue = append(queue, d.ID)
-				}
-			}
-			if w.ParentID == "" {
-				continue
-			}
-			p, err := s.lockWork(ctx, tx, tenantID, w.ParentID)
-			if errors.Is(err, work.ErrNotFound) || (err == nil && p.Status.Terminal()) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err := s.appendEvents(ctx, tx, &p, "system", "graph", now, []work.NewEvent{{Type: "work.child_completed",
-				Payload: map[string]any{"child_id": w.ID, "status": w.Status, "reason": cpkit.Truncate(w.Reason, 300)}}}); err != nil {
-				return err
-			}
-			// Suspended and blocked parents keep their state; the wake only
-			// matters to a parent that is waiting for its children.
-			if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET wake_at=CASE WHEN status IN ('SUSPENDED','BLOCKED')
-				THEN wake_at ELSE `+s.tsParam()+` END, last_event_seq=?, version=version+1, updated_at=? WHERE tenant_id=? AND id=?`),
-				s.t(now), p.LastSeq, s.t(now), tenantID, p.ID); err != nil {
-				return err
-			}
-			if p.Status != work.StatusSuspended && p.Status != work.StatusBlocked {
-				if err := s.enqueueWorkWake(ctx, tx, tenantID, p.ID, now); err != nil {
+			continue
+		}
+		if id == childID && version != 0 && w.Version != version {
+			return work.ErrVersionConflict
+		}
+		edges, err := s.openEdges(ctx, tx, tenantID, id)
+		if err != nil {
+			return err
+		}
+		for _, e := range edges {
+			ok, never := satisfiedBy(e.kind, w.Status)
+			switch {
+			case ok || (never && !e.required):
+				if err := s.release(ctx, tx, tenantID, id, e.down, now); err != nil {
 					return err
 				}
+			case never:
+				// The downstream can never start: close it, and settle
+				// what waits for it in turn.
+				d, err := s.lockWork(ctx, tx, tenantID, e.down)
+				if err != nil {
+					return err
+				}
+				if d.Status != work.StatusNew {
+					continue
+				}
+				reason := fmt.Sprintf("dependency %s ended %s", id, w.Status)
+				if err := s.appendEvents(ctx, tx, &d, "system", "graph", now, []work.NewEvent{{Type: "work.status_changed",
+					Payload: map[string]any{"from": d.Status, "to": work.StatusCancelled, "reason": reason}}}); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET status='CANCELLED', reason=?, wake_at=NULL,
+						closed_at=?, last_event_seq=?, version=version+1, updated_at=? WHERE tenant_id=? AND id=?`), reason, s.t(now),
+					d.LastSeq, s.t(now), tenantID, d.ID); err != nil {
+					return err
+				}
+				if err := s.revokeWorkTree(ctx, tx, d, now); err != nil {
+					return err
+				}
+				queue = append(queue, d.ID)
 			}
 		}
-		return nil
-	})
+		if w.ParentID == "" {
+			continue
+		}
+		p, err := s.lockWork(ctx, tx, tenantID, w.ParentID)
+		if errors.Is(err, work.ErrNotFound) || (err == nil && p.Status.Terminal()) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		cause := fmt.Sprintf("child-completed:%s:g%d", w.ID, w.Generation)
+		var notified bool
+		if err := tx.QueryRowContext(ctx, s.q(`SELECT EXISTS (SELECT 1 FROM work_events
+			WHERE tenant_id=? AND work_id=? AND type='work.child_completed' AND causation_id=?)`),
+			tenantID, p.ID, cause).Scan(&notified); err != nil {
+			return err
+		}
+		if notified {
+			continue
+		}
+		if err := s.appendEvents(ctx, tx, &p, "system", "graph", now, []work.NewEvent{{Type: "work.child_completed",
+			CausationID: cause,
+			Payload:     map[string]any{"child_id": w.ID, "status": w.Status, "reason": cpkit.Truncate(w.Reason, 300)}}}); err != nil {
+			return err
+		}
+		// Suspended and blocked parents keep their state; the wake only
+		// matters to a parent that is waiting for its children.
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET wake_at=CASE WHEN status IN ('SUSPENDED','BLOCKED')
+				THEN wake_at ELSE `+s.tsParam()+` END, last_event_seq=?, version=version+1, updated_at=? WHERE tenant_id=? AND id=?`),
+			s.t(now), p.LastSeq, s.t(now), tenantID, p.ID); err != nil {
+			return err
+		}
+		if p.Status != work.StatusSuspended && p.Status != work.StatusBlocked {
+			if err := s.enqueueWorkWake(ctx, tx, tenantID, p.ID, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // tsParam is a timestamp placeholder usable inside CASE (PostgreSQL cannot
@@ -612,7 +633,8 @@ func (s *Store) UnsettledTerminalWorks(ctx context.Context, limit int) ([][2]str
 	}
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT DISTINCT w.tenant_id, w.id FROM agent_works w
 		JOIN work_dependencies d ON d.tenant_id = w.tenant_id AND d.parent_work_id = w.id
-		WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND d.satisfied_at IS NULL LIMIT ?`), limit)
+		JOIN agent_works child ON child.tenant_id=d.tenant_id AND child.id=d.child_work_id
+		WHERE w.status IN ('SUCCEEDED','FAILED','CANCELLED') AND d.satisfied_at IS NULL AND child.status='NEW' LIMIT ?`), limit)
 	if err != nil {
 		return nil, err
 	}

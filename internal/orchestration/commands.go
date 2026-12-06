@@ -333,66 +333,11 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 		s.Metrics.replan("retry")
 	}
 	if req.Type == work.CmdCancel {
-		s.cancelRuns(ctx, w, req.ActorID)
-		s.cancelChildren(ctx, w, req.ActorID, 0)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if err := recoverWorkRevocations(cleanupCtx, s.Store, s.Runs, w.TenantID, w.ID, w.Generation, work.MaxGraphNodes); err != nil {
+			s.log().Warn("clean up cancelled Work", "work_id", w.ID, "generation", w.Generation, "err", err)
+		}
 	}
 	return w, nil
-}
-
-// cancelRuns cancels the owner runs of a cancelled Work (best effort; the
-// kernel cancel is idempotent). Dispatched actions are not undone.
-// cancelChildren cancels the open child Works of a cancelled Work and
-// settles the graph. Cancelling stops further scheduling; an action a child
-// already dispatched is not undone and stays tracked on that child.
-func (s *Service) cancelChildren(ctx context.Context, w work.Work, actor string, depth int) {
-	if err := s.Store.CompleteChild(context.WithoutCancel(ctx), w.TenantID, w.ID, 0); err != nil {
-		s.log().Warn("settle graph of cancelled work failed", "work_id", w.ID, "err", err)
-	}
-	if depth > work.DefaultMaxDepth+8 {
-		return
-	}
-	kids, err := s.Store.Children(ctx, w.TenantID, w.ID)
-	if err != nil {
-		s.log().Warn("list children of cancelled work failed", "work_id", w.ID, "err", err)
-		return
-	}
-	for _, k := range kids {
-		if k.Status.Terminal() {
-			continue
-		}
-		if _, err := s.Command(ctx, CommandRequest{TenantID: w.TenantID, WorkID: k.ID, ActorID: actor,
-			IdempotencyKey: "parent-cancel:" + w.ID, Type: work.CmdCancel, Reason: "parent work " + w.ID + " was cancelled"}); err != nil {
-			s.log().Warn("cancel child work failed", "work_id", k.ID, "parent", w.ID, "err", err)
-		}
-	}
-}
-
-func (s *Service) cancelRuns(ctx context.Context, w work.Work, actor string) {
-	// The cancelled Work admits nothing more: its model-run budget is free.
-	if err := s.Store.ReleaseWorkReservations(context.WithoutCancel(ctx), w.TenantID, w.ID); err != nil {
-		s.log().Warn("release reservations of cancelled work failed", "work_id", w.ID, "err", err)
-	}
-	if s.Runs == nil {
-		return
-	}
-	links, err := s.Store.ListRunLinks(ctx, w.TenantID, w.ID)
-	if err != nil {
-		s.log().Warn("list runs of cancelled work failed", "work_id", w.ID, "err", err)
-		return
-	}
-	for _, l := range links {
-		if l.Role != work.RoleOwner {
-			continue
-		}
-		switch l.Status {
-		case "COMPLETED", "FAILED", "CANCELLED":
-			continue
-		}
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		err := s.Runs.CancelRun(cctx, w.TenantID, l.RunID, actor, "work cancelled", "work-cancel:"+w.ID+":"+l.RunID)
-		cancel()
-		if err != nil {
-			s.log().Warn("cancel run of cancelled work failed", "work_id", w.ID, "run_id", l.RunID, "err", err)
-		}
-	}
 }

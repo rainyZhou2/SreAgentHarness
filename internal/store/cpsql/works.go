@@ -235,6 +235,10 @@ func (s *Store) PostmortemsFor(ctx context.Context, tenantID, sourceWorkID strin
 
 // ApplyWork applies one mutation atomically (see work.Mutation).
 func (s *Store) ApplyWork(ctx context.Context, m work.Mutation) (work.Work, error) {
+	return s.applyWork(ctx, m, true)
+}
+
+func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancellation bool) (work.Work, error) {
 	if err := work.CheckMutation(&m); err != nil {
 		return work.Work{}, err
 	}
@@ -274,10 +278,37 @@ func (s *Store) ApplyWork(ctx context.Context, m work.Mutation) (work.Work, erro
 		if m.LeaseOwner != "" && (w.LeaseOwner != m.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(now)) {
 			return work.ErrLeaseLost
 		}
-		if m.Goal != nil {
-			if err := w.Template.ValidateGoal(*m.Goal); err != nil {
+		cancelling := m.Status != nil && *m.Status == work.StatusCancelled
+		lineage, err := s.lockWorkAncestors(ctx, tx, w)
+		if err != nil {
+			return err
+		}
+		if !cancelling && (!w.Status.Terminal() || m.Status != nil) {
+			generation := w.Generation
+			if w.Status.Terminal() && m.Command != nil && m.Command.Type == work.CmdReopen && m.Generation != nil {
+				generation = *m.Generation
+			}
+			if err := s.checkWorkAuthority(ctx, tx, lineage, generation); err != nil {
 				return err
 			}
+		}
+		if m.Goal != nil {
+			goal := *m.Goal
+			if err := w.Template.ValidateGoal(goal); err != nil {
+				return err
+			}
+			for _, parent := range lineage[1:] {
+				constraints, err := work.Narrow(parent.Goal.Constraints, goal.Constraints)
+				if err != nil {
+					return err
+				}
+				subjects, err := work.NarrowSubjects(parent.Goal.SubjectRefs, goal.SubjectRefs)
+				if err != nil {
+					return err
+				}
+				goal.Constraints, goal.SubjectRefs = constraints, subjects
+			}
+			m.Goal = &goal
 		}
 		if m.CompleteCycle {
 			if err := work.ValidateCycle(w, m, now); err != nil {
@@ -387,7 +418,7 @@ func (s *Store) ApplyWork(ctx context.Context, m work.Mutation) (work.Work, erro
 				return err
 			}
 		}
-		if m.CancelAllWatches {
+		if m.CancelAllWatches || cancelling {
 			if _, err := tx.ExecContext(ctx, s.q(`UPDATE work_watches SET status='CANCELLED', version=version+1, updated_at=?
 				WHERE tenant_id=? AND work_id=? AND status='ACTIVE'`), s.t(now), w.TenantID, w.ID); err != nil {
 				return err
@@ -484,6 +515,11 @@ func (s *Store) ApplyWork(ctx context.Context, m work.Mutation) (work.Work, erro
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return work.ErrVersionConflict
+		}
+		if cancelling && propagateCancellation {
+			if err := s.revokeWorkTree(ctx, tx, w, now); err != nil {
+				return err
+			}
 		}
 		if c := m.Command; c != nil {
 			if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO work_commands (tenant_id, work_id, idempotency_key,
@@ -700,7 +736,8 @@ func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, 
 		fair, fairArgs := s.fairOrder(now)
 		args = append(args[:len(args)-1], append(fairArgs, limit)...)
 		rows, err := tx.QueryContext(ctx, s.q(`SELECT id FROM agent_works w WHERE wake_at IS NOT NULL AND wake_at <= ?
-			AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until < ?)`+where+`
+			AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until < ?)
+			AND NOT EXISTS (SELECT 1 FROM work_revocations r WHERE r.tenant_id=w.tenant_id AND r.work_id=w.id AND r.generation>=w.generation)`+where+`
 			ORDER BY `+order+fair+`, wake_at LIMIT ?`+s.skipLocked()), args...)
 		if err != nil {
 			return err
@@ -873,11 +910,12 @@ func (s *Store) WorkHasActiveRuns(ctx context.Context, tenantID, workID string) 
 	return n > 0, err
 }
 
-// ReleaseWorkReservations returns every reservation a Work still holds
-// (cancellation; the reaper is the backstop).
-func (s *Store) ReleaseWorkReservations(ctx context.Context, tenantID, workID string) error {
+// ReleaseRevokedWorkReservations returns the model-run units of the revoked
+// generations. A reopened Work may already own reservations of its own.
+func (s *Store) ReleaseRevokedWorkReservations(ctx context.Context, r WorkRevocation) error {
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT reservation_id, fence_token FROM admission_reservations
-		WHERE tenant_id=? AND work_id=? AND status='ACTIVE'`), tenantID, workID)
+		WHERE tenant_id=? AND work_id=? AND resource=? AND status='ACTIVE' AND work_generation BETWEEN 1 AND ?`),
+		r.TenantID, r.WorkID, quota.ResourceModelRun, r.Generation)
 	if err != nil {
 		return err
 	}
@@ -899,7 +937,7 @@ func (s *Store) ReleaseWorkReservations(ctx context.Context, tenantID, workID st
 		return err
 	}
 	for _, h := range hs {
-		if err := s.Release(ctx, tenantID, h.id, h.token); err != nil && !errors.Is(err, quota.ErrFenced) {
+		if err := s.Release(ctx, r.TenantID, h.id, h.token); err != nil && !errors.Is(err, quota.ErrFenced) {
 			return err
 		}
 	}

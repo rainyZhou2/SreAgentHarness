@@ -9,6 +9,7 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/quota"
+	"go-sre-harness/internal/work"
 )
 
 var _ quota.Store = (*Store)(nil)
@@ -42,13 +43,13 @@ func (s *Store) addReserved(ctx context.Context, tx *sql.Tx, b quota.Budget, del
 	return err
 }
 
-const reservationCols = `reservation_id, tenant_id, work_id, idempotency_key, queue, resource, units, fence_token, owner, status, expires_at`
+const reservationCols = `reservation_id, tenant_id, work_id, work_generation, idempotency_key, queue, resource, units, fence_token, owner, status, expires_at`
 
 func scanReservation(r rowScanner) (quota.Reservation, string, error) {
 	var res quota.Reservation
 	var status string
 	var exp ts
-	err := r.Scan(&res.ID, &res.TenantID, &res.WorkID, &res.DedupKey, &res.Queue, &res.Resource, &res.Units, &res.Token,
+	err := r.Scan(&res.ID, &res.TenantID, &res.WorkID, &res.WorkGeneration, &res.DedupKey, &res.Queue, &res.Resource, &res.Units, &res.Token,
 		&res.Owner, &status, &exp)
 	res.ExpiresAt = exp.T
 	return res, status, err
@@ -68,6 +69,22 @@ func (s *Store) Reserve(ctx context.Context, r quota.LeaseRequest) (quota.Reserv
 	var out quota.Reservation
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		out = quota.Reservation{}
+		if generation := r.WorkGeneration; generation > 0 {
+			w, err := s.lockWork(ctx, tx, r.TenantID, r.WorkID)
+			if err != nil {
+				return err
+			}
+			if w.Status.Terminal() || generation != w.Generation {
+				return fmt.Errorf("%w: model-run reservation has stale Work authority", work.ErrInvalid)
+			}
+			lineage, err := s.lockWorkAncestors(ctx, tx, w)
+			if err != nil {
+				return err
+			}
+			if err := s.checkWorkAuthority(ctx, tx, lineage, generation); err != nil {
+				return err
+			}
+		}
 		b, err := s.lockBudget(ctx, tx, r.TenantID, r.Queue, r.Resource, r.Capacity, now)
 		if err != nil {
 			return err
@@ -76,7 +93,7 @@ func (s *Store) Reserve(ctx context.Context, r quota.LeaseRequest) (quota.Reserv
 			WHERE tenant_id=? AND idempotency_key=?`), r.TenantID, r.DedupKey))
 		switch {
 		case err == nil && status == "ACTIVE":
-			if prev.Queue != r.Queue || prev.Resource != r.Resource || prev.WorkID != r.WorkID {
+			if prev.Queue != r.Queue || prev.Resource != r.Resource || prev.WorkID != r.WorkID || prev.WorkGeneration != r.WorkGeneration {
 				return fmt.Errorf("%w: dedup key %q is held for another work or budget", quota.ErrInvalid, r.DedupKey)
 			}
 			prev.ExpiresAt, prev.Existing = now.Add(r.TTL), true
@@ -93,20 +110,20 @@ func (s *Store) Reserve(ctx context.Context, r quota.LeaseRequest) (quota.Reserv
 			return &quota.ExhaustedError{Budget: b, Units: r.Units}
 		}
 		res := quota.Reservation{ID: cpkit.NewID(), Token: 1, ExpiresAt: now.Add(r.TTL), Owner: r.Owner, Units: r.Units,
-			TenantID: r.TenantID, WorkID: r.WorkID, Queue: r.Queue, Resource: r.Resource, DedupKey: r.DedupKey}
+			TenantID: r.TenantID, WorkID: r.WorkID, WorkGeneration: r.WorkGeneration, Queue: r.Queue, Resource: r.Resource, DedupKey: r.DedupKey}
 		if err == nil {
 			// The key was held before (released or expired): reuse the row
 			// with a higher token so the previous holder is fenced out.
 			res.ID, res.Token = prev.ID, prev.Token+1
-			if _, err := tx.ExecContext(ctx, s.q(`UPDATE admission_reservations SET work_id=?, queue=?, resource=?, units=?,
+			if _, err := tx.ExecContext(ctx, s.q(`UPDATE admission_reservations SET work_id=?, work_generation=?, queue=?, resource=?, units=?,
 				fence_token=?, owner=?, status='ACTIVE', expires_at=?, updated_at=? WHERE tenant_id=? AND reservation_id=?`),
-				res.WorkID, res.Queue, res.Resource, res.Units, res.Token, res.Owner, s.t(res.ExpiresAt), s.t(now),
+				res.WorkID, res.WorkGeneration, res.Queue, res.Resource, res.Units, res.Token, res.Owner, s.t(res.ExpiresAt), s.t(now),
 				res.TenantID, res.ID); err != nil {
 				return err
 			}
-		} else if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO admission_reservations (tenant_id, reservation_id, work_id,
+		} else if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO admission_reservations (tenant_id, reservation_id, work_id, work_generation,
 			idempotency_key, queue, resource, units, fence_token, owner, status, expires_at, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,'ACTIVE',?,?,?)`), res.TenantID, res.ID, res.WorkID, res.DedupKey, res.Queue, res.Resource,
+			VALUES (?,?,?,?,?,?,?,?,?,?,'ACTIVE',?,?,?)`), res.TenantID, res.ID, res.WorkID, res.WorkGeneration, res.DedupKey, res.Queue, res.Resource,
 			res.Units, res.Token, res.Owner, s.t(res.ExpiresAt), s.t(now), s.t(now)); err != nil {
 			return err
 		}
