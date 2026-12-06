@@ -324,11 +324,11 @@ type patchOperation struct {
 	Value any    `json:"value"`
 }
 
-func (k *kube) patchDeployment(ctx context.Context, ns, name string, meta objMeta, key string, change patchOperation, out any) error {
-	return k.patchConditionally(ctx, deploymentPath(ns, name), meta, key, change, out)
+func (k *kube) patchDeployment(ctx context.Context, ns, name string, meta objMeta, key string, change patchOperation, out any, extra ...patchOperation) error {
+	return k.patchConditionally(ctx, deploymentPath(ns, name), meta, key, change, out, extra...)
 }
 
-func (k *kube) patchConditionally(ctx context.Context, path string, meta objMeta, key string, change patchOperation, out any) error {
+func (k *kube) patchConditionally(ctx context.Context, path string, meta objMeta, key string, change patchOperation, out any, extra ...patchOperation) error {
 	if meta.UID == "" || meta.ResourceVersion == "" {
 		return capability.NotApplied("resource %s did not report its UID and resource version", path)
 	}
@@ -342,7 +342,7 @@ func (k *kube) patchConditionally(ctx context.Context, path string, meta objMeta
 		annotation,
 		change,
 	}
-	return capability.ActionError(k.patch(ctx, path, "application/json-patch+json", operations, out))
+	return capability.ActionError(k.patch(ctx, path, "application/json-patch+json", append(operations, extra...), out))
 }
 
 // ---- capability ----
@@ -907,6 +907,15 @@ func (s *k8sScale) check(ctx context.Context, p action.Plan) (string, string, k8
 	if err != nil {
 		return "", "", d, 0, err
 	}
+	if err := pinned(p, d); err != nil {
+		return "", "", d, 0, err
+	}
+	if p.CompensatesID != "" && !canRestoreScale(p, d, *a.Replicas) {
+		return "", "", d, 0, capability.NotApplied("deployment no longer matches the scale being compensated")
+	}
+	if int(d.replicas()) == *a.Replicas {
+		return "", "", d, 0, capability.NotApplied("deployment already has %d replicas", *a.Replicas)
+	}
 	cur, want := float64(max(d.replicas(), 1)), float64(*a.Replicas)
 	if want > cur*s.c.cfg.MaxScaleFactor || want < cur/s.c.cfg.MaxScaleFactor {
 		return "", "", d, 0, capability.NotApplied("scaling %d -> %d exceeds the factor %.1f per step", int(cur), *a.Replicas, s.c.cfg.MaxScaleFactor)
@@ -926,14 +935,22 @@ func (s *k8sScale) Execute(ctx context.Context, p action.Plan, key string) (json
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
-	if err := pinned(p, d); err != nil {
-		return nil, err
+	receipt := scaleReceipt{EffectKey: key, UID: d.Metadata.UID, Generation: d.Metadata.Generation,
+		ResourceVersion: d.Metadata.ResourceVersion, Before: int(d.replicas()), After: n}
+	stamp, err := json.Marshal(receipt)
+	if err != nil {
+		return nil, capability.BeforeWrite(err)
 	}
 	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: n}
-	if err := s.c.k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, nil); err != nil {
+	annotation := patchOperation{Op: "add", Path: "/metadata/annotations/" + strings.ReplaceAll(scaleReceiptAnnotation, "/", "~1"), Value: string(stamp)}
+	var written k8sDeployment
+	if err := s.c.k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, &written, annotation); err != nil {
 		return nil, err
 	}
-	return s.c.k.actionResult(map[string]any{"from": d.replicas(), "to": n})
+	if live, ok := liveScaleReceipt(written); !s.c.k.dryRun && (!ok || live != receipt) {
+		return nil, errors.New("deployment response did not confirm the scale receipt")
+	}
+	return s.c.k.actionResult(map[string]any{"from": receipt.Before, "to": n, "scale_receipt": receipt})
 }
 
 func (s *k8sScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -945,7 +962,13 @@ func (s *k8sScale) Inspect(ctx context.Context, p action.Plan) (action.InspectRe
 	if err != nil {
 		return action.InspectResult{}, err
 	}
-	return inspectScale(p, d)
+	result, err := inspectScale(p, d)
+	if err == nil && result.Applied != nil && *result.Applied {
+		if receipt, ok := liveScaleReceipt(d); ok && receipt.EffectKey == p.EffectKey {
+			result.Detail, _ = json.Marshal(scaleEvidence{Receipt: receipt})
+		}
+	}
+	return result, err
 }
 
 func inspectScale(p action.Plan, d k8sDeployment) (action.InspectResult, error) {

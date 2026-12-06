@@ -1246,18 +1246,40 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 	if err != nil {
 		return step{}, err
 	}
+	if rec.State == action.StateCompensated {
+		return d.block("action was compensated; review the incident before continuing"), nil
+	}
+	if rec.State == action.StateCompensationPending {
+		original := rec
+		rec, err = d.o.Store.GetAction(ctx, w.TenantID, original.CompensationID)
+		if err != nil {
+			return step{}, err
+		}
+		switch rec.State {
+		case action.StateVerified, action.StateRejected, action.StateFailed, action.StateDegraded:
+			if _, err := rt.SettleCompensation(ctx, w.TenantID, original.ID); err != nil {
+				return step{}, err
+			}
+			return d.block("compensation " + rec.ID + " ended " + string(rec.State) + "; review the incident before continuing"), nil
+		case action.StateManualRecovery:
+			return d.waitFor(st, "compensation effect needs manual reconciliation", nil), nil
+		}
+	}
 	ap := map[string]any{"action_id": rec.ID, "state": rec.State}
 	switch rec.State {
 	case action.StateRejected:
 		return d.fail(stage, stage.OnFailure, "action rejected: "+rec.Reason), nil
 	case action.StateWaitingApproval:
 		deadline := rec.ExpiresAt
-		if t := spec.ApprovalTimeout.D(); t > 0 && st.StartedAt.Add(t).Before(deadline) {
+		if t := spec.ApprovalTimeout.D(); rec.CompensatesID == "" && t > 0 && st.StartedAt.Add(t).Before(deadline) {
 			deadline = st.StartedAt.Add(t)
 		}
 		if !now.Before(deadline) {
 			if _, err := rt.Expire(ctx, w.TenantID, rec.ID); err != nil && !errors.Is(err, action.ErrInvalidState) {
 				return step{}, err
+			}
+			if rec.CompensatesID != "" {
+				return step{again: true}, nil
 			}
 			return d.timeout(stage, "approval timed out"), nil
 		}
@@ -1337,6 +1359,9 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 	case action.StateFailed:
 		return d.fail(stage, stage.OnFailure, "action failed: "+rec.LastError), nil
 	case action.StateDegraded:
+		if rec.CompensationID != "" {
+			return d.block(rec.Reason + "; review the incident before continuing"), nil
+		}
 		return d.fail(stage, stage.OnFailure, "action effect not achieved: "+rec.Reason), nil
 	case action.StateEffectUnknown:
 		release, ok := d.o.Pools.actionSlot(w.TenantID)

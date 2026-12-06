@@ -27,7 +27,7 @@ func TestRouteCatalogHasUniquePatternsAndRoles(t *testing.T) {
 			t.Fatalf("role mismatch for %q: %v != %v", rt.pattern, got, rt.role)
 		}
 	}
-	if len(seen) != 60 {
-		t.Fatalf("route count = %d, want 60", len(seen))
+	if len(seen) != 61 {
+		t.Fatalf("route count = %d, want 61", len(seen))
 	}
 }

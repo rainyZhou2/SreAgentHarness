@@ -1,0 +1,81 @@
+package sre
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+
+	"go-sre-harness/internal/action"
+)
+
+const scaleReceiptAnnotation = "sre-harness.io/scale-receipt"
+
+type scaleReceipt struct {
+	EffectKey       string `json:"effect_key"`
+	UID             string `json:"uid"`
+	Generation      int64  `json:"generation"`
+	ResourceVersion string `json:"resource_version"`
+	Before          int    `json:"before"`
+	After           int    `json:"after"`
+}
+
+type scaleEvidence struct {
+	Receipt scaleReceipt `json:"scale_receipt"`
+}
+
+func liveScaleReceipt(d k8sDeployment) (scaleReceipt, bool) {
+	var receipt scaleReceipt
+	err := json.Unmarshal([]byte(d.Metadata.Annotations[scaleReceiptAnnotation]), &receipt)
+	return receipt, err == nil && receipt.matches(d)
+}
+
+func (r scaleReceipt) matches(d k8sDeployment) bool {
+	return r.UID != "" && r.ResourceVersion != "" && r.Generation > 0 && r.Before != r.After &&
+		r.UID == d.Metadata.UID && r.Generation+1 == d.Metadata.Generation &&
+		r.After == int(d.replicas()) && annotated(d.Metadata, r.EffectKey)
+}
+
+func canRestoreScale(p action.Plan, d k8sDeployment, want int) bool {
+	receipt, ok := liveScaleReceipt(d)
+	return ok && receipt.EffectKey == p.RestoreEffectKey && receipt.Before == want
+}
+
+func (s *k8sScale) PlanCompensation(ctx context.Context, rec action.Record) (action.CompensationPlan, error) {
+	var evidence scaleEvidence
+	if len(rec.Result) > 0 {
+		_ = json.Unmarshal(rec.Result, &evidence)
+	}
+	if evidence.Receipt.EffectKey == "" && rec.Inspect != nil {
+		_ = json.Unmarshal(rec.Inspect.Detail, &evidence)
+	}
+	receipt := evidence.Receipt
+	var args struct{ Replicas int }
+	if err := parseArgs(rec.Plan, &args); err != nil {
+		return action.CompensationPlan{}, err
+	}
+	if receipt.EffectKey != rec.EffectKey || receipt.UID == "" || receipt.Before < 1 || receipt.After != args.Replicas ||
+		(rec.TargetUID != "" && receipt.UID != rec.TargetUID) ||
+		(rec.TargetVersion != "" && rec.TargetVersion != strconv.FormatInt(receipt.Generation, 10)) {
+		return action.CompensationPlan{}, fmt.Errorf("%w: no reversible scale receipt for this action", action.ErrPrecondition)
+	}
+	ns, name, err := s.c.k.nsName(rec.TargetRef, "deployment")
+	if err != nil {
+		return action.CompensationPlan{}, err
+	}
+	d, err := s.c.k.deployment(ctx, ns, name)
+	if err != nil {
+		return action.CompensationPlan{}, err
+	}
+	if live, ok := liveScaleReceipt(d); !ok || live != receipt {
+		return action.CompensationPlan{}, fmt.Errorf("%w: deployment changed after the scale", action.ErrPrecondition)
+	}
+	args.Replicas = receipt.Before
+	raw, err := json.Marshal(struct {
+		Replicas int `json:"replicas"`
+	}{args.Replicas})
+	if err != nil {
+		return action.CompensationPlan{}, err
+	}
+	return action.CompensationPlan{Args: raw, TargetUID: receipt.UID, TargetVersion: strconv.FormatInt(d.Metadata.Generation, 10)}, nil
+}

@@ -36,10 +36,11 @@ func kubeResponse(status int, body string) (*http.Response, error) {
 func TestDeploymentWritesAtomicallyTestProviderIdentityAndVersion(t *testing.T) {
 	for _, test := range []struct {
 		name, args, mutation string
+		ops                  int
 		executor             func(*kubernetes) action.Executor
 	}{
-		{"rollback", `{"to_image":"checkout:v1"}`, "/spec/template/spec/containers/0/image", func(k *kubernetes) action.Executor { return &k8sRollback{k} }},
-		{"scale", `{"replicas":4}`, "/spec/replicas", func(k *kubernetes) action.Executor { return &k8sScale{k} }},
+		{"rollback", `{"to_image":"checkout:v1"}`, "/spec/template/spec/containers/0/image", 4, func(k *kubernetes) action.Executor { return &k8sRollback{k} }},
+		{"scale", `{"replicas":4}`, "/spec/replicas", 5, func(k *kubernetes) action.Executor { return &k8sScale{k} }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			writes := 0
@@ -54,7 +55,7 @@ func TestDeploymentWritesAtomicallyTestProviderIdentityAndVersion(t *testing.T) 
 				}
 				if err := json.NewDecoder(r.Body).Decode(&patch); err != nil || r.Header.Get("Content-Type") != "application/json-patch+json" {
 					t.Errorf("expected atomic JSON patch, got %q %v", r.Header.Get("Content-Type"), err)
-				} else if len(patch) != 4 || patch[0].Op != "test" || patch[0].Path != "/metadata/uid" || patch[0].Value != "uid-1" ||
+				} else if len(patch) != test.ops || patch[0].Op != "test" || patch[0].Path != "/metadata/uid" || patch[0].Value != "uid-1" ||
 					patch[1].Op != "test" || patch[1].Path != "/metadata/resourceVersion" || patch[1].Value != "r7" || patch[3].Path != test.mutation {
 					t.Errorf("missing atomic preconditions or mutation in patch: %+v", patch)
 				}

@@ -176,3 +176,11 @@ func (r riskExecutor) Descriptor() action.Descriptor {
 	d.Risk = r.risk
 	return d
 }
+
+func (r riskExecutor) PlanCompensation(ctx context.Context, record action.Record) (action.CompensationPlan, error) {
+	planner, ok := r.Executor.(action.CompensationPlanner)
+	if !ok {
+		return action.CompensationPlan{}, action.ErrUnsupported
+	}
+	return planner.PlanCompensation(ctx, record)
+}

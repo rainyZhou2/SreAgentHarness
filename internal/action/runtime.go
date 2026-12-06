@@ -163,6 +163,9 @@ type ProposeRequest struct {
 	AllowedTargets []string
 	FreshFor       time.Duration
 	CompensatesID  string
+
+	compensation     *CompensationPlan
+	restoreEffectKey string
 }
 
 // Limits.
@@ -174,6 +177,9 @@ const MaxArgsBytes = 64 << 10
 func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record, err error) {
 	ctx, sp := span(ctx, "action.preflight", attribute.String("work_id", req.WorkID), attribute.String("action.name", req.Name))
 	defer func() { endSpan(sp, &out, &err) }()
+	if req.CompensatesID != "" && req.compensation == nil {
+		return Record{}, fmt.Errorf("%w: compensation requires provider evidence", ErrPrecondition)
+	}
 	exec, ok := rt.Registry.Lookup(req.Name)
 	if !ok {
 		return Record{}, fmt.Errorf("%w: unknown action %q", ErrNotApplied, req.Name)
@@ -285,6 +291,13 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 	if req.WritesMode == "forbidden" && p.Risk.HasSideEffects() {
 		reasons = append(reasons, "the Work forbids production writes")
 	}
+	if req.compensation != nil {
+		p.Approvals = max(p.Approvals, 1)
+		if d.Verdict != policy.Deny {
+			p.PolicyVerdict = string(policy.RequireApproval)
+		}
+		p.RestoreEffectKey = req.restoreEffectKey
+	}
 	if d.Verdict == policy.RequireApproval && p.Approvals < 1 {
 		p.Approvals = 1
 	}
@@ -332,6 +345,13 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 	} else if len(desc.RequiredFacts) > 0 || desc.VersionFact != "" {
 		reasons = append(reasons, "world state is unavailable; required facts cannot be checked")
 	}
+	if pin := req.compensation; pin != nil {
+		if (p.TargetUID != "" && p.TargetUID != pin.TargetUID) ||
+			(p.TargetVersion != "" && p.TargetVersion != pin.TargetVersion) {
+			reasons = append(reasons, "compensation target differs from the applied action")
+		}
+		p.TargetUID, p.TargetVersion = pin.TargetUID, pin.TargetVersion
+	}
 	pf.TargetVersion = p.TargetVersion
 	p.Seal()
 
@@ -363,13 +383,16 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 	}
 	pf.Allowed = len(reasons) == 0
 	pf.Reasons = reasons
+	if req.compensation != nil && !pf.Allowed {
+		return Record{}, fmt.Errorf("%w: %s", ErrPrecondition, strings.Join(reasons, "; "))
+	}
 	rec := Record{Plan: p, State: StateProposed, Version: 1, Preflight: &pf, UpdatedAt: now, LockRef: id.Ref}
 	switch {
 	case !pf.Allowed:
 		rec.State, rec.Reason = StateRejected, strings.Join(reasons, "; ")
 	case d.Verdict == policy.Allow && p.Approvals == 0:
 		rec.State = StateReady
-	case rt.preauthorized(req, desc, d):
+	case req.compensation == nil && rt.preauthorized(req, desc, d):
 		// Strict pre-authorization (INV-03): the operator listed this
 		// action for this scope ahead of time. It is recorded like an
 		// approval, bound to this plan's intent hash.
@@ -461,7 +484,8 @@ func (rt *Runtime) Decide(ctx context.Context, tenantID, actionID, approver, dec
 	if decision != "approve" && decision != "reject" {
 		return rec, fmt.Errorf("%w: decision must be approve or reject", ErrApprovalMismatch)
 	}
-	if rt.RequireDistinctApprover && approver == workOwner && decision == "approve" {
+	if decision == "approve" && ((rt.RequireDistinctApprover && approver == workOwner) ||
+		(rec.CompensatesID != "" && (approver == rec.ProposedBy || approver == workOwner))) {
 		return rec, fmt.Errorf("%w: the Work owner cannot approve its own action", ErrApprovalMismatch)
 	}
 	for _, a := range rec.ApprovalLog {
@@ -519,6 +543,9 @@ func (rt *Runtime) BreakGlass(ctx context.Context, tenantID, actionID, actor, in
 	}
 	if rec.State != StateWaitingApproval {
 		return rec, errState(rec, StateWaitingApproval)
+	}
+	if rec.CompensatesID != "" {
+		return rec, fmt.Errorf("%w: compensation requires an independent approval", ErrApprovalMismatch)
 	}
 	if intentHash != rec.IntentHash {
 		return rec, fmt.Errorf("%w: intent hash does not match the current plan", ErrApprovalMismatch)
@@ -626,6 +653,10 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	if rec.State != StateReady {
 		return rec, errState(rec, StateReady)
 	}
+	compensating := rec.CompensatesID != ""
+	if compensating && (rec.RestoreEffectKey == "" || rec.TargetUID == "" || rec.TargetVersion == "" || rec.BreakGlass != nil) {
+		return rt.reject(ctx, rec, "precondition failed: compensation has no approved provider evidence")
+	}
 	if len(rt.Allowed) > 0 && !slices.Contains(rt.Allowed, rec.ActionName) {
 		return rt.reject(ctx, rec, "policy: action is no longer enabled at this rollout stage")
 	}
@@ -659,7 +690,11 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		return rt.reject(ctx, rec, "policy changed since the plan was approved: "+d.Reason)
 	}
 	required := max(d.RequiredApprovals, rec.Approvals)
-	preauthorized := rt.preauthorized(ProposeRequest{WritesMode: "preauthorized"}, desc, d)
+	preauthorized := !compensating && rt.preauthorized(ProposeRequest{WritesMode: "preauthorized"}, desc, d)
+	distinct := rt.RequireDistinctApprover || compensating
+	if compensating {
+		required = max(required, 1)
+	}
 	// Fresh world check: the target must still be the version we planned on.
 	if rt.World != nil && (desc.VersionFact != "" || len(desc.RequiredFacts) > 0) {
 		required := append([]string(nil), desc.RequiredFacts...)
@@ -733,7 +768,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 			return rt.reject(ctx, rec, "production authorization was not recorded")
 		}
 	}
-	if !rec.ApprovalsSatisfied(required, preauthorized, rt.RequireDistinctApprover, nil, rt.now()) {
+	if !rec.ApprovalsSatisfied(required, preauthorized, distinct, nil, rt.now()) {
 		return rt.reject(ctx, rec, "current policy requires a valid approval quorum")
 	}
 	if uf, ok := rt.Store.(UnsettledFinder); ok && (!atomicDispatch || rt.DryRun) {
@@ -807,7 +842,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		rec, err = dispatchStore.ClaimDispatch(ctx, rec, prev, DispatchClaim{
 			TargetRefs: refs, KernelTargets: effectTargets, LockUntil: now.Add(lockTTL),
 			DecisionID: decisionID, RequiredApprovals: required,
-			Preauthorized: preauthorized, DistinctApprover: rt.RequireDistinctApprover,
+			Preauthorized: preauthorized, DistinctApprover: distinct,
 		})
 	} else {
 		rec, err = rt.Store.UpdateAction(ctx, rec, prev)
@@ -1101,57 +1136,6 @@ func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, 
 		}
 	}
 	return out, err
-}
-
-// ProposeCompensation plans the compensating action of a DEGRADED action
-// (a new action through the same gate, ledger and approvals) and moves the
-// original to COMPENSATION_PENDING.
-func (rt *Runtime) ProposeCompensation(ctx context.Context, tenantID, actionID, proposedBy, writesMode string) (Record, Record, error) {
-	rec, err := rt.Store.GetAction(ctx, tenantID, actionID)
-	if err != nil {
-		return Record{}, Record{}, err
-	}
-	if rec.State != StateDegraded {
-		return rec, Record{}, errState(rec, StateDegraded)
-	}
-	exec, ok := rt.Registry.Lookup(rec.ActionName)
-	if !ok || !exec.Descriptor().SupportsRollback || exec.Descriptor().Compensation == "" {
-		return rec, Record{}, fmt.Errorf("%w: %s has no compensation", ErrUnsupported, rec.ActionName)
-	}
-	comp, err := rt.Propose(ctx, ProposeRequest{TenantID: tenantID, WorkID: rec.WorkID, RunID: rec.RunID,
-		StageID: rec.StageID, Generation: rec.Generation, Name: exec.Descriptor().Compensation, Target: rec.TargetRef,
-		Args: rec.Args, ProposedBy: proposedBy, WritesMode: writesMode, CompensatesID: rec.ID})
-	if err != nil {
-		return rec, Record{}, err
-	}
-	prev := rec.Version
-	rec.State, rec.CompensationID, rec.UpdatedAt = StateCompensationPending, comp.ID, rt.now()
-	rec, err = rt.Store.UpdateAction(ctx, rec, prev)
-	return rec, comp, err
-}
-
-// SettleCompensation marks the original COMPENSATED once its compensation
-// is verified (or back to DEGRADED when the compensation failed).
-func (rt *Runtime) SettleCompensation(ctx context.Context, tenantID, actionID string) (Record, error) {
-	rec, err := rt.Store.GetAction(ctx, tenantID, actionID)
-	if err != nil || rec.State != StateCompensationPending {
-		return rec, err
-	}
-	comp, err := rt.Store.GetAction(ctx, tenantID, rec.CompensationID)
-	if err != nil {
-		return rec, err
-	}
-	prev := rec.Version
-	switch comp.State {
-	case StateVerified:
-		rec.State = StateCompensated
-	case StateRejected, StateFailed, StateDegraded, StateManualRecovery:
-		rec.State, rec.Reason = StateDegraded, "compensation "+comp.ID+" ended "+string(comp.State)
-	default:
-		return rec, nil
-	}
-	rec.UpdatedAt = rt.now()
-	return rt.Store.UpdateAction(ctx, rec, prev)
 }
 
 // RecoverStale reconciles interrupted dispatches and verifies orphaned results.
