@@ -6,15 +6,14 @@ apiVersion: v1
 kind: ServiceAccount
 metadata: {name: sre-harness, namespace: sre-harness}
 ---
-# The worker restarts Deployments only in namespaces listed in tools.json;
-# grant patch on deployments there (example: prod).
+# Keep provider access read-only during a mixed-version rollout.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: sre-harness-restart, namespace: prod}
 rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["get", "patch"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -72,6 +71,7 @@ spec:
             - {name: HARNESS_NATS_URL, valueFrom: {secretKeyRef: {name: harness, key: nats-url}}}
             - {name: ANTHROPIC_API_KEY, valueFrom: {secretKeyRef: {name: harness, key: anthropic-api-key, optional: true}}}
             - {name: HARNESS_AUTO_MIGRATE, value: "false"}
+            - {name: HARNESS_ACTIONS_ENABLED, value: "false"}
             - {name: HARNESS_HTTP_ADDR, value: "0.0.0.0:8080"}
             - {name: HARNESS_METRICS_ADDR, value: "0.0.0.0:9090"}
             - {name: HARNESS_AUTH_MODE, value: "token"}
@@ -112,6 +112,7 @@ spec:
             - {name: HARNESS_NATS_URL, valueFrom: {secretKeyRef: {name: harness, key: nats-url}}}
             - {name: ANTHROPIC_API_KEY, valueFrom: {secretKeyRef: {name: harness, key: anthropic-api-key, optional: true}}}
             - {name: HARNESS_AUTO_MIGRATE, value: "false"}
+            - {name: HARNESS_ACTIONS_ENABLED, value: "false"}
             - {name: HARNESS_HTTP_ADDR, value: "0.0.0.0:8080"}
             - {name: HARNESS_METRICS_ADDR, value: "0.0.0.0:9090"}
             - {name: HARNESS_AUTH_MODE, value: "token"}
@@ -150,6 +151,7 @@ spec:
             - {name: HARNESS_NATS_URL, valueFrom: {secretKeyRef: {name: harness, key: nats-url}}}
             - {name: ANTHROPIC_API_KEY, valueFrom: {secretKeyRef: {name: harness, key: anthropic-api-key, optional: true}}}
             - {name: HARNESS_AUTO_MIGRATE, value: "false"}
+            - {name: HARNESS_ACTIONS_ENABLED, value: "false"}
             - {name: HARNESS_HTTP_ADDR, value: "0.0.0.0:8080"}
             - {name: HARNESS_METRICS_ADDR, value: "0.0.0.0:9090"}
             - {name: HARNESS_AUTH_MODE, value: "token"}
