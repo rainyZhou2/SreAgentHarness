@@ -13,13 +13,14 @@ import (
 func TestLegacyRuntimeSchemaAfterUpgrade(t *testing.T) {
 	pool := freshDB(t)
 	ctx := context.Background()
-	const head = "0045_legacy_runtime_schema_views"
+	const head = "0046_compensation_scheduler_retirement"
 	if err := migrations.Apply(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	for _, baseline := range []struct{ schema, version string }{
 		{"harness_compat_0041", "0041_action_recovery_compat"},
 		{"harness_compat_0044", "0044_compensation_work_claim"},
+		{"harness_compat_0045", "0045_legacy_runtime_schema_views"},
 	} {
 		t.Run(baseline.schema, func(t *testing.T) {
 			cfg := pool.Config()

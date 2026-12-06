@@ -44,6 +44,7 @@ import (
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/reasoning"
+	"go-sre-harness/internal/rollbackguard"
 	"go-sre-harness/internal/sandbox"
 	"go-sre-harness/internal/scheduler"
 	"go-sre-harness/internal/security"
@@ -88,6 +89,18 @@ func Main() {
 		mode = os.Args[1]
 	}
 	switch mode {
+	case "compensation-retire":
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: harness compensation-retire")
+			os.Exit(2)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := rollbackguard.Run(ctx, os.Getenv, log); err != nil {
+			log.Error("compensation retirement failed", "err", err)
+			os.Exit(1)
+		}
+		return
 	case "hash-token":
 		if len(os.Args) != 3 {
 			fmt.Fprintln(os.Stderr, "usage: harness hash-token <token>")
@@ -140,7 +153,7 @@ func Main() {
 		os.Exit(code)
 	case "migrate", "all", "api", "worker", "scheduler":
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode %q (local|chat|memory|compact-eval|version|migrate|all|api|worker|scheduler|plugins|hash-token|work-bench|validate-config|doctor|release-gate)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode %q (local|chat|memory|compact-eval|version|migrate|all|api|worker|scheduler|plugins|hash-token|work-bench|validate-config|doctor|release-gate|compensation-retire)\n", mode)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
