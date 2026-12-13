@@ -89,8 +89,9 @@ type ActionSpec struct {
 	// FromProposal names a run stage whose result may propose
 	// {"proposed_action":{"name","target","args"}}; the proposal is only
 	// used when its name is in Allowed and its target is a Work subject.
-	FromProposal string   `json:"from_proposal,omitempty"`
-	Allowed      []string `json:"allowed,omitempty"`
+	FromProposal   string                  `json:"from_proposal,omitempty"`
+	Allowed        []string                `json:"allowed,omitempty"`
+	TargetByAction map[string]ActionTarget `json:"target_by_action,omitempty"`
 	// Effect verifies that the action took effect (separate from the Work
 	// outcome).
 	Effect *outcome.Spec `json:"effect,omitempty"`
@@ -422,6 +423,19 @@ func (s *Stage) normalize(l *Limits) error {
 			return fmt.Errorf("action.allowed is required with from_proposal")
 		case a.Name != "" && len(a.Allowed) > 0 && !slices.Contains(a.Allowed, a.Name):
 			return fmt.Errorf("action.name is not in action.allowed")
+		}
+		if len(a.TargetByAction) > 0 {
+			if a.Target != "" || a.FromProposal == "" || len(a.TargetByAction) != len(a.Allowed) {
+				return fmt.Errorf("target_by_action requires one binding per allowed proposal and no fixed target")
+			}
+			for _, name := range a.Allowed {
+				b := a.TargetByAction[name]
+				for _, ref := range []string{b.Subject, b.Target} {
+					if normalized, err := cpkit.NormalizeRef(ref); err != nil || normalized != ref {
+						return fmt.Errorf("invalid target binding for %q", name)
+					}
+				}
+			}
 		}
 		if a.Effect != nil {
 			if err := a.Effect.Normalize(); err != nil {

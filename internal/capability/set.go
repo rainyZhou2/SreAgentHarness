@@ -70,6 +70,7 @@ type Set struct {
 	actions    []action.Executor
 	metrics    map[string]outcome.MetricSource
 	templates  []work.Template
+	goals      []work.EventGoal
 	names      map[string]string // kind:name -> capability id
 
 	mu   sync.Mutex
@@ -132,10 +133,18 @@ func NewSet(opts Options, caps ...Capability) (*Set, error) {
 				r.info.Templates = append(r.info.Templates, t.ID)
 			}
 		}
+		if provider, ok := c.(plugin.EventGoalContributor); ok {
+			for _, goal := range provider.EventGoals() {
+				goal.Key.TenantID = opts.Tenant
+				s.goals = append(s.goals, goal)
+			}
+		}
 		s.infos = append(s.infos, r.info)
 	}
 	return s, nil
 }
+
+func (s *Set) EventGoals() []work.EventGoal { return append([]work.EventGoal(nil), s.goals...) }
 
 // WorkTemplates returns the scenario templates (plugin.TemplateContributor).
 func (s *Set) WorkTemplates() []work.Template { return append([]work.Template(nil), s.templates...) }

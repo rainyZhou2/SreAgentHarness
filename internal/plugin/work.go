@@ -54,6 +54,10 @@ type SourceNormalizers interface {
 	Normalizer(source string) (func(ctx context.Context, tenantID string, h http.Header, body []byte, now time.Time) ([]eventing.Envelope, error), bool)
 }
 
+type EventGoalContributor interface {
+	EventGoals() []work.EventGoal
+}
+
 // TemplateContributor is optionally implemented by a WorkExtension that
 // ships scenario Work templates. Operator-configured templates with the
 // same id win.

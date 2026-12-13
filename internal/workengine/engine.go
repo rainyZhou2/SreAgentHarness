@@ -258,14 +258,7 @@ func New(o Options) (*Engine, error) {
 	}
 	log = log.With("component", "work")
 	clock := o.Store.Clock
-	var templates []work.Template
-	for _, x := range o.Extensions {
-		if tc, ok := x.(plugin.TemplateContributor); ok {
-			templates = append(templates, tc.WorkTemplates()...)
-		}
-	}
-	// Operator templates come last: same id overrides the extension's.
-	cat, err := orchestration.NewCatalog(append(templates, o.Config.Templates...))
+	cat, eventGoals, err := extensionCatalog(o.Config.Templates, o.Extensions)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +384,7 @@ func New(o Options) (*Engine, error) {
 		}
 	}
 	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store}
-	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, Shadow: o.Flags.Shadow, Clock: clock,
+	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Shadow: o.Flags.Shadow, Clock: clock,
 		Log: log, Metrics: m, Sources: sources2, Changes: o.Store, Neighbors: neighbors(ws)}
 	svc := &orchestration.Service{Store: o.Store, Runs: runs, Catalog: cat, Clock: clock, Log: log,
 		AllowInlineTemplates: o.Flags.InlineTemplates, Queues: queues}
