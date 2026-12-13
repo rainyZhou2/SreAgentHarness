@@ -13,11 +13,12 @@ type EventGoalKey struct {
 }
 
 type EventGoal struct {
-	Key     EventGoalKey
-	Success outcome.Spec
-	Shadow  *outcome.Spec
-	StageID string
-	Targets map[string]string
+	Key      EventGoalKey
+	Success  outcome.Spec
+	Shadow   *outcome.Spec
+	StageID  string
+	Targets  map[string]string
+	Subjects []string
 }
 
 type ActionTarget struct {
@@ -26,7 +27,7 @@ type ActionTarget struct {
 }
 
 func (n *NewWork) BindEventGoal(g EventGoal) error {
-	if n.TenantID != g.Key.TenantID || n.Template.ID != g.Key.TemplateID || n.Goal.PrimarySubject() != g.Key.Subject {
+	if n.TenantID != g.Key.TenantID || n.Template.ID != g.Key.TemplateID || !slices.Contains(n.Goal.SubjectRefs, g.Key.Subject) {
 		return invalidf("event goal does not match tenant, template and subject")
 	}
 	success, err := machineSuccess(&g.Success)
@@ -47,6 +48,16 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 	var tpl Template
 	if err := json.Unmarshal(raw, &tpl); err != nil {
 		return err
+	}
+	for _, rawSubject := range g.Subjects {
+		target, err := cpkit.NormalizeRef(rawSubject)
+		if err != nil {
+			return invalidf("subject %q: %v", rawSubject, err)
+		}
+		if !slices.Contains(n.Goal.SubjectRefs, target) {
+			n.Goal.SubjectRefs = append(n.Goal.SubjectRefs, target)
+			n.Subjects = append(n.Subjects, SubjectLink{Kind: "subject", ID: target})
+		}
 	}
 	if len(g.Targets) == 0 {
 		n.Template, n.Goal.Success, n.Goal.Shadow = tpl, success, shadow

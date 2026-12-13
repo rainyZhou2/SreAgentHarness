@@ -90,6 +90,10 @@ func (s InferenceService) clone() InferenceService {
 		c := *s.Cost
 		s.Cost = &c
 	}
+	if s.ParallelIncident != nil {
+		b := *s.ParallelIncident
+		s.ParallelIncident = &b
+	}
 	s.Ingress = s.Ingress.clone()
 	return s
 }
@@ -100,8 +104,11 @@ func (s InferenceService) validateDiagnosis() error {
 			return fmt.Errorf("metrics.%s is not a metric name", k)
 		}
 	}
-	if s.TPOTSLO < 0 || s.E2ESLO < 0 || s.GPUsPerReplica < 0 {
-		return fmt.Errorf("SLOs and gpus_per_replica must not be negative")
+	if s.TPOTSLO < 0 || s.E2ESLO < 0 || s.StreamBreakSLO < 0 || s.StreamBreakSLO >= 1 || s.GPUsPerReplica < 0 {
+		return fmt.Errorf("SLOs and gpus_per_replica must not be negative (stream_break_slo_ratio in [0, 1))")
+	}
+	if s.StreamBreakSLO > 0 && s.Metrics["stream_breaks"] == "" {
+		return fmt.Errorf("stream_break_slo_ratio requires metrics.stream_breaks")
 	}
 	for name, p := range map[string]*ServingPool{"prefill": s.Prefill, "decode": s.Decode} {
 		if p == nil {
@@ -227,6 +234,20 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		}
 		g, err := s.gpuCountExpr()
 		return fmt.Sprintf("%s * %g", g, s.Cost.GPUHourUSD), true, err
+	case "stream_break_rate":
+		m, err := need("stream_breaks")
+		return fmt.Sprintf("sum(rate(%s%s[5m]))", m, sel), true, err
+	case "stream_break_ratio":
+		m, err := need("stream_breaks")
+		if err != nil {
+			return "", true, err
+		}
+		ttft := s.Metrics["ttft"]
+		if ttft == "" {
+			ttft = engines[s.Engine].ttft
+		}
+		count := strings.TrimSuffix(ttft, "_bucket") + "_count"
+		return fmt.Sprintf("clamp_max(sum(rate(%s%s[5m])) / (sum(rate(%s%s[5m])) > 0), 1)", m, sel, count, sel), true, nil
 	}
 	return "", false, nil
 }
@@ -257,6 +278,9 @@ func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, s
 	}
 	if s.metric("cache_hit_rate") != "" || s.metric("cache_hits") != "" && s.Metrics["cache_hits"] != "" {
 		read("cache_hit_rate", &snap.CacheHitRate)
+	}
+	if s.StreamBreakSLO > 0 || s.Metrics["stream_breaks"] != "" {
+		read("stream_break_ratio", &snap.StreamBreakRatio)
 	}
 }
 
@@ -325,6 +349,9 @@ func InferenceSuccess(s InferenceService) outcome.Spec {
 	}
 	if s.E2ESLO > 0 {
 		spec.AllOf = append(spec.AllOf, metric("e2e", "e2e_p95", "<", s.E2ESLO, false))
+	}
+	if s.StreamBreakSLO > 0 {
+		spec.AllOf = append(spec.AllOf, metric("stream_breaks", "stream_break_ratio", "<=", s.StreamBreakSLO, false))
 	}
 	if s.Cost != nil && s.Cost.MaxHourlyUSD > 0 {
 		spec.AllOf = append(spec.AllOf, metric("cost", "hourly_cost_usd", "<=", s.Cost.MaxHourlyUSD, false))

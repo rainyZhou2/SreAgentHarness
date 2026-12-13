@@ -413,7 +413,7 @@ func New(o Options) (*Engine, error) {
 		Launch:         att, Flags: o.Flags, store: o.Store, workBroker: o.WorkBroker, metrics: m, authority: authority, deployment: o.Deployment,
 		requested: requested, schema: o.Schema, capabilities: o.Capabilities, actionDescs: reg.Descriptors(), metricNames: names,
 		Orch: &orchestration.Orchestrator{Store: o.Store, Runs: runs, Actions: rt, Evaluator: ev, Clock: clock, Log: log,
-			Metrics: m, Owner: o.Owner, World: ws, Queues: queues, Pools: pools, Catalog: cat},
+			Metrics: m, Owner: o.Owner, World: ws, Queues: queues, Pools: pools, Catalog: cat, EventGoals: eventGoals},
 		Reconciler: &orchestration.Reconciler{Store: o.Store, Ingestor: ing, Actions: recovery, Clock: clock, Log: log, Metrics: m, Runs: runs, Inventory: runs,
 			Retention: inboxRetention(o.Flags)},
 		API: &workapi.API{Store: o.Store, Service: svc, Ingestor: ing, Actions: rt, World: ws, Clock: clock, Log: log,
