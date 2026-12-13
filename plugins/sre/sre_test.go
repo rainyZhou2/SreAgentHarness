@@ -579,11 +579,19 @@ func TestTrafficShift(t *testing.T) {
 		}
 	}
 	p := plan("traffic.shift", target, map[string]any{"weights": map[string]int{"stable": 100, "canary": 0}})
-	p.TargetUID = "previous-route"
+	p.TargetUID, p.TargetVersion = "previous-route", "3"
 	if _, err := a.Execute(ctx, p, "effect-t"); !errors.Is(err, action.ErrNotApplied) || puts != 0 {
 		t.Fatalf("recreated route: puts=%d err=%v", puts, err)
 	}
 	p.TargetUID = "live-route"
+	p.TargetVersion = "2"
+	if pf, _ := a.Preflight(ctx, p); pf.Allowed {
+		t.Fatal("stale route allowed")
+	}
+	if _, err := a.Execute(ctx, p, "effect-t"); !errors.Is(err, action.ErrNotApplied) || puts != 0 {
+		t.Fatalf("changed route: puts=%d err=%v", puts, err)
+	}
+	p.TargetVersion = "3"
 	pf, err := a.Preflight(ctx, p)
 	if err != nil || !pf.Allowed || pf.TargetVersion != "3" {
 		t.Fatalf("preflight: %+v %v", pf, err)
