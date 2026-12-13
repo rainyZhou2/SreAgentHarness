@@ -13,6 +13,7 @@ import (
 	"go-sre-harness/internal/capability"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/tools"
+	"go-sre-harness/internal/world"
 )
 
 // TrafficConfig configures traffic management on Istio VirtualServices,
@@ -40,8 +41,37 @@ func newTraffic(cfg TrafficConfig, k *kube) *traffic {
 func (t *traffic) ID() string      { return "traffic" }
 func (t *traffic) Version() string { return "1" }
 
-func vsPath(ns, name string) string {
-	return "/apis/networking.istio.io/v1beta1/namespaces/" + ns + "/virtualservices/" + name
+func vsCollectionPath(ns string) string {
+	return "/apis/networking.istio.io/v1beta1/namespaces/" + ns + "/virtualservices"
+}
+
+func vsPath(ns, name string) string { return vsCollectionPath(ns) + "/" + name }
+
+func (t *traffic) RegisterWorld(r capability.WorldRegistry) error {
+	return r.AddCollector("routes", 30*time.Second, capability.CollectorFunc(t.collect))
+}
+
+func (t *traffic) collect(ctx context.Context, _ time.Time) (capability.Observation, error) {
+	var o capability.Observation
+	type routeMetadata struct {
+		Metadata objMeta `json:"metadata"`
+	}
+	for _, ns := range t.k.namespaces() {
+		routes, err := listAll[routeMetadata](ctx, t.k, vsCollectionPath(ns), nil, 2000)
+		if err != nil {
+			return o, fmt.Errorf("list virtualservices in %s: %w", ns, err)
+		}
+		for _, r := range routes {
+			m := r.Metadata
+			if m.UID == "" || m.Generation < 1 || m.Namespace != ns || !dns1123.MatchString(m.Name) {
+				return o, fmt.Errorf("invalid virtualservice identity or generation in %s", ns)
+			}
+			ref := "virtualservice://" + ns + "/" + m.Name
+			observeKubeIdentity(&o, ref, "virtualservice", m)
+			o.Facts = append(o.Facts, fact(ref, "generation", strconv.FormatInt(m.Generation, 10), world.TrustFirstParty))
+		}
+	}
+	return o, nil
 }
 
 // virtualService keeps the raw object so updates preserve fields we do not
@@ -153,12 +183,12 @@ func (t *traffic) RegisterActions(r capability.ActionRegistry) error {
 type trafficShift struct{ t *traffic }
 
 func (a *trafficShift) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "traffic.shift", Version: "1", ResourceKinds: []string{"virtualservice"}, Risk: domain.RiskR2,
+	return action.Descriptor{Name: "traffic.shift", Version: "2", ResourceKinds: []string{"virtualservice"}, Risk: domain.RiskR2,
 		Description: "Set destination weights (summing to 100) on one HTTP route of an Istio VirtualService.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"route":{"type":"string"},` +
 			`"weights":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100}}},` +
 			`"required":["weights"],"additionalProperties":false}`),
-		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsRollback: true, BlastRadius: "service",
+		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsDryRun: true, VersionFact: "generation", BlastRadius: "service",
 		Timeout: time.Minute}
 }
 
@@ -181,7 +211,7 @@ func (a *trafficShift) plan(ctx context.Context, p action.Plan) (string, string,
 	if err != nil {
 		return ns, name, vs, 0, args, capability.BeforeWrite(err)
 	}
-	if !sameProviderObject(p, vs.meta) || vs.meta.UID == "" || vs.meta.ResourceVersion == "" {
+	if !sameProviderObject(p, vs.meta) || vs.meta.UID == "" || vs.meta.ResourceVersion == "" || vs.meta.Generation < 1 {
 		return ns, name, vs, 0, args, capability.NotApplied("virtualservice identity or resource version changed or is unavailable")
 	}
 	if p.TargetVersion != "" && p.TargetVersion != strconv.FormatInt(vs.meta.Generation, 10) {
@@ -205,6 +235,9 @@ func (a *trafficShift) plan(ctx context.Context, p action.Plan) (string, string,
 	}
 	cur := map[string]int{}
 	for _, d := range dests[idx] {
+		if _, duplicate := cur[d.key()]; duplicate || d.key() == "" {
+			return ns, name, vs, idx, args, capability.NotApplied("ambiguous destination %q", d.key())
+		}
 		cur[d.key()] = d.Weight
 	}
 	if len(cur) != len(args.Weights) {
@@ -257,6 +290,9 @@ func (a *trafficShift) Preflight(ctx context.Context, p action.Plan) (action.Pre
 }
 
 func (a *trafficShift) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
+	if p.TargetUID == "" || p.TargetVersion == "" {
+		return nil, capability.NotApplied("virtualservice UID and generation are required")
+	}
 	ns, name, vs, idx, args, err := a.plan(ctx, p)
 	if err != nil {
 		return nil, capability.BeforeWrite(err)

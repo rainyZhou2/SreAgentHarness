@@ -458,6 +458,9 @@ func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Obs
 	for _, n := range nodes {
 		ref := "node://" + n.Metadata.Name
 		observeKubeIdentity(&o, ref, "node", n.Metadata)
+		if n.Metadata.ResourceVersion != "" {
+			o.Facts = append(o.Facts, fact(ref, "resource_version", n.Metadata.ResourceVersion, t2))
+		}
 		ready, since := n.readyCondition()
 		o.Facts = append(o.Facts, fact(ref, "ready", strings.ToLower(ready), t2),
 			fact(ref, "unschedulable", strconv.FormatBool(n.Spec.Unschedulable), t2),
@@ -990,11 +993,11 @@ func nodeName(ref string) (string, error) {
 type nodeCordon struct{ c *kubernetes }
 
 func (n *nodeCordon) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "node.cordon", Version: "1", ResourceKinds: []string{"node"}, Risk: domain.RiskR2,
+	return action.Descriptor{Name: "node.cordon", Version: "2", ResourceKinds: []string{"node"}, Risk: domain.RiskR2,
 		Description:     "Mark a node unschedulable (new pods avoid it; running pods stay).",
 		InputSchema:     json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsDryRun: true, SupportsRollback: true,
-		RequiredFacts: []string{"ready"}, BlastRadius: "single_node", Timeout: 30 * time.Second}
+		RequiredFacts: []string{"ready"}, VersionFact: "resource_version", BlastRadius: "single_node", Timeout: 30 * time.Second}
 }
 
 func (n *nodeCordon) node(ctx context.Context, ref string) (string, k8sNode, error) {
@@ -1007,27 +1010,36 @@ func (n *nodeCordon) node(ctx context.Context, ref string) (string, k8sNode, err
 	return name, node, err
 }
 
+func (n *nodeCordon) check(ctx context.Context, p action.Plan) (string, k8sNode, error) {
+	name, node, err := n.node(ctx, p.TargetRef)
+	if err != nil {
+		return "", node, capability.BeforeWrite(err)
+	}
+	m := node.Metadata
+	if m.UID == "" || !sameProviderObject(p, m) || m.ResourceVersion == "" || (p.TargetVersion != "" && p.TargetVersion != m.ResourceVersion) {
+		return "", node, capability.NotApplied("node identity or resource version changed or is unavailable")
+	}
+	if node.Spec.Unschedulable {
+		return "", node, capability.NotApplied("node is already cordoned")
+	}
+	return name, node, nil
+}
+
 func (n *nodeCordon) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
-	_, node, err := n.node(ctx, p.TargetRef)
+	_, node, err := n.check(ctx, p)
 	if err != nil {
 		return refused(err.Error()), nil
 	}
-	if !sameProviderObject(p, node.Metadata) {
-		return refused("node was recreated after approval"), nil
-	}
-	if node.Spec.Unschedulable {
-		return refused("node is already cordoned"), nil
-	}
-	return action.PreflightResult{Allowed: true}, nil
+	return action.PreflightResult{Allowed: true, TargetVersion: node.Metadata.ResourceVersion}, nil
 }
 
 func (n *nodeCordon) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
-	name, node, err := n.node(ctx, p.TargetRef)
-	if err != nil {
-		return nil, capability.BeforeWrite(err)
+	if p.TargetUID == "" || p.TargetVersion == "" {
+		return nil, capability.NotApplied("node UID and resource version are required")
 	}
-	if !sameProviderObject(p, node.Metadata) {
-		return nil, capability.NotApplied("node was recreated after approval")
+	name, node, err := n.check(ctx, p)
+	if err != nil {
+		return nil, err
 	}
 	patch := patchOperation{Op: "add", Path: "/spec/unschedulable", Value: true}
 	if err := n.c.k.patchConditionally(ctx, "/api/v1/nodes/"+name, node.Metadata, key, patch, nil); err != nil {
