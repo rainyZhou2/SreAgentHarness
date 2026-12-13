@@ -582,6 +582,7 @@ func (g *gpuCap) toolStatus(ctx context.Context, _ string, args json.RawMessage)
 // ================= Inference (vLLM / SGLang) =================
 
 type inference struct {
+	trace  *traceSource
 	routes *traffic
 	capability.Base
 	p     promAPI
@@ -772,6 +773,11 @@ func diagnose(s InferenceService, snap snapshot, gpus []*gpuRow) Diagnosis {
 }
 
 func (i *inference) RegisterTools(r capability.ToolRegistry) error {
+	if i.trace != nil {
+		if err := r.AddTool(i.trace.tool()); err != nil {
+			return err
+		}
+	}
 	return r.AddTool(&tools.Func{Desc: tools.Descriptor{Name: "inference.diagnose", Version: "2", Risk: domain.RiskR0, Trust: "T3",
 		Source: "native", TargetArg: "service",
 		Description: "Serving state of an inference service (TTFT p95, queue, KV cache, throughput, GPU faults) with ranked mitigation options. Estimates require approval and fresh preflight before action.",
