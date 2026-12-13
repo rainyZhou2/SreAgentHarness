@@ -94,6 +94,9 @@ func ScriptedModel(s Strategy) *scripted.Provider {
 			return scripted.Script{Text: d.ReasonSummary, ToolCalls: []gw.ToolCall{{Name: d.Tool.Name, Args: d.Tool.Args}}}, nil
 		}
 		concl := map[string]any{"answer": d.Answer, "reason_summary": d.ReasonSummary}
+		if d.ProposedAction != nil {
+			concl["proposed_action"] = d.ProposedAction
+		}
 		if len(d.Hypotheses) > 0 {
 			concl["hypotheses"] = d.Hypotheses
 		}

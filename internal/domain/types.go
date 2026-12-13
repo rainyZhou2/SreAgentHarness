@@ -287,6 +287,7 @@ type ToolCall struct {
 }
 
 type Hypothesis struct {
+	Category           string   `json:"category,omitempty"`
 	ID                 string   `json:"id"`
 	Statement          string   `json:"statement"`
 	Status             string   `json:"status"` // UNVERIFIED | VERIFIED | REFUTED
@@ -315,14 +316,15 @@ const (
 // Decision is the auditable Decision Trace artifact of a reason step (§7.3).
 // It is an explicitly produced explanation, not the model's hidden reasoning.
 type Decision struct {
-	SchemaVersion int          `json:"schema_version"`
-	Kind          DecisionKind `json:"kind"`
-	Intent        Intent       `json:"intent,omitempty"`
-	ReasonSummary string       `json:"reason_summary"`
-	Hypotheses    []Hypothesis `json:"hypotheses,omitempty"`
-	Alternatives  []string     `json:"alternatives,omitempty"`
-	Answer        string       `json:"answer,omitempty"`
-	Tool          *ToolCall    `json:"tool,omitempty"`
+	ProposedAction *ActionProposal `json:"proposed_action,omitempty"`
+	SchemaVersion  int             `json:"schema_version"`
+	Kind           DecisionKind    `json:"kind"`
+	Intent         Intent          `json:"intent,omitempty"`
+	ReasonSummary  string          `json:"reason_summary"`
+	Hypotheses     []Hypothesis    `json:"hypotheses,omitempty"`
+	Alternatives   []string        `json:"alternatives,omitempty"`
+	Answer         string          `json:"answer,omitempty"`
+	Tool           *ToolCall       `json:"tool,omitempty"`
 	// Output is the structured result of a deterministic flow tool node.
 	Output            json.RawMessage `json:"flow_output,omitempty"`
 	EvidenceRefs      []string        `json:"evidence_refs,omitempty"`

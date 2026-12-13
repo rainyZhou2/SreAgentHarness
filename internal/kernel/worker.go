@@ -999,6 +999,9 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 		result := map[string]any{
 			"answer": decision.Answer, "intent": decision.Intent, "hypotheses": decision.Hypotheses,
 			"thought": decision.Thought, "decision_ref": outRef}
+		if decision.ProposedAction != nil && kernelStop == "" {
+			result["proposed_action"] = decision.ProposedAction
+		}
 		if len(decision.Output) > 0 {
 			result["flow_output"] = decision.Output
 		}
