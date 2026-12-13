@@ -5,6 +5,7 @@ package sre
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -26,6 +27,9 @@ func TestReadOnlyServingEnvironment(t *testing.T) {
 	if err := dec.Decode(&cfg); err != nil {
 		t.Fatal(err)
 	}
+	if dec.Decode(new(any)) != io.EOF {
+		t.Fatal("trailing configuration data")
+	}
 	if cfg.AIInfra == nil || cfg.Kubernetes == nil {
 		t.Fatal("ai_infra and kubernetes are required")
 	}
@@ -41,37 +45,34 @@ func TestReadOnlyServingEnvironment(t *testing.T) {
 			i = inf
 		}
 	}
-	if i == nil {
+	if i == nil || len(i.order) == 0 {
 		t.Fatal("configure inference services")
 	}
+	reportPath := os.Getenv("HARNESS_INFERENCE_REPORT")
+	samples := 1
+	if reportPath != "" {
+		samples = 3
+	}
+	var results []servingAssessment
 	for _, ref := range i.order {
 		s := i.byRef[ref]
 		t.Run(s.Engine+"/"+ref, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
-			snap, err := i.snapshot(ctx, s)
-			if err != nil || snap.TTFTp95 == nil || *snap.TTFTp95 <= 0 || snap.GenTokens == nil || *snap.GenTokens <= 0 {
-				t.Fatalf("active latency and token observations required: %v", err)
-			}
-			if s.Prefill == nil && s.Decode == nil {
-				t.Fatal("configure at least one pool")
-			}
-			for name, pool := range map[string]*ServingPool{"prefill": s.Prefill, "decode": s.Decode} {
-				if pool == nil {
-					continue
+			for j := 0; j < samples; j++ {
+				if j > 0 {
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case <-time.After(15 * time.Second):
+					}
 				}
-				expr, err := s.expr(name + "_queue")
+				a, err := i.assessServing(ctx, s)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if q, ok, err := i.p.scalar(ctx, expr); err != nil || !ok || q < 0 {
-					t.Fatalf("%s queue unavailable: %v", name, err)
-				}
-				opt := i.scaleOption(ctx, s, pool, name, snap)
-				if opt.Blocked != "" || opt.ExtraGPUs <= 0 {
-					t.Fatalf("%s scale-out preflight: %s", name, opt.Blocked)
-				}
-				t.Logf("%s preflight target %d, additional GPUs %d", name, opt.Replicas, opt.ExtraGPUs)
+				results = append(results, a)
+				t.Logf("sample %d, latency within target %v, pool forecasts %+v", j+1, a.WithinLatencySLO, a.Forecasts)
 			}
 			if i.routes != nil {
 				for target, f := range i.routes.cfg.Failover {
@@ -83,5 +84,19 @@ func TestReadOnlyServingEnvironment(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	if reportPath != "" && !t.Failed() {
+		output, err := os.OpenFile(reportPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.NewEncoder(output).Encode(results); err != nil {
+			output.Close()
+			t.Fatal(err)
+		}
+		if err := output.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

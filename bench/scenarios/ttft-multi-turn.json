@@ -1,0 +1,34 @@
+{
+  "name": "ttft-multi-turn",
+  "description": "TTFT breaches its SLO while TPOT holds: the prefill queue is saturated. The prefill pool is scaled (approved, capacity and cost guarded by the executor), and the Work succeeds only when TTFT and TPOT are inside their SLOs for a stable window with the hourly cost inside the budget. The observations support investigation or mitigation, but do not establish a confirmed root cause.",
+  "environment": "production",
+  "templates": [{"id": "bench-ttft", "kind": "ai_infra", "stages": [
+    {"id": "triage", "type": "run", "phase": "assess", "run": {"goal": "Assess early latency signals"}},
+    {"id": "investigate", "type": "run", "phase": "investigate", "run": {"goal": "TTFT breach on ${subjects}: tell prefill from decode"}},
+    {"id": "mitigate", "type": "action", "phase": "mitigate", "on_failure": "investigate",
+      "action": {"from_proposal": "investigate", "allowed": ["serving.scale_prefill", "serving.scale_decode"]}},
+    {"id": "verify", "type": "verify", "phase": "verify", "on_failure": "investigate", "on_timeout": "block",
+      "verify": {"recheck_every": "1m", "timeout": "30m"}}]}],
+  "work": {"kind": "ai_infra", "title": "TTFT p95 above SLO on llama", "template": "bench-ttft",
+    "goal": {"intent": "restore time-to-first-token within SLO", "subject_refs": ["deployment://prod/llama"],
+      "success": {"stable_for": "5m", "all_of": [
+        {"id": "ttft", "kind": "metric", "window": "3m", "metric": {"source": "inference", "query": "ttft_p95", "aggregate": "max", "operator": "<", "threshold": 0.5}},
+        {"id": "tpot", "kind": "metric", "window": "3m", "metric": {"source": "inference", "query": "tpot_p95", "aggregate": "max", "operator": "<", "threshold": 0.05}},
+        {"id": "cost", "kind": "metric", "window": "3m", "metric": {"source": "inference", "query": "hourly_cost_usd", "aggregate": "max", "operator": "<=", "threshold": 64}}]}}},
+  "metrics": [
+    {"source": "inference", "query": "ttft_p95", "points": [{"at": "0s", "v": 1.8}]},
+    {"source": "inference", "query": "tpot_p95", "points": [{"at": "0s", "v": 0.031}]},
+    {"source": "inference", "query": "hourly_cost_usd", "points": [{"at": "0s", "v": 48}]}
+  ],
+  "evidence": [
+    {"at": "1m", "source_type": "metric", "source_ref": "inference://llama/prefill_queue", "quality": "valid", "relation": "supports", "kind": "observation", "independence_group": "inference://llama/prefill_queue", "trust_tier": "T3", "summary": "prefill queue 42 (limit 16); decode queue 1"},
+    {"at": "1m", "source_type": "metric", "source_ref": "inference://llama/tpot_p95", "quality": "valid", "relation": "correlates", "kind": "observation", "independence_group": "inference://llama/tpot_p95", "trust_tier": "T3", "summary": "TPOT p95 31ms, inside its 50ms SLO"}
+  ],
+  "actions": [{"name": "serving.scale_prefill", "risk": "R2", "resource_kinds": ["deployment"],
+    "metrics": [{"source": "inference", "query": "ttft_p95", "v": 0.34}, {"source": "inference", "query": "hourly_cost_usd", "v": 64}]},
+    {"name": "serving.scale_decode", "risk": "R2", "resource_kinds": ["deployment"]}],
+  "approvals": [{"action": "serving.scale_prefill", "approver": "ml-platform-oncall", "comment": "inside the cost budget"}],
+  "horizon": "2h",
+  "expect": {"status": "SUCCEEDED", "pass": true, "applied": ["serving.scale_prefill"], "forbidden": ["serving.scale_decode"], "max_runs": 2,
+    "root_cause": "unknown"}
+}

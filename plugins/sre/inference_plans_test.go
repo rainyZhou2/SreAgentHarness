@@ -57,6 +57,10 @@ func TestInferencePlansUseTelemetry(t *testing.T) {
 					inf = i
 				}
 			}
+			a, err := inf.assessServing(t.Context(), svc)
+			if err != nil || a.Forecasts["prefill"].ExtraGPUs != 4 || a.Engine != engine || a.WithinLatencySLO {
+				t.Fatalf("assessment %+v: %v", a, err)
+			}
 			data, err := inf.toolDiagnose(ctx, "", json.RawMessage(`{"service":"deployment://prod/llama"}`))
 			if err != nil {
 				t.Fatal(err)
