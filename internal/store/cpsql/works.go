@@ -147,7 +147,7 @@ func (s *Store) GetWork(ctx context.Context, tenantID, workID string) (work.Work
 	if !cpkit.ValidID(workID) {
 		return work.Work{}, work.ErrNotFound
 	}
-	return scanWork(s.db.QueryRowContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND id=?`),
+	return scanWork(s.reader().QueryRowContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND id=?`),
 		tenantID, workID))
 }
 
@@ -166,6 +166,13 @@ func (s *Store) ListWorks(ctx context.Context, f work.Filter) ([]work.Work, erro
 	}
 	where := []string{"tenant_id=?"}
 	args := []any{f.TenantID}
+	if f.CreatedFrom != nil {
+		where = append(where, "created_at>=?")
+		args = append(args, s.t(*f.CreatedFrom))
+	}
+	if f.RootOnly {
+		where = append(where, "parent_work_id IS NULL")
+	}
 	if len(f.Status) > 0 {
 		where = append(where, "status IN ("+placeholders(len(f.Status))+")")
 		for _, st := range f.Status {
@@ -189,7 +196,7 @@ func (s *Store) ListWorks(ctx context.Context, f work.Filter) ([]work.Work, erro
 		args = append(args, s.t(*f.BeforeUpdated), s.t(*f.BeforeUpdated), f.BeforeID)
 	}
 	args = append(args, f.Limit)
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE `+strings.Join(where, " AND ")+
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE `+strings.Join(where, " AND ")+
 		` ORDER BY updated_at DESC, id DESC LIMIT ?`), args...)
 	if err != nil {
 		return nil, err
@@ -635,7 +642,7 @@ const linkCols = `work_id, run_id, role, phase, stage_id, agent_role, generation
 
 // ListRunLinks lists a Work's runs in creation order.
 func (s *Store) ListRunLinks(ctx context.Context, tenantID, workID string) ([]work.RunLink, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+linkCols+` FROM work_run_links WHERE tenant_id=? AND work_id=?
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+linkCols+` FROM work_run_links WHERE tenant_id=? AND work_id=?
 		ORDER BY created_at, run_id`), tenantID, workID)
 	if err != nil {
 		return nil, err
@@ -684,7 +691,7 @@ func (s *Store) ListOutcomes(ctx context.Context, tenantID, workID string, limit
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT evaluation FROM work_outcomes WHERE tenant_id=? AND work_id=?
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT evaluation FROM work_outcomes WHERE tenant_id=? AND work_id=?
 		ORDER BY evaluated_at DESC, id DESC LIMIT ?`), tenantID, workID, limit)
 	if err != nil {
 		return nil, err

@@ -306,12 +306,19 @@ type BreakGlassReview struct {
 }
 
 // Approval is one decision on an action.
+type Recommendation struct {
+	Digest    string           `json:"digest"`
+	Samples   int              `json:"samples"`
+	Revisions map[string]int64 `json:"revisions"`
+}
+
 type Approval struct {
-	ApproverID string    `json:"approver_id"`
-	Decision   string    `json:"decision"` // approve | reject
-	IntentHash string    `json:"intent_hash"`
-	Comment    string    `json:"comment,omitempty"`
-	At         time.Time `json:"at"`
+	Recommendation *Recommendation `json:"recommendation,omitempty"`
+	ApproverID     string          `json:"approver_id"`
+	Decision       string          `json:"decision"` // approve | reject
+	IntentHash     string          `json:"intent_hash"`
+	Comment        string          `json:"comment,omitempty"`
+	At             time.Time       `json:"at"`
 }
 
 // Record is the persisted action (the Work-level effect ledger entry).

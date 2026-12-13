@@ -679,7 +679,7 @@ func (s *Store) WorkGraph(ctx context.Context, tenantID, workID string) (work.Gr
 	if g.RootID == "" {
 		g.RootID = w.ID
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND (id=? OR root_work_id=?)
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND (id=? OR root_work_id=?)
 		ORDER BY depth, created_at, id LIMIT ?`), tenantID, g.RootID, g.RootID, work.MaxGraphNodes)
 	if err != nil {
 		return g, err
@@ -707,7 +707,7 @@ func (s *Store) WorkGraph(ctx context.Context, tenantID, workID string) (work.Gr
 	g.Limits = g.Limits.WithDefaults()
 	held := map[string]bool{}
 	if len(ids) > 0 {
-		erows, err := s.db.QueryContext(ctx, s.q(`SELECT parent_work_id, child_work_id, dependency_kind, predicate_ref, required,
+		erows, err := s.reader().QueryContext(ctx, s.q(`SELECT parent_work_id, child_work_id, dependency_kind, predicate_ref, required,
 			satisfied_at FROM work_dependencies WHERE tenant_id=? AND child_work_id IN (`+placeholders(len(ids))+`)
 			ORDER BY created_at, parent_work_id`), append([]any{tenantID}, anys(ids)...)...)
 		if err != nil {

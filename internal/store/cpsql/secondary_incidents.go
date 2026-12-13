@@ -17,7 +17,7 @@ func (s *Store) SecondaryIncidentsFor(ctx context.Context, tenantID, sourceWorkI
 	if s.d == Postgres {
 		actionJoin = "a.id::text=ca.subject_id"
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+workCols+`, cause_action_id, action_work_id FROM (
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+workCols+`, cause_action_id, action_work_id FROM (
 		SELECT w.*, ca.subject_id AS cause_action_id, a.work_id AS action_work_id
 		FROM work_subject_links cw
 		JOIN agent_works w ON w.tenant_id=cw.tenant_id AND w.id=cw.work_id
