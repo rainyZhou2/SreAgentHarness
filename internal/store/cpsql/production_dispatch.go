@@ -12,6 +12,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/security"
 )
 
@@ -21,7 +22,13 @@ func (s *Store) ClaimDispatch(ctx context.Context, record action.Record, version
 	if record.State != action.StateDispatched {
 		return record, action.ErrInvalidState
 	}
-	return s.updateAction(ctx, record, version, &claim)
+	out, err := s.updateAction(ctx, record, version, &claim)
+	if errors.Is(err, quota.ErrExhausted) {
+		if qerr := s.queueCapacity(ctx, record); qerr != nil {
+			return out, qerr
+		}
+	}
+	return out, err
 }
 
 func (s *Store) claimActionDispatch(ctx context.Context, tx *sql.Tx, stored, dispatch action.Record, claim *action.DispatchClaim, preauthorized bool) error {

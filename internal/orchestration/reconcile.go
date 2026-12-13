@@ -53,6 +53,10 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	if r.SweepEvery <= 0 {
 		r.SweepEvery = 30 * time.Second
 	}
+	budgetCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); r.runBudgetReconciliation(budgetCtx) }()
+	defer func() { stop(); <-done }()
 	t := time.NewTicker(r.Interval)
 	defer t.Stop()
 	lastSweep := time.Time{}
@@ -159,6 +163,28 @@ func (r *Reconciler) Sweep(ctx context.Context) {
 		case res.PayloadsStripped > 0 || res.Deleted > 0:
 			r.log().Info("inbox retention", "payloads_stripped", res.PayloadsStripped, "deleted", res.Deleted)
 			r.Metrics.inboxPurged(res.PayloadsStripped, res.Deleted)
+		}
+	}
+}
+
+func (r *Reconciler) runBudgetReconciliation(ctx context.Context) {
+	ticker := time.NewTicker(r.SweepEvery)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		budgetCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+		n, err := r.Store.ReconcileBudgets(budgetCtx, r.Clock.Now())
+		stop()
+		if err != nil && ctx.Err() == nil {
+			r.log().Error("action budget reconciliation failed", "err", err)
+		}
+		if n > 0 {
+			r.log().Warn("repaired terminal action reservations", "actions", n)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }

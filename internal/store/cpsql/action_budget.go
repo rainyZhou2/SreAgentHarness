@@ -19,7 +19,7 @@ func actionBudgetKey(id, resource, scope string) string {
 // Dispatch reservations live until the effect is settled, independent of worker leases.
 var actionHoldUntil = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 
-func (s *Store) reserveActionBudget(ctx context.Context, tx *sql.Tx, rec action.Record, claim *action.DispatchClaim) error {
+func (s *Store) reserveActionBudget(ctx context.Context, tx *sql.Tx, rec action.Record, claim *action.DispatchClaim, priority int) error {
 	if claim == nil {
 		if len(rec.Resources) != 0 {
 			return fmt.Errorf("%w: resource quote required", action.ErrPrecondition)
@@ -33,6 +33,11 @@ func (s *Store) reserveActionBudget(ctx context.Context, tx *sql.Tx, rec action.
 	quotes := slices.Clone(claim.Resources)
 	slices.SortFunc(quotes, func(a, b quota.Quote) int { return quota.CompareDemand(a.Demand, b.Demand) })
 	for _, q := range quotes {
+		if q.Cluster != "" {
+			if err := s.reservePlacement(ctx, tx, rec, q, priority); err != nil {
+				return err
+			}
+		}
 		if err := s.reserveActionUnits(ctx, tx, rec, q); err != nil {
 			return err
 		}
@@ -74,11 +79,16 @@ func (s *Store) reserveActionUnits(ctx context.Context, tx *sql.Tx, rec action.R
 
 func (s *Store) releaseActionBudget(ctx context.Context, tx *sql.Tx, rec action.Record) error {
 	for _, n := range rec.Resources {
+		if n.Cluster != "" {
+			if err := s.releasePlacement(ctx, tx, rec, n); err != nil {
+				return err
+			}
+		}
 		now := s.now()
 		res, err := tx.ExecContext(ctx, s.q(`UPDATE admission_budgets SET reserved=reserved-?,version=version+1,
 			updated_at=CASE WHEN ? AND updated_at<? THEN ? ELSE updated_at END
 			WHERE tenant_id=? AND queue=? AND resource=? AND reserved>=?`),
-			n.Units, rec.State == action.StateVerified, s.t(now), s.t(now), rec.TenantID, n.Scope, n.Resource, n.Units)
+			n.Units, rec.State != action.StateFailed, s.t(now), s.t(now), rec.TenantID, n.Scope, n.Resource, n.Units)
 		if err != nil {
 			return err
 		}

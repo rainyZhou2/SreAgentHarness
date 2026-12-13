@@ -8,25 +8,36 @@ import (
 )
 
 const (
+	ResourceTraffic    = "failover_rps"
 	ResourceGPU        = "gpu_devices"
 	ResourceHourlyCost = "hourly_usd_micros"
 	MaxObservationAge  = 2 * time.Minute
 )
 
+type NodeCapacity struct {
+	UID  string
+	Free int64
+}
+
 type Demand struct {
-	Resource string `json:"resource"`
-	Scope    string `json:"scope"`
-	Units    int64  `json:"units"`
+	Cluster    string `json:"cluster,omitempty"`
+	Device     string `json:"device,omitempty"`
+	PerReplica int64  `json:"per_replica,omitempty"`
+	Resource   string `json:"resource"`
+	Scope      string `json:"scope"`
+	Units      int64  `json:"units"`
 }
 
 type Quote struct {
+	PhysicalLimit int64          `json:"physical_limit,omitempty"`
+	Nodes         []NodeCapacity `json:"-"`
 	Demand
 	Available  int64     `json:"available"`
 	ObservedAt time.Time `json:"observed_at"`
 }
 
 func ActionResource(resource string) bool {
-	return resource == ResourceGPU || resource == ResourceHourlyCost
+	return resource == ResourceTraffic || resource == ResourceGPU || resource == ResourceHourlyCost
 }
 
 func CompareDemand(a, b Demand) int {
@@ -42,6 +53,22 @@ func Demands(quotes []Quote) ([]Demand, error) {
 	for _, q := range quotes {
 		if !ActionResource(q.Resource) || q.Scope == "" || q.Units <= 0 || q.Available < 0 || q.ObservedAt.IsZero() {
 			return nil, fmt.Errorf("%w: invalid action resource quote", ErrInvalid)
+		}
+		if q.Resource == ResourceTraffic {
+			if q.Cluster == "" || q.Device != "" || q.PerReplica != 0 || len(q.Nodes) != 0 {
+				return nil, fmt.Errorf("%w: invalid remote capacity", ErrInvalid)
+			}
+		} else if q.Cluster != "" || q.PerReplica != 0 || q.Device != "" || len(q.Nodes) != 0 {
+			if q.Resource != ResourceGPU || q.Cluster == "" || q.Device == "" || q.PerReplica < 1 || q.Units%q.PerReplica != 0 || len(q.Nodes) == 0 {
+				return nil, fmt.Errorf("%w: invalid node placement", ErrInvalid)
+			}
+			seen := map[string]bool{}
+			for _, n := range q.Nodes {
+				if n.UID == "" || seen[n.UID] || n.Free < 0 {
+					return nil, fmt.Errorf("%w: invalid node capacity", ErrInvalid)
+				}
+				seen[n.UID] = true
+			}
 		}
 		needs = append(needs, q.Demand)
 	}
