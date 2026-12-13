@@ -44,7 +44,7 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	}
 	defer ks.Close()
 	dryRun := false
-	fk := &fakeKube{gen: 7, image: "checkout:v2", anno: map[string]string{revisionAnno: "2"}}
+	fk := &fakeKube{gpus: 1, pendingRollout: true, gen: 7, image: "checkout:v2", anno: map[string]string{revisionAnno: "2", replicaOwner: "sre-harness"}}
 	ksrv := serve(t, fk.handler)
 	prom := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		v := "6"
@@ -166,6 +166,16 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 		if h.Owner != got.ID || h.WorkID != w.ID || h.WorkGeneration != w.Generation {
 			t.Fatalf("wrong owner: %+v", h)
 		}
+	}
+	fk.mu.Lock()
+	fk.pendingRollout = false
+	fk.mu.Unlock()
+	verified, err := resumed.Actions.VerifyEffect(ctx, "acme", got.ID, time.Now().Add(time.Minute))
+	if err != nil || verified.State != action.StateVerified {
+		t.Fatalf("ready after handoff: %s %v", verified.State, err)
+	}
+	if holds, err = s.ActiveReservations(ctx, "acme", 20); err != nil || len(holds) != 0 {
+		t.Fatalf("holds after convergence: %+v %v", holds, err)
 	}
 	ev.TenantID = "other"
 	if r, _, err := engine.Ingestor.Ingest(ctx, ev); err != nil || r.WorkID != "" {

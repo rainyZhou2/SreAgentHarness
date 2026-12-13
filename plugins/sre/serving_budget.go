@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+	"strings"
 	"time"
 
 	"go-sre-harness/internal/capability"
@@ -23,7 +24,17 @@ func (a *servingScale) scaleOutBudget(ctx context.Context, sp scalePlan) ([]quot
 	}
 	need := delta * int64(gpr)
 	evaluation := time.Now()
-	sample, ok, err := a.i.p.scalarAt(ctx, `min(timestamp(DCGM_FI_DEV_GPU_UTIL))`, evaluation)
+	quote, err := a.capacity(ctx, sp, int64(gpr), delta)
+	if err != nil {
+		return nil, err
+	}
+	series := "DCGM_FI_DEV_GPU_UTIL"
+	idle := `DCGM_FI_DEV_GPU_UTIL{pod=""}`
+	if profile, ok := strings.CutPrefix(quote.Device, "nvidia.com/mig-"); ok {
+		series = fmt.Sprintf(`DCGM_FI_DEV_GPU_UTIL{GPU_I_PROFILE=%q}`, profile)
+		idle = fmt.Sprintf(`DCGM_FI_DEV_GPU_UTIL{GPU_I_PROFILE=%q,pod=""}`, profile)
+	}
+	sample, ok, err := a.i.p.scalarAt(ctx, "min(timestamp("+series+"))", evaluation)
 	if err != nil || !ok || sample <= 0 || sample > float64(evaluation.Unix()+1) {
 		return nil, capability.NotApplied("GPU observation time is unavailable")
 	}
@@ -31,14 +42,23 @@ func (a *servingScale) scaleOutBudget(ctx context.Context, sp scalePlan) ([]quot
 	if age := time.Since(at); age < 0 || age > quota.MaxObservationAge {
 		return nil, fmt.Errorf("%w: stale GPU observation", quota.ErrExhausted)
 	}
-	free, ok, err := a.i.p.scalarAt(ctx, `count(DCGM_FI_DEV_GPU_UTIL{pod=""})`, evaluation)
+	free, ok, err := a.i.p.scalarAt(ctx, "count("+idle+")", evaluation)
 	if err != nil || !validGPUCount(free) {
 		return nil, capability.NotApplied("free GPU capacity cannot be read")
 	}
 	if !ok || int64(free) < need {
 		return nil, fmt.Errorf("%w: scaling out needs %d idle GPUs, %.0f are free", quota.ErrExhausted, need, free)
 	}
-	quotes := []quota.Quote{{Demand: quota.Demand{Resource: quota.ResourceGPU, Scope: quota.AnyQueue, Units: need}, Available: int64(free), ObservedAt: at}}
+	quote.ObservedAt = at
+	quote.PhysicalLimit = int64(free)
+	quote.Available = min(quote.Available, int64(free))
+	if cap := sp.pool.MaxPendingGPUs; cap > 0 {
+		if need > cap {
+			return nil, capability.NotApplied("request exceeds tenant pool GPU limit")
+		}
+		quote.Available = min(quote.Available, cap)
+	}
+	quotes := []quota.Quote{quote}
 	c := sp.svc.Cost
 	if c == nil || c.MaxHourlyUSD <= 0 {
 		return quotes, nil

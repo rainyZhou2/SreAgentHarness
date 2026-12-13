@@ -8,12 +8,16 @@ import (
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/capability"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/outcome"
 )
 
 // ServingPool is one pool of a prefill/decode-separated deployment.
 type ServingPool struct {
+	RollbackTTFT   float64             `json:"rollback_ttft_seconds,omitempty"`
+	Cooldown       capability.Duration `json:"cooldown,omitempty"`
+	MaxPendingGPUs int64               `json:"max_pending_gpus,omitempty"`
 	// Ref is the pool's Deployment (deployment://<ns>/<name>).
 	Ref string `json:"ref"`
 	// Selector is the PromQL label matcher of the pool's series.
@@ -107,7 +111,10 @@ func (s InferenceService) validateDiagnosis() error {
 		if !selectorRe.MatchString(p.Selector) {
 			return fmt.Errorf("%s.selector must be label matchers", name)
 		}
-		if p.MaxReplicas < 1 || p.MinReplicas < 0 || p.MinReplicas > p.MaxReplicas || p.MaxStep < 0 || p.GPUsPerReplica < 0 {
+		if p.RollbackTTFT != 0 && p.RollbackTTFT <= s.TTFTSLO {
+			return fmt.Errorf("%s rollback_ttft_seconds must exceed the TTFT SLO", name)
+		}
+		if p.Cooldown < 0 || p.MaxPendingGPUs < 0 || p.MaxReplicas < 1 || p.MinReplicas < 0 || p.MinReplicas > p.MaxReplicas || p.MaxStep < 0 || p.GPUsPerReplica < 0 {
 			return fmt.Errorf("%s: need 0 <= min_replicas <= max_replicas and max_replicas >= 1", name)
 		}
 		if p.MinReplicas == 0 {
