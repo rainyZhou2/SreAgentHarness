@@ -188,21 +188,44 @@ jobs:
       - name: Offline approval and recovery contract
         run: BASE_URL= scripts/work/demo.sh
       - name: load (SQLite)
-        run: ./harness work-bench load -budget bench/load-budget.json -out load-sqlite.json
+        run: ./harness work-bench load -budget bench/load-budget.json -out .tmp/release-proof/load-sqlite.json
       - name: load (PostgreSQL)
         env:
           HARNESS_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
         run: |
           ./harness migrate
-          ./harness work-bench load -store postgres -budget bench/load-budget.json -out load-postgres.json
+          ./harness work-bench load -store postgres -budget bench/load-budget.json -out .tmp/release-proof/load-postgres.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bench-results
-          path: |
-            .tmp/release-proof/
-            load-*.json
+          path: .tmp/release-proof/
           include-hidden-files: true
+
+  distribution:
+    name: Container, chart and installer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.18.6
+      - name: Exercise binary install and checksum rejection
+        run: |
+          scripts/release/package-cli.sh v0.0.0 linux/amd64
+          scripts/release/check-install.sh v0.0.0
+      - name: Validate chart and image
+        run: |
+          docker build --build-arg VERSION=v0.0.0 -t sre-harness-acceptance:local .
+          docker run --rm --network none sre-harness-acceptance:local version | grep -F 'harness v0.0.0 '
+      - name: Test chart install, migration and upgrade on isolated Kind
+        timeout-minutes: 12
+        run: |
+          go install sigs.k8s.io/kind@v0.30.0
+          scripts/release/check-chart.sh --kind-local
 
   desktop:
     name: desktop app
