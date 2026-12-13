@@ -62,6 +62,8 @@ coverage.*
 /docs/superpowers/
 /docs/v2-control-plane.md
 /docs/architecture/
+/docs/research/
+/docs/inference-mitigation.zh-CN.md
 
 # workspace-local MCP/IDE config
 /.comate/
