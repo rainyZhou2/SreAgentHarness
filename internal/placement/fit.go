@@ -170,7 +170,7 @@ func Fit(spec v1.PodSpec, nodes []v1.Node, pods []v1.Pod, perReplica, replicas i
 		if slots > (math.MaxInt64-out.Available)/perReplica {
 			return out, fmt.Errorf("invalid allocatable capacity")
 		}
-		out.Nodes = append(out.Nodes, quota.NodeCapacity{UID: string(n.UID), Free: slots * perReplica})
+		out.Nodes = append(out.Nodes, quota.NodeCapacity{UID: string(n.UID), Name: n.Name, Free: slots * perReplica})
 		out.Available += slots * perReplica
 	}
 	if out.Available < replicas*perReplica {
