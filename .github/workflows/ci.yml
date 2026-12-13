@@ -19,6 +19,14 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  documentation:
+    name: Bilingual links, examples and diagrams
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/quality/docs.py
+      - run: python3 scripts/quality/architecture.py
+
   lint:
     name: gofmt + vet
     runs-on: ubuntu-latest

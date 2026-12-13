@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 384" role="img" aria-label="事故处置架构">
+<title>事故处置架构</title>
+<rect width="960" height="384" rx="18" fill="#101c32"/>
+<defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#86b9f8"/></marker></defs>
+<g font-family="system-ui, sans-serif" text-anchor="middle">
+<rect x="30" y="30" width="270" height="94" rx="12" fill="#1c3150" stroke="#365678"/>
+<text x="165" y="69" font-size="21" font-weight="600" fill="#f0f6ff">告警或请求</text>
+<text x="165" y="99" font-size="17" font-weight="400" fill="#c1d5ef">触发器 · API · CLI</text>
+<rect x="345" y="30" width="270" height="94" rx="12" fill="#1c3150" stroke="#365678"/>
+<text x="480" y="69" font-size="21" font-weight="600" fill="#f0f6ff">Work 引擎</text>
+<text x="480" y="99" font-size="17" font-weight="400" fill="#c1d5ef">目标 · 阶段 · Run</text>
+<rect x="660" y="30" width="270" height="94" rx="12" fill="#1c3150" stroke="#365678"/>
+<text x="795" y="69" font-size="21" font-weight="600" fill="#f0f6ff">证据与假设</text>
+<text x="795" y="99" font-size="17" font-weight="400" fill="#c1d5ef">SRE 插件 · 指标</text>
+<rect x="660" y="166" width="270" height="94" rx="12" fill="#1c3150" stroke="#365678"/>
+<text x="795" y="205" font-size="21" font-weight="600" fill="#f0f6ff">授权检查</text>
+<text x="795" y="235" font-size="17" font-weight="400" fill="#c1d5ef">范围 · 预算 · 审批</text>
+<rect x="345" y="166" width="270" height="94" rx="12" fill="#1c3150" stroke="#365678"/>
+<text x="480" y="205" font-size="21" font-weight="600" fill="#f0f6ff">动作运行时</text>
+<text x="480" y="235" font-size="17" font-weight="400" fill="#c1d5ef">记录 · 下发 · 核实</text>
+<rect x="30" y="166" width="270" height="94" rx="12" fill="#1c3150" stroke="#365678"/>
+<text x="165" y="205" font-size="21" font-weight="600" fill="#72e4cb">恢复验证</text>
+<text x="165" y="235" font-size="17" font-weight="400" fill="#c1d5ef">SLO · 稳定窗口</text>
+<path d="M300 77H338" stroke="#86b9f8" stroke-width="2.5" marker-end="url(#tip)"/>
+<path d="M615 77H653" stroke="#86b9f8" stroke-width="2.5" marker-end="url(#tip)"/>
+<path d="M795 124V159" stroke="#86b9f8" stroke-width="2.5" marker-end="url(#tip)"/>
+<path d="M660 213H622" stroke="#86b9f8" stroke-width="2.5" marker-end="url(#tip)"/>
+<path d="M345 213H307" stroke="#86b9f8" stroke-width="2.5" marker-end="url(#tip)"/>
+<rect x="30" y="290" width="900" height="67" rx="12" fill="#132c3e" stroke="#35716f"/>
+<text x="480" y="317" font-size="19" font-weight="600" fill="#72e4cb">持久化状态与事件账本</text>
+<text x="480" y="342" font-size="17" font-weight="400" fill="#c1d5ef">本地 SQLite   ·   团队 PostgreSQL   ·   跨进程通知 NATS JetStream</text>
+</g>
+</svg>

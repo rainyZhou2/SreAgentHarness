@@ -10,9 +10,15 @@
 <p align="center">
   <a href="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml"><img alt="CI · main" src="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="go.mod"><img alt="Go 1.26.12" src="https://img.shields.io/badge/Go-1.26.12-007D9C?logo=go&amp;logoColor=white"></a>
+  <a href="docs/distribution.md"><img alt="Docker and Helm" src="https://img.shields.io/badge/Docker-Helm-2368b6?logo=docker&amp;logoColor=white"></a>
   <a href="desktop/README.md"><img alt="Desktop · Wails v2" src="https://img.shields.io/badge/Desktop-Wails%20v2-C53D4E?logo=wails&amp;logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/License-Apache%202.0-166652"></a>
+  <a href="bench/benchmark.md"><img alt="WorkBench" src="bench/workbench.svg"></a>
   <a href="#deployment"><img alt="Storage · SQLite / PostgreSQL" src="https://img.shields.io/badge/Storage-SQLite%20%2F%20PostgreSQL-4169A1?logo=postgresql&amp;logoColor=white"></a>
-  <a href="deploy/k8s/harness.yaml"><img alt="Deploy · Kubernetes" src="https://img.shields.io/badge/Deploy-Kubernetes-326CE5?logo=kubernetes&amp;logoColor=white"></a>
+  <a href="deploy/helm/sre-agent-harness/"><img alt="Deploy · Kubernetes" src="https://img.shields.io/badge/Deploy-Kubernetes-326CE5?logo=kubernetes&amp;logoColor=white"></a>
   <a href="#incident-replay"><img alt="Inference · vLLM / SGLang" src="https://img.shields.io/badge/Inference-vLLM%20%2F%20SGLang-6554C0"></a>
 </p>
 
@@ -46,6 +52,8 @@ Watch the approval and the recovery check separately. A mismatched action hash g
 
 ## How it works
 
+![From an alert to verified recovery through the Work engine, approval, dispatch and shared storage](docs/images/architecture.svg)
+
 A **Work** tracks a goal such as “restore checkout availability” across restarts and approval waits. A **Run** is one attempt by an agent to investigate or plan. Several Runs can contribute to the same Work.
 
 | Stage | What the runtime checks |
@@ -59,6 +67,8 @@ A **Work** tracks a goal such as “restore checkout availability” across rest
 The [Work engine](internal/workengine/) coordinates goals. [SRE plugins](plugins/sre/) connect observability and infrastructure providers. Clients use the [HTTP API](docs/reference.md#api) or the [Go SDK](pkg/workclient/).
 
 ## Incident replay
+
+[Benchmark results](bench/benchmark.md) · [Multi-turn model comparison and GPU assessment](docs/evaluation.md)
 
 **Should a slow first token trigger more prefill replicas?** In [case 008](bench/cases/008_inference_ttft_queue_saturation.json), time to first token (TTFT) rises while time per output token (TPOT) stays within target. WorkBench replays the same queue backlog with different capacity and dispatch outcomes.
 
@@ -92,6 +102,8 @@ Each model can select a predefined action or abstain at one decision point. Appr
 
 ## Deployment
 
+[Install the CLI or deploy with Docker and Helm](docs/distribution.md) · [Release checks](docs/distribution.md#release-checks--发布检查)
+
 | Mode | Startup command | Use case |
 | --- | --- | --- |
 | [Desktop](desktop/README.md) | `desktop/build.sh run` | Wails v2 with a bundled SQLite runtime, or connect to a team server |
@@ -114,3 +126,5 @@ scripts/inference-acceptance.sh
 ```
 
 Explore the [custom harness example](examples/custom-harness/), [CI checks](.github/workflows/ci.yml) and [inference operations guide (Chinese)](plugins/sre/OPERATIONS.zh-CN.md).
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
