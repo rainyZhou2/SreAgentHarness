@@ -25,12 +25,13 @@ type Variant struct {
 	Faults   map[string]Fault `json:"faults,omitempty"`
 }
 type Trial struct {
-	Name        string   `json:"name"`
-	Model       string   `json:"model,omitempty"`
-	Strategy    string   `json:"strategy,omitempty"`
-	ScriptHash  string   `json:"script_hash"`
-	Result      Result   `json:"result"`
-	Regressions []string `json:"regressions,omitempty"`
+	Inference   *Inference `json:"inference,omitempty"`
+	Name        string     `json:"name"`
+	Model       string     `json:"model,omitempty"`
+	Strategy    string     `json:"strategy,omitempty"`
+	ScriptHash  string     `json:"script_hash"`
+	Result      Result     `json:"result"`
+	Regressions []string   `json:"regressions,omitempty"`
 }
 type Experiment struct {
 	CaseHash string  `json:"case_hash"`

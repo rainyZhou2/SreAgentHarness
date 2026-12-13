@@ -20,7 +20,7 @@ import (
 
 const workBenchUsage = `usage:
   harness work-bench run <case.json|dir> [-baseline summary.json] [-out results.json] [-write-baseline summary.json]
-  harness work-bench compare <case.json> -variants <variants.json> [-out comparison.json]
+  harness work-bench compare <case.json> -variants <variants.json> [-live decision.json] [-out comparison.json]
   harness work-bench timeline -tenant <id> -work <id> -out timeline.json
   harness work-bench playback <timeline.json> -at 15m
   harness work-bench record -tenant <id> -work <id> [-out case.json]     (needs HARNESS_DATABASE_URL)
@@ -46,6 +46,7 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	fs := flag.NewFlagSet("work-bench "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	at := fs.Duration("at", 0, "elapsed time since incident creation (playback)")
+	live := fs.String("live", "", "query the configured model endpoint with this decision specification")
 	variants := fs.String("variants", "", "JSON list of isolated replay variants")
 	baseline := fs.String("baseline", "", "baseline summary JSON (run)")
 	writeBaseline := fs.String("write-baseline", "", "write the run summary as a new baseline (run)")
@@ -94,7 +95,12 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 			fmt.Fprintln(stderr, "work-bench:", err)
 			return 2
 		}
-		report, err := runner.Compare(ctx, cases[0], list)
+		var report workbench.Experiment
+		if *live != "" {
+			report, err = liveComparison(ctx, runner, cases[0], list, *live, getenv)
+		} else {
+			report, err = runner.Compare(ctx, cases[0], list)
+		}
 		if err != nil {
 			fmt.Fprintln(stderr, "work-bench:", err)
 			return 1

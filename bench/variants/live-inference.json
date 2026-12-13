@@ -1,0 +1,4 @@
+[
+  {"name":"qwen-small","model":"ai/qwen2.5:0.5B-F16"},
+  {"name":"qwen-medium","model":"ai/qwen2.5:1.5B-F16"}
+]

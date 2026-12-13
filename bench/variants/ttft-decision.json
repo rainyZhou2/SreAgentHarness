@@ -1,0 +1,8 @@
+{
+  "stage":"investigate",
+  "at":"3m",
+  "options":[
+    {"name":"serving.scale_decode","target":"deployment://prod/llama","args":{"replicas":6}},
+    {"name":"serving.scale_prefill","target":"deployment://prod/llama","args":{"replicas":6}}
+  ]
+}

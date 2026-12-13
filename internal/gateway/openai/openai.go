@@ -19,8 +19,9 @@ import (
 )
 
 type Config struct {
-	BaseURL string // e.g. http://vllm:8000/v1
-	APIKey  string // optional for self-hosted servers
+	JSONDecision bool
+	BaseURL      string // e.g. http://vllm:8000/v1
+	APIKey       string // optional for self-hosted servers
 	// UseMaxCompletionTokens sends max_completion_tokens instead of max_tokens.
 	UseMaxCompletionTokens bool
 	HTTPClient             *http.Client
@@ -103,6 +104,10 @@ func (p *Provider) body(ep gw.Endpoint, req gw.Request) ([]byte, error) {
 		"messages":       msgs,
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
+	}
+	if p.cfg.JSONDecision {
+		body["temperature"] = 0
+		body["response_format"] = map[string]string{"type": "json_object"}
 	}
 	if p.cfg.UseMaxCompletionTokens {
 		body["max_completion_tokens"] = maxTok
