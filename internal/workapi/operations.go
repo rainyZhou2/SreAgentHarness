@@ -70,7 +70,12 @@ func (a *API) quotas(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"budgets": bs, "reservations": held})
+	incidents, err := a.Store.BudgetIncidents(r.Context(), p.Tenant, time.Now().Add(-15*time.Minute))
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"budgets": bs, "reservations": held, "budget_incidents": incidents})
 }
 
 func (a *API) reviewBreakGlass(w http.ResponseWriter, r *http.Request) {
