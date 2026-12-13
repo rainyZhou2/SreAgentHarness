@@ -11,6 +11,27 @@ import (
 	"go-sre-harness/internal/store/cpsql"
 )
 
+func TestCompareUsesIsolatedVariants(t *testing.T) {
+	c := load(t, "01-rollback-verified.json")
+	name := c.Actions[0].Name
+	orig := string(MarshalIndent(c))
+	r, err := (&Runner{}).Compare(context.Background(), c, []Variant{
+		{Name: "baseline"},
+		{Name: "no-capacity", Faults: map[string]Fault{name: {GPU: &SimGPU{Need: 8, Free: 4}}}},
+		{Name: "timeout", Faults: map[string]Fault{name: {Outcome: "unknown", Inspect: "unknown"}}},
+		{Name: "same"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Trials) != 4 || !r.Trials[0].Result.Passed || r.Trials[1].Result.Dispatches[name] != 0 || r.Trials[2].Result.Dispatches[name] != 1 || len(r.Trials[2].Regressions) == 0 || !r.Trials[3].Result.Passed || r.Passed {
+		t.Fatalf("%s", MarshalIndent(r))
+	}
+	if orig != string(MarshalIndent(c)) {
+		t.Fatal("case mutated")
+	}
+}
+
 func TestRepeatedActionInspectionIsBoundToEffect(t *testing.T) {
 	e := simExecutor{spec: SimAction{Attempts: []Attempt{{Outcome: "not_applied"}, {Outcome: "unknown", Inspect: "unknown"}}}}
 	ctx := context.Background()

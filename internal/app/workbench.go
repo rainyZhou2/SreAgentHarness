@@ -20,6 +20,7 @@ import (
 
 const workBenchUsage = `usage:
   harness work-bench run <case.json|dir> [-baseline summary.json] [-out results.json] [-write-baseline summary.json]
+  harness work-bench compare <case.json> -variants <variants.json> [-out comparison.json]
   harness work-bench timeline -tenant <id> -work <id> -out timeline.json
   harness work-bench playback <timeline.json> -at 15m
   harness work-bench record -tenant <id> -work <id> [-out case.json]     (needs HARNESS_DATABASE_URL)
@@ -45,6 +46,7 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	fs := flag.NewFlagSet("work-bench "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	at := fs.Duration("at", 0, "elapsed time since incident creation (playback)")
+	variants := fs.String("variants", "", "JSON list of isolated replay variants")
 	baseline := fs.String("baseline", "", "baseline summary JSON (run)")
 	writeBaseline := fs.String("write-baseline", "", "write the run summary as a new baseline (run)")
 	out := fs.String("out", "", "write the JSON output to this file instead of stdout")
@@ -61,7 +63,7 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	fs.IntVar(&lo.Replicas, "replicas", lo.Replicas, "load: orchestrator replicas")
 	cmd, rest := args[0], args[1:]
 	var path string
-	if (cmd == "run" || cmd == "playback") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
+	if (cmd == "run" || cmd == "compare" || cmd == "playback") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
 		path, rest = rest[0], rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -77,6 +79,34 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	runner := &workbench.Runner{}
 	switch cmd {
+	case "compare":
+		if path == "" || *variants == "" || fs.NArg() != 0 {
+			fmt.Fprintln(stderr, workBenchUsage)
+			return 2
+		}
+		cases, err := workbench.LoadCases(path)
+		if err != nil || len(cases) != 1 {
+			fmt.Fprintln(stderr, "work-bench: expected one case", err)
+			return 2
+		}
+		list, err := workbench.LoadVariants(*variants)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 2
+		}
+		report, err := runner.Compare(ctx, cases[0], list)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		if err := emit(report); err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		if !report.Passed {
+			return 1
+		}
+		return 0
 	case "run":
 		if path == "" {
 			fmt.Fprintln(stderr, workBenchUsage)
