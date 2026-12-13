@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/domain"
 )
 
 // Source types.
@@ -339,7 +340,7 @@ func ParseResult(runID, role, status string, raw []byte) ResultEnvelope {
 		}
 		env.Uncertainties = append(env.Uncertainties, cpkit.Truncate(u, 300))
 	}
-	if len(doc.Proposed) > 0 && len(doc.Proposed) <= 16<<10 && json.Valid(doc.Proposed) {
+	if len(doc.Proposed) > 0 && len(doc.Proposed) <= domain.MaxProposalBytes && json.Valid(doc.Proposed) {
 		env.Proposed = doc.Proposed
 	}
 	// next_checks: ["tool", ...] or [{"tool": "..."}, ...]

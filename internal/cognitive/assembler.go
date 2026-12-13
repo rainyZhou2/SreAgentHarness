@@ -214,9 +214,11 @@ var conclusionSchema = json.RawMessage(`{"type":"object","properties":{
 "plan":{"type":"string","description":"What you set out to establish in this step and why."},
 "reflection":{"type":"string","description":"What changed in your understanding after the observations, and what remains uncertain."},
 "verification":{"type":"object","description":"The check that supports the conclusion.","properties":{"expected":{"type":"string"},"observed":{"type":"string"},"verdict":{"type":"string","enum":["VERIFIED","REFUTED","UNVERIFIED"]}},"required":["verdict"]},
+"proposed_action":{"type":"object","description":"Only for tasks requesting a mitigation proposal. This does not execute the action.","properties":{"name":{"type":"string","minLength":1},"target":{"type":"string","minLength":1},"args":{"type":"object"}},"required":["name","target","args"],"additionalProperties":false},
 "hypotheses":{"type":"array","description":"Hypotheses considered. Omit for a question.","items":{"type":"object","properties":{
 "id":{"type":"string","description":"Short stable id (e.g. h1). Reuse the same id for the same hypothesis in every step, even if you reword it."},
 "statement":{"type":"string"},
+"category":{"type":"string","enum":["trigger","root_cause","contributing_factor","detection_gap","recovery_gap"]},
 "status":{"type":"string","enum":["VERIFIED","REFUTED","UNVERIFIED"]},
 "confidence_estimate":{"type":"number","minimum":0,"maximum":1,"description":"Probability that the hypothesis is true, given the evidence so far. Always give one."},
 "supports":{"type":"array","items":{"type":"string"},"description":"Refs that support it, exactly as shown in the headers (obs:step<N>, kv:<key>@<v>, memory:<id>@<v>). Unknown refs are recorded as unresolved."},
@@ -717,22 +719,31 @@ func decisionFromResponse(resp gw.Response) (domain.Decision, error) {
 		c := resp.ToolCalls[i]
 		if c.Name == ConclusionTool {
 			var concl struct {
-				Intent        string               `json:"intent"`
-				Answer        string               `json:"answer"`
-				ReasonSummary string               `json:"reason_summary"`
-				Hypotheses    []domain.Hypothesis  `json:"hypotheses"`
-				EvidenceRefs  []string             `json:"evidence_refs"`
-				Plan          string               `json:"plan"`
-				Reflection    string               `json:"reflection"`
-				Verification  *domain.Verification `json:"verification"`
-				Notes         []domain.NoteOp      `json:"notes"`
-				Attachments   json.RawMessage      `json:"attachments"`
+				ProposedAction json.RawMessage      `json:"proposed_action"`
+				Intent         string               `json:"intent"`
+				Answer         string               `json:"answer"`
+				ReasonSummary  string               `json:"reason_summary"`
+				Hypotheses     []domain.Hypothesis  `json:"hypotheses"`
+				EvidenceRefs   []string             `json:"evidence_refs"`
+				Plan           string               `json:"plan"`
+				Reflection     string               `json:"reflection"`
+				Verification   *domain.Verification `json:"verification"`
+				Notes          []domain.NoteOp      `json:"notes"`
+				Attachments    json.RawMessage      `json:"attachments"`
 			}
 			if err := json.Unmarshal(c.Args, &concl); err != nil {
 				return d, fmt.Errorf("submit_conclusion arguments: %w", err)
 			}
 			d.Kind, d.Intent, d.Answer, d.Hypotheses, d.EvidenceRefs = domain.DecisionFinal, intentOf(concl.Intent),
 				concl.Answer, concl.Hypotheses, concl.EvidenceRefs
+			proposal, err := domain.ParseActionProposal(concl.ProposedAction)
+			if err != nil {
+				return d, err
+			}
+			if proposal != nil && d.Intent != domain.IntentTask {
+				return d, fmt.Errorf("only tasks may propose actions")
+			}
+			d.ProposedAction = proposal
 			d.Notes = append(d.Notes, concl.Notes...)
 			d.Attachments = parseAttachments(concl.Attachments)
 			if concl.ReasonSummary != "" {
