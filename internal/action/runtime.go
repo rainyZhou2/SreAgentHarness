@@ -1155,7 +1155,11 @@ func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, 
 		}
 		rec.EffectEval = &ev
 	}
+	rt.assessChange(ctx, &rec, now)
 	switch v := rec.EffectEval.Verdict; {
+	case rec.RecommendCompensation:
+		rec.State = StateDegraded
+		rec.Reason = strings.Join(rec.EffectEval.Reasons, "; ")
 	case v == outcome.Satisfied:
 		rec.State = StateVerified
 	case len(rec.Resources) > 0 && (v == outcome.NotSatisfied || !now.Before(deadline)):
