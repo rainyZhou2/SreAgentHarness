@@ -349,8 +349,9 @@ func (k *kube) patchConditionally(ctx context.Context, path string, meta objMeta
 
 type kubernetes struct {
 	capability.Base
-	cfg KubernetesConfig
-	k   *kube
+	cfg                 KubernetesConfig
+	k                   *kube
+	managedScaleTargets map[string]string
 }
 
 func newKubernetes(cfg KubernetesConfig) (*kubernetes, error) {
@@ -893,6 +894,9 @@ func (s *k8sScale) Descriptor() action.Descriptor {
 }
 
 func (s *k8sScale) check(ctx context.Context, p action.Plan) (string, string, k8sDeployment, int, error) {
+	if _, managed := s.c.managedScaleTargets[p.TargetRef]; managed {
+		return "", "", k8sDeployment{}, 0, capability.NotApplied("target requires its managed scaling action")
+	}
 	ns, name, err := s.c.k.nsName(p.TargetRef, "deployment")
 	if err != nil {
 		return "", "", k8sDeployment{}, 0, capability.NotApplied("%v", err)

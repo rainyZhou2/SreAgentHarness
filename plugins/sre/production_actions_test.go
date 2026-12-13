@@ -1,14 +1,33 @@
 package sre
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/capability"
+	"go-sre-harness/internal/governance"
+	"go-sre-harness/internal/workengine"
 )
+
+func TestProductionActionVersionGates(t *testing.T) {
+	dep := workengine.Deployment{Tier: governance.TierProduction, StoreKind: "postgres", AuthMode: "oidc", ArtifactStore: "s3", PolicyVersion: "v1", PolicyCustom: true, AuditSink: true, SecurityEnforced: true}
+	sources := []governance.SourceStatus{{ID: "prom", Kind: "metrics", State: "ACTIVE", Healthy: true, Probed: true, Required: true}}
+	for _, ex := range []action.Executor{&servingScale{pool: "prefill"}, &servingScale{pool: "decode"}, &nodeCordon{}, &trafficShift{}} {
+		d := ex.Descriptor()
+		flags := workengine.Flags{Engine: true, Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true, ActionAllowlist: []string{d.Name}, ActionScope: []string{d.ResourceKinds[0] + "://prod/app"}}
+		input := workengine.GateInput(dep, flags, workengine.ExpectedSchema(), nil, []action.Descriptor{d}, nil, sources, time.Now())
+		if a := governance.Evaluate(input); a.Stage != governance.G4 || d.Risk != "R2" {
+			t.Errorf("%s: %s %v", d.Name, a.Stage, a.Reasons)
+		}
+	}
+}
 
 func TestCordonRejectsVersionDrift(t *testing.T) {
 	n := 0
@@ -58,6 +77,46 @@ func TestProviderVersionCollection(t *testing.T) {
 	}
 }
 
+func TestServingScalePinnedPhysicalTarget(t *testing.T) {
+	writes := 0
+	k := actionKube(t, false, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPatch {
+			writes++
+		}
+		return kubeResponse(200, deploymentSnapshot)
+	})
+	service := InferenceService{Ref: "service://prod/model", Prefill: &ServingPool{Ref: "deployment://prod/pool", MaxReplicas: 6, MaxStep: 2}}
+	i := &inference{k: k.k, pools: map[string]string{service.Prefill.Ref: service.Ref}, byRef: map[string]InferenceService{service.Ref: service}, order: []string{service.Ref}}
+	a := &servingScale{i: i, pool: "prefill"}
+	p := action.Plan{TargetRef: service.Prefill.Ref, TargetUID: "uid-1", TargetVersion: "7", Args: json.RawMessage(`{"replicas":4}`)}
+	if pf, _ := a.Preflight(ctx, p); pf.Allowed {
+		t.Fatal("missing GPU demand allowed")
+	}
+	service.GPUsPerReplica = 1
+	i.byRef[service.Ref] = service
+	client, err := capability.NewClient(capability.HTTPConfig{URL: "http://prom.test", HTTP: &http.Client{Transport: kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		v := int64(6)
+		if r.URL.Query().Get("query") == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))" {
+			v = time.Now().Unix()
+		}
+		return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%d"]}]}}`, v))
+	})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.p = promAPI{client}
+	if pf, _ := a.Preflight(context.Background(), p); !pf.Allowed || pf.TargetVersion != "7" {
+		t.Errorf("physical target: %+v", pf)
+	}
+	for _, change := range []func(*action.Plan){func(p *action.Plan) { p.TargetVersion = "6" }, func(p *action.Plan) { p.TargetUID = "old" }, func(p *action.Plan) { p.TargetRef = service.Ref }} {
+		stale := p
+		change(&stale)
+		if _, err := a.Execute(ctx, stale, "k"); !errors.Is(err, action.ErrNotApplied) || writes != 0 {
+			t.Fatalf("stale write: %v %d", err, writes)
+		}
+	}
+}
+
 func TestProviderWritesRequirePins(t *testing.T) {
 	writes := 0
 	k := actionKube(t, false, func(r *http.Request) (*http.Response, error) {
@@ -81,4 +140,79 @@ func TestProviderWritesRequirePins(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPoolGPUAccounting(t *testing.T) {
+	s := InferenceService{Ref: "service://prod/model", Prefill: &ServingPool{Ref: "deployment://prod/prompt"}, Decode: &ServingPool{Ref: "deployment://prod/token"}, Cost: &CostModel{GPUHourUSD: 4}}
+	for _, q := range []string{"gpu_count", "hourly_cost_usd"} {
+		expr, err := s.expr(q)
+		if err != nil || !strings.Contains(expr, "prompt-") || !strings.Contains(expr, "token-") || strings.Contains(expr, "model-") {
+			t.Errorf("pool cost %s %v", expr, err)
+		}
+	}
+}
+
+func TestServingPoolContractTracksConfiguration(t *testing.T) {
+	pool := &ServingPool{Ref: "deployment://prod/prompt", Selector: `role="prefill"`, MaxReplicas: 8}
+	cfg := Config{Tenant: "acme", Kubernetes: &KubernetesConfig{HTTPConfig: capability.HTTPConfig{URL: "http://kube.test"}, Namespaces: []string{"prod"}},
+		AIInfra: &AIInfraConfig{Prometheus: capability.HTTPConfig{URL: "http://prom.test"}, Inference: []InferenceService{{Ref: "service://prod/model", Engine: "vllm", TTFTSLO: 1, Selector: `namespace="prod"`, Prefill: pool}}}}
+	build := func() string {
+		set, err := Build(cfg, capability.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ex := range set.Actions() {
+			if d := ex.Descriptor(); d.Name == "serving.scale_prefill" {
+				return d.ContractHash()
+			}
+		}
+		t.Fatal("missing pool action")
+		return ""
+	}
+	hash := build()
+	if hash != build() || pool.MaxStep != 0 {
+		t.Fatal("registration must be deterministic and leave caller configuration intact")
+	}
+	pool.MaxReplicas++
+	if hash == build() {
+		t.Fatal("changed pool guard kept the previous approval contract")
+	}
+	cfg.AIInfra.Inference[0].Decode = pool
+	if _, err := Build(cfg, capability.Options{}); err == nil {
+		t.Fatal("ambiguous pool ownership accepted")
+	}
+}
+
+func TestManagedPoolRejectsGenericScale(t *testing.T) {
+	writes := 0
+	k := actionKube(t, false, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPatch {
+			writes++
+		}
+		return kubeResponse(200, deploymentSnapshot)
+	})
+	svc := InferenceService{Ref: "service://prod/model", Engine: "vllm", Selector: `namespace="prod"`, TTFTSLO: 1, GPUsPerReplica: 1, Decode: &ServingPool{Ref: "deployment://prod/tokens", Selector: `role="decode"`, MaxReplicas: 10}}
+	set, err := Build(Config{Tenant: "tenant", Kubernetes: &k.cfg, AIInfra: &AIInfraConfig{Prometheus: capability.HTTPConfig{URL: "http://prom.test"}, Inference: []InferenceService{svc}}}, capability.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ex := range set.Actions() {
+		if ex.Descriptor().Name != "deployment.scale" {
+			continue
+		}
+		p := plan("deployment.scale", svc.Decode.Ref, map[string]int{"replicas": 4})
+		p.TargetUID, p.TargetVersion = "uid-1", "7"
+		if pf, _ := ex.Preflight(ctx, p); pf.Allowed {
+			t.Fatal("generic scale bypasses managed pool")
+		}
+		if _, err := ex.Execute(ctx, p, p.EffectKey); !errors.Is(err, action.ErrNotApplied) || writes != 0 {
+			t.Fatalf("writes=%d err=%v", writes, err)
+		}
+		p.TargetRef = "deployment://prod/other"
+		if pf, _ := ex.Preflight(ctx, p); !pf.Allowed {
+			t.Fatalf("unrelated deployment blocked: %+v", pf)
+		}
+		return
+	}
+	t.Fatal("deployment.scale missing")
 }

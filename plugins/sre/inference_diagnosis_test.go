@@ -1,15 +1,18 @@
 package sre
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/action/actiontest"
 	"go-sre-harness/internal/capability"
+	"go-sre-harness/internal/quota"
 )
 
 func f64(v float64) *float64 { return &v }
@@ -49,15 +52,25 @@ func TestDiagnosePrefillVersusDecode(t *testing.T) {
 func TestServingScalePoolGuardsAndContract(t *testing.T) {
 	var mu sync.Mutex
 	freeGPUs, usedGPUs, queue := 8.0, 6.0, 0.0
+	var evaluationTime string
 	prom := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		q := r.URL.Query().Get("query")
 		v := -1.0
 		switch {
+		case q == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))":
+			evaluationTime = r.URL.Query().Get("time")
+			v = float64(time.Now().Unix())
 		case strings.Contains(q, `pod=""`):
+			if evaluationTime == "" || evaluationTime != r.URL.Query().Get("time") {
+				t.Error("idle GPU and freshness queries have different evaluation times")
+			}
 			v = freeGPUs
 		case strings.HasPrefix(q, "count(DCGM_FI_DEV_GPU_UTIL"):
+			if evaluationTime == "" || evaluationTime != r.URL.Query().Get("time") {
+				t.Error("usage and freshness queries have different evaluation times")
+			}
 			v = usedGPUs
 		case strings.Contains(q, `role="prefill"`):
 			v = queue
@@ -109,8 +122,8 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		}
 	}
 	mk := func(replicas int, key string) action.Plan {
-		p := plan("serving.scale_prefill", "deployment://prod/llama", map[string]int{"replicas": replicas})
-		p.EffectKey = key
+		p := plan("serving.scale_prefill", "deployment://prod/checkout", map[string]int{"replicas": replicas})
+		p.EffectKey, p.TargetUID, p.TargetVersion = key, "checkout-uid", "7"
 		return p
 	}
 	refused := func(name string, p action.Plan, want string) {
@@ -124,11 +137,15 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 	refused("above the pool maximum", mk(9, "a"), "within [2, 8]")
 	refused("below the pool minimum", mk(1, "b"), "within [2, 8]")
 	refused("more than one step", mk(6, "c"), "exceeds 2 replicas per action")
-	refused("another workload", plan("serving.scale_prefill", "deployment://prod/checkout", map[string]int{"replicas": 4}), "not a configured inference service")
+	refused("logical target", plan("serving.scale_prefill", "deployment://prod/llama", map[string]int{"replicas": 4}), "not a configured prefill pool")
 	mu.Lock()
 	freeGPUs = 1
 	mu.Unlock()
 	refused("no idle GPUs", mk(4, "d"), "idle GPUs")
+	mu.Lock()
+	freeGPUs, usedGPUs = 8, -1
+	mu.Unlock()
+	refused("missing usage", mk(4, "missing"), "current GPU count")
 	mu.Lock()
 	freeGPUs, usedGPUs = 8, 10 // (10 + 4) GPUs x $4 = $56 > $48
 	mu.Unlock()
@@ -141,14 +158,36 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		t.Fatalf("a refused scaling patched the deployment %d time(s)", len(fk.patches))
 	}
 
+	pf, err := scale.Preflight(ctx, mk(4, "budget"))
+	if err != nil || len(pf.Resources) != 2 || pf.Resources[0].Units != 2 || pf.Resources[0].Available != 8 ||
+		pf.Resources[1].Units != 8_000_000 || pf.Resources[1].Available != 24_000_000 || pf.Resources[1].Scope != "deployment://prod/llama" {
+		t.Fatalf("bad scale quote %+v %v", pf, err)
+	}
+	needs, err := quota.Demands(pf.Resources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scale.Execute(ctx, mk(4, "missing"), "missing"); err == nil {
+		t.Fatal("unreserved scale-out accepted")
+	}
+	mu.Lock()
+	freeGPUs = -1
+	mu.Unlock()
+	approved := mk(4, "approved")
+	approved.Resources = needs
+	if _, err := scale.Preflight(ctx, approved); !errors.Is(err, quota.ErrExhausted) {
+		t.Fatalf("empty idle vector should wait for capacity: %v", err)
+	}
+	reset()
 	n := 0
 	rep := actiontest.Certify(t, actiontest.Case{Executor: scale, Registry: reg, Inject: fl.inject, Reset: reset,
-		Plan: func() action.Plan { n++; return mk(4, fmt.Sprintf("scale-%d", n)) },
+		Plan: func() action.Plan { n++; p := mk(4, fmt.Sprintf("scale-%d", n)); p.Resources = needs; return p },
 		State: func() string {
 			fk.mu.Lock()
 			defer fk.mu.Unlock()
 			return fmt.Sprintf("gen=%d patches=%d", fk.gen, len(fk.patches))
 		},
+		Stale: func() { fk.mu.Lock(); fk.gen++; fk.mu.Unlock() },
 		ViolateGuard: func() {
 			mu.Lock()
 			freeGPUs = 0

@@ -1,0 +1,187 @@
+package sre
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/capability"
+	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/quota"
+)
+
+type servingScale struct {
+	i          *inference
+	pool       string
+	configHash string
+}
+
+func (a *servingScale) Descriptor() action.Descriptor {
+	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "3" + a.configHash, ResourceKinds: []string{"deployment"},
+		Risk:        domain.RiskR2,
+		Description: "Set the replicas of the " + a.pool + " pool of a prefill/decode-separated inference service, within its capacity and cost guards.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"replicas":{"type":"integer","minimum":1}},` +
+			`"required":["replicas"],"additionalProperties":false}`),
+		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsDryRun: true,
+		RequiredFacts: []string{"replicas"}, VersionFact: "generation",
+		BlastRadius: "one_serving_pool", Timeout: 30 * time.Second}
+}
+
+type scalePlan struct {
+	svc       InferenceService
+	pool      *ServingPool
+	ns, name  string
+	d         k8sDeployment
+	cur, to   int
+	resources []quota.Quote
+}
+
+func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, error) {
+	var sp scalePlan
+	svc := a.i.byRef[a.i.pools[p.TargetRef]]
+	sp.svc, sp.pool = svc, svc.Prefill
+	if a.pool == "decode" {
+		sp.pool = svc.Decode
+	}
+	if sp.pool == nil || sp.pool.Ref != p.TargetRef {
+		return sp, capability.NotApplied("not a configured %s pool deployment", a.pool)
+	}
+	if p.TargetUID == "" || p.TargetVersion == "" {
+		return sp, capability.NotApplied("pool deployment UID and generation are required")
+	}
+	var err error
+	var args struct {
+		Replicas *int `json:"replicas"`
+	}
+	if err := parseArgs(p, &args); err != nil {
+		return sp, err
+	}
+	if args.Replicas == nil {
+		return sp, capability.NotApplied("replicas is required")
+	}
+	sp.to = *args.Replicas
+	if sp.to < sp.pool.MinReplicas || sp.to > sp.pool.MaxReplicas {
+		return sp, capability.NotApplied("replicas must be within [%d, %d] for the %s pool", sp.pool.MinReplicas, sp.pool.MaxReplicas, a.pool)
+	}
+	if sp.ns, sp.name, err = a.i.k.nsName(sp.pool.Ref, "deployment"); err != nil {
+		return sp, capability.NotApplied("%v", err)
+	}
+	if sp.d, err = a.i.k.deployment(ctx, sp.ns, sp.name); err != nil {
+		return sp, err // a failed read: nothing was sent
+	}
+	if sp.d.Metadata.Generation < 1 || sp.d.Metadata.ResourceVersion == "" {
+		return sp, capability.NotApplied("missing pool deployment version")
+	}
+	if err := pinned(p, sp.d); err != nil {
+		return sp, err
+	}
+	sp.cur = int(sp.d.replicas())
+	if annotated(sp.d.Metadata, p.EffectKey) {
+		return sp, capability.NotApplied("this scaling was already applied")
+	}
+	if sp.to == sp.cur {
+		return sp, capability.NotApplied("the %s pool already has %d replicas", a.pool, sp.cur)
+	}
+	if step := sp.to - sp.cur; step > sp.pool.MaxStep || -step > sp.pool.MaxStep {
+		return sp, capability.NotApplied("scaling %d -> %d exceeds %d replicas per action", sp.cur, sp.to, sp.pool.MaxStep)
+	}
+	if sp.to > sp.cur {
+		sp.resources, err = a.scaleOutBudget(ctx, sp)
+		return sp, err
+	}
+	return sp, a.checkScaleIn(ctx, sp)
+}
+
+func (a *servingScale) checkScaleIn(ctx context.Context, sp scalePlan) error {
+	expr, err := sp.svc.expr(a.pool + "_queue")
+	if err != nil {
+		return capability.NotApplied("%v", err)
+	}
+	q, ok, err := a.i.p.scalar(ctx, expr)
+	if err != nil || !ok {
+		return capability.NotApplied("the %s queue cannot be read; a scale-in needs it", a.pool)
+	}
+	limit := sp.pool.QueueLimit
+	if limit <= 0 {
+		limit = sp.svc.QueueLimit
+	}
+	if q >= limit/2 {
+		return capability.NotApplied("the %s pool has %.0f queued requests; scaling in would breach the SLO", a.pool, q)
+	}
+	return nil
+}
+
+func (a *servingScale) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
+	sp, err := a.plan(ctx, p)
+	if err != nil {
+		if len(p.Resources) > 0 && errors.Is(err, quota.ErrExhausted) {
+			return action.PreflightResult{}, err
+		}
+		return refused(err.Error()), nil
+	}
+	return action.PreflightResult{Allowed: true, Resources: sp.resources, TargetVersion: strconv.FormatInt(sp.d.Metadata.Generation, 10), EvidenceRefs: []string{fmt.Sprintf("%s#replicas=%d->%d", sp.pool.Ref, sp.cur, sp.to)}}, nil
+}
+
+func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
+	sp, err := a.plan(ctx, p)
+	if err != nil {
+		return nil, capability.BeforeWrite(err)
+	}
+	needs, err := quota.Demands(sp.resources)
+	if err != nil || !slices.Equal(needs, p.Resources) {
+		return nil, capability.NotApplied("resource demand differs from approved plan")
+	}
+	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: sp.to}
+	if err := a.i.k.patchDeployment(ctx, sp.ns, sp.name, sp.d.Metadata, key, patch, nil); err != nil {
+		return nil, err
+	}
+	return a.i.k.actionResult(map[string]any{"pool": a.pool, "deployment": sp.pool.Ref, "from": sp.cur, "to": sp.to})
+}
+
+func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
+	if p.TargetUID == "" || p.TargetVersion == "" {
+		return action.InspectResult{}, action.ErrUnsupported
+	}
+	ns, name, err := a.i.k.nsName(p.TargetRef, "deployment")
+	if err != nil {
+		return action.InspectResult{}, err
+	}
+	d, err := a.i.k.deployment(ctx, ns, name)
+	if err != nil {
+		return action.InspectResult{}, err
+	}
+	return inspectScale(p, d)
+}
+
+// RegisterActions offers the pool scaling actions when a service has
+// pools and the Kubernetes client is configured.
+func (i *inference) RegisterActions(r capability.ActionRegistry) error {
+	if i.k == nil {
+		return nil
+	}
+	for _, name := range []string{"prefill", "decode"} {
+		services := make(map[string]InferenceService)
+		for ref, svc := range i.byRef {
+			if name == "prefill" && svc.Prefill != nil || name == "decode" && svc.Decode != nil {
+				services[ref] = svc
+			}
+		}
+		if len(services) == 0 {
+			continue
+		}
+		hash, err := cpkit.Hash(services)
+		if err != nil {
+			return fmt.Errorf("hash serving configuration: %w", err)
+		}
+		if err := r.AddAction(&servingScale{i: i, pool: name, configHash: "-" + hash[7:31]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
