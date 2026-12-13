@@ -553,6 +553,10 @@ func (a *API) command(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if strings.TrimSpace(r.Header.Get("If-Match")) == "" {
+		writeErr(w, http.StatusPreconditionRequired, "if_match_required", "If-Match must contain the current Work version")
+		return
+	}
 	version, ok := ifMatch(w, r)
 	if !ok {
 		return

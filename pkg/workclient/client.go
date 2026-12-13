@@ -203,8 +203,16 @@ func (c *Client) ListWorks(ctx context.Context, f ListFilter) ([]Work, error) {
 	return out.Items, err
 }
 
-// Command sends an operator command. expectedVersion (If-Match) may be 0.
+// Command sends an operator command at expectedVersion (If-Match).
+// When expectedVersion <= 0, the current Work version is fetched first.
 func (c *Client) Command(ctx context.Context, workID, key, typ string, opts *CommandOpts, reason string, expectedVersion int64) (Work, error) {
+	if expectedVersion <= 0 {
+		cur, err := c.GetWork(ctx, workID)
+		if err != nil {
+			return Work{}, err
+		}
+		expectedVersion = cur.Version
+	}
 	body := map[string]any{"type": typ}
 	if reason != "" {
 		body["reason"] = reason
@@ -212,9 +220,9 @@ func (c *Client) Command(ctx context.Context, workID, key, typ string, opts *Com
 	if opts != nil {
 		body["payload"] = opts
 	}
-	hdr := map[string]string{"Idempotency-Key": key}
-	if expectedVersion > 0 {
-		hdr["If-Match"] = fmt.Sprintf(`"%d"`, expectedVersion)
+	hdr := map[string]string{
+		"Idempotency-Key": key,
+		"If-Match":        fmt.Sprintf(`"%d"`, expectedVersion),
 	}
 	var w Work
 	_, err := c.do(ctx, http.MethodPost, "/api/works/"+esc(workID)+"/commands", hdr, body, &w)
