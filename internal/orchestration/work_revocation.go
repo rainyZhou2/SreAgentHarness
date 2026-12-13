@@ -48,7 +48,7 @@ func recoverWorkRevocation(ctx context.Context, store *cpsql.Store, runs Runs, r
 			continue
 		}
 		if runs == nil {
-			return errors.New("Kernel cancellation unavailable")
+			return errors.New("kernel cancellation unavailable")
 		}
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := runs.CancelRun(cctx, r.TenantID, l.RunID, "work-recovery", "work authority revoked", "work-recover:"+l.RunID)

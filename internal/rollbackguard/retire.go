@@ -31,7 +31,7 @@ func Run(ctx context.Context, getenv func(string) string, log *slog.Logger) erro
 	}
 	name := strings.TrimSpace(string(namespace))
 	if name == "" {
-		return errors.New("Kubernetes namespace is empty")
+		return errors.New("in-cluster Kubernetes namespace is empty")
 	}
 	client, err := capability.NewClient(capability.HTTPConfig{
 		URL: "https://" + net.JoinHostPort(host, port), CAFile: serviceAccount + "ca.crt",
