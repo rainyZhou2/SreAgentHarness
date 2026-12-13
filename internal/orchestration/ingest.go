@@ -84,9 +84,10 @@ func (c *Catalog) List() []work.Template {
 // Ingestor accepts events into the durable inbox, fires matching watches
 // and routes them to Works through correlation rules.
 type Ingestor struct {
-	Store   *cpsql.Store
-	Router  *eventing.Router
-	Catalog *Catalog
+	Store      *cpsql.Store
+	Router     *eventing.Router
+	Catalog    *Catalog
+	EventGoals map[work.EventGoalKey]work.EventGoal
 	// Shadow records routing decisions without creating Works
 	// (HARNESS_EVENT_SHADOW_MODE). Watches of existing Works still fire.
 	Shadow      bool
@@ -292,7 +293,11 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		if err != nil {
 			return "", "", "", err
 		}
-		req.Create = &n
+		if n.Template.RequireMachineSuccess && n.Goal.Success == nil {
+			dec.Reason = "no configured machine goal for event subject"
+		} else {
+			req.Create = &n
+		}
 	}
 	w, decision, err := in.Store.Correlate(ctx, req)
 	if err != nil {
@@ -415,13 +420,20 @@ func (in *Ingestor) newWork(rule eventing.Rule, rec eventing.Record) (work.NewWo
 	if intent == "" {
 		intent = "investigate"
 	}
-	return work.NewWork{TenantID: env.TenantID, Kind: kind, Title: rule.RenderTitle(&env),
+	n := work.NewWork{TenantID: env.TenantID, Kind: kind, Title: rule.RenderTitle(&env),
 		Goal: work.GoalSpec{Intent: intent, SubjectRefs: []string{env.SubjectRef},
 			Description: cpkit.Truncate(fmt.Sprintf("Triggered by %s from %s on %s.", env.Type, env.Source, env.SubjectRef), 500),
 			Labels:      map[string]string{"rule": rule.Name}},
 		Template: tpl, Priority: rule.Priority, Queue: work.Queue(rule.Queue), ActorType: "system", ActorID: "event:" + env.Source,
 		IdempotencyKey: "event:" + rec.InboxID, SourceEvent: rec.InboxID, CorrelationID: env.CorrelationID, CorrelationKey: env.CorrelationKey,
-		Subjects: []work.SubjectLink{{Kind: "subject", ID: env.SubjectRef}}, Now: in.Clock.Now()}, nil
+		Subjects: []work.SubjectLink{{Kind: "subject", ID: env.SubjectRef}}, Now: in.Clock.Now()}
+	key := work.EventGoalKey{TenantID: env.TenantID, TemplateID: tpl.ID, Subject: env.SubjectRef}
+	if goal, ok := in.EventGoals[key]; ok {
+		if err := n.BindEventGoal(goal); err != nil {
+			return work.NewWork{}, err
+		}
+	}
+	return n, nil
 }
 
 // watchSkew tolerates clock skew between event sources and this process

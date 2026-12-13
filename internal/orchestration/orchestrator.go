@@ -948,17 +948,19 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 	d.o.releaseHolds(ctx, w.TenantID, st.Holds)
 	var envs []evidence.ResultEnvelope
 	var proposed []json.RawMessage
+	var proposalRuns []string
 	for _, r := range st.Runs {
 		if r.Result != nil {
 			envs = append(envs, *r.Result)
-			if len(r.Result.Proposed) > 0 {
+			if r.Result.Status == "COMPLETED" && len(r.Result.Proposed) > 0 {
+				proposalRuns = append(proposalRuns, r.RunID)
 				proposed = append(proposed, r.Result.Proposed)
 			}
 		}
 	}
 	rep := evidence.Merge(envs)
 	payload := map[string]any{"summary": summarize(rep), "verdict": rep.Verdict, "conflicts": rep.Conflicts,
-		"gaps": rep.Gaps, "cost_usd": rep.CostUSD, "proposed": proposed}
+		"gaps": rep.Gaps, "cost_usd": rep.CostUSD, "proposed": proposed, "proposal_runs": proposalRuns}
 	if len(rep.NextChecks) > 0 {
 		payload["next_checks"] = rep.NextChecks
 	}
@@ -1089,17 +1091,25 @@ func summarize(rep evidence.MergeReport) string {
 // ${stage.<id>.summary}.
 func (d *driver) summaries(ctx context.Context) (map[string]string, error) {
 	out := map[string]string{}
-	err := d.stageEvents(ctx, func(stageID string, p map[string]any) {
-		if s, ok := p["summary"].(string); ok {
-			out[stageID] = s
+	err := d.stageEvents(ctx, func(p stageCompletion) {
+		if p.Summary != "" {
+			out[p.StageID] = p.Summary
 		}
 	})
 	return out, err
 }
 
+type stageCompletion struct {
+	StageID      string            `json:"stage_id"`
+	Generation   *int              `json:"generation"`
+	Summary      string            `json:"summary"`
+	Proposed     []json.RawMessage `json:"proposed"`
+	ProposalRuns []string          `json:"proposal_runs"`
+}
+
 // stageEvents calls fn for each work.stage_completed event (oldest first)
 // in the recent timeline.
-func (d *driver) stageEvents(ctx context.Context, fn func(stageID string, payload map[string]any)) error {
+func (d *driver) stageEvents(ctx context.Context, fn func(stageCompletion)) error {
 	after := d.w.LastSeq - 1000
 	if after < 0 {
 		after = 0
@@ -1112,16 +1122,14 @@ func (d *driver) stageEvents(ctx context.Context, fn func(stageID string, payloa
 		if e.Type != "work.stage_completed" {
 			continue
 		}
-		var p map[string]any
+		var p stageCompletion
 		if json.Unmarshal(e.Payload, &p) != nil {
 			continue
 		}
-		gen, hasGeneration := p["generation"].(float64)
-		if (hasGeneration && gen != float64(d.w.Generation)) || (!hasGeneration && d.w.Generation != 1) {
+		if p.Generation == nil && d.w.Generation != 1 || p.Generation != nil && *p.Generation != d.w.Generation {
 			continue
 		}
-		id, _ := p["stage_id"].(string)
-		fn(id, p)
+		fn(p)
 	}
 	return nil
 }
@@ -1188,6 +1196,14 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 			return d.terminate(work.StatusFailed, "max_actions_exceeded"), nil
 		}
 		name, target, args := spec.Name, spec.Target, spec.Args
+		target = work.Render(target, w, nil)
+		if len(args) > 0 {
+			rendered, err := work.RenderJSON(args, w)
+			if err != nil {
+				return d.fail(stage, stage.OnFailure, "action args: "+err.Error()), nil
+			}
+			args = rendered
+		}
 		runID := ""
 		if spec.FromProposal != "" {
 			p, ok, err := d.proposal(ctx, spec.FromProposal, spec.Allowed)
@@ -1198,20 +1214,15 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 				return d.fail(stage, stage.OnFailure, "no acceptable action was proposed by stage "+spec.FromProposal), nil
 			}
 			name, runID = p.Name, p.RunID
-			if target == "" {
-				target = p.Target
+			if spec.Target == "" {
+				target, ok = spec.ProposalTarget(name, p.Target, w.Goal.SubjectRefs)
+				if !ok {
+					return d.fail(stage, stage.OnFailure, "proposal target does not match configured action"), nil
+				}
 			}
 			if len(args) == 0 {
 				args = p.Args
 			}
-		}
-		target = work.Render(target, w, nil)
-		if len(args) > 0 {
-			rendered, err := work.RenderJSON(args, w)
-			if err != nil {
-				return d.fail(stage, stage.OnFailure, "action args: "+err.Error()), nil
-			}
-			args = rendered
 		}
 		// A template that is a runbook may only carry a production action
 		// while the runbook is active, in date, rehearsed and written for
@@ -1419,49 +1430,6 @@ func (d *driver) recordRunbook(ctx context.Context, w work.Work) {
 	if err := d.o.Store.RecordExecution(cctx, w.TenantID, rb.ID, rb.Version, res); err != nil {
 		d.o.log().Warn("record runbook execution", "work_id", w.ID, "runbook", rb.ID, "err", err)
 	}
-}
-
-type proposal struct {
-	Name   string          `json:"action"`
-	Target string          `json:"target"`
-	Args   json.RawMessage `json:"args"`
-	RunID  string          `json:"-"`
-}
-
-// proposal picks the first proposal of a stage whose action is allowed.
-// Proposals are untrusted model output: only the action name (from the
-// allow-list), target and args are taken, and the action runtime applies
-// policy, preflight and approval as for any other action.
-func (d *driver) proposal(ctx context.Context, stageID string, allowed []string) (proposal, bool, error) {
-	var out proposal
-	found := false
-	err := d.stageEvents(ctx, func(id string, p map[string]any) {
-		if id != stageID {
-			return
-		}
-		list, _ := p["proposed"].([]any)
-		found = false
-		for _, raw := range list {
-			b, _ := json.Marshal(raw)
-			var x struct {
-				proposal
-				Name2 string `json:"name"`
-				Tool  string `json:"tool"`
-			}
-			if json.Unmarshal(b, &x) != nil {
-				continue
-			}
-			pr := x.proposal
-			pr.Name = firstNonEmpty(pr.Name, x.Name2, x.Tool)
-			for _, a := range allowed {
-				if a == pr.Name {
-					out, found = pr, true
-					return
-				}
-			}
-		}
-	})
-	return out, found, err
 }
 
 // ---- verify / confirm ----
