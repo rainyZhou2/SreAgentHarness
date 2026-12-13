@@ -276,7 +276,7 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 			return action.ErrVersionConflict
 		}
 		if r.State == action.StateDispatched && stored.State != r.State {
-			if err := s.reserveActionBudget(ctx, tx, stored, claim); err != nil {
+			if err := s.reserveActionBudget(ctx, tx, stored, claim, w.Priority); err != nil {
 				return err
 			}
 		}

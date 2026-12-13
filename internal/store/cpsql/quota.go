@@ -140,7 +140,7 @@ func (s *Store) Reserve(ctx context.Context, r quota.LeaseRequest) (quota.Reserv
 func (s *Store) Renew(ctx context.Context, tenantID, id string, token int64, ttl time.Duration) error {
 	now := s.now()
 	res, err := s.db.ExecContext(ctx, s.q(`UPDATE admission_reservations SET expires_at=?, updated_at=?
-		WHERE tenant_id=? AND reservation_id=? AND fence_token=? AND status='ACTIVE' AND resource NOT IN (?,?)`), s.t(now.Add(ttl)), s.t(now), tenantID, id, token, quota.ResourceGPU, quota.ResourceHourlyCost)
+		WHERE tenant_id=? AND reservation_id=? AND fence_token=? AND status='ACTIVE' AND resource NOT IN (?,?,?)`), s.t(now.Add(ttl)), s.t(now), tenantID, id, token, quota.ResourceGPU, quota.ResourceHourlyCost, quota.ResourceTraffic)
 	if err != nil {
 		return err
 	}
@@ -204,7 +204,7 @@ func (s *Store) ReapReservations(ctx context.Context, before time.Time, limit in
 		limit = 200
 	}
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+reservationCols+` FROM admission_reservations
-		WHERE status='ACTIVE' AND expires_at < ? AND resource NOT IN (?,?) ORDER BY expires_at LIMIT ?`), s.t(before), quota.ResourceGPU, quota.ResourceHourlyCost, limit)
+		WHERE status='ACTIVE' AND expires_at < ? AND resource NOT IN (?,?,?) ORDER BY expires_at LIMIT ?`), s.t(before), quota.ResourceGPU, quota.ResourceHourlyCost, quota.ResourceTraffic, limit)
 	if err != nil {
 		return 0, err
 	}
