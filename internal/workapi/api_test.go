@@ -130,13 +130,16 @@ func TestWorkAPI(t *testing.T) {
 		code, _, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", roles, map[string]any{"type": typ, "payload": payload}, h)
 		return code
 	}
+	if c := cmd(work.CmdPause, "", "operator", nil); c != http.StatusPreconditionRequired {
+		t.Fatalf("missing If-Match: %d", c)
+	}
 	if c := cmd(work.CmdPause, `"9"`, "operator", nil); c != http.StatusPreconditionFailed {
 		t.Fatalf("stale If-Match: %d", c)
 	}
-	if c := cmd(work.CmdConfirm, "", "operator", map[string]any{"verdict": "satisfied"}); c != http.StatusForbidden {
+	if c := cmd(work.CmdConfirm, `"1"`, "operator", map[string]any{"verdict": "satisfied"}); c != http.StatusForbidden {
 		t.Fatalf("confirm needs approver: %d", c)
 	}
-	if c := cmd(work.CmdResume, "", "operator", nil); c != http.StatusConflict {
+	if c := cmd(work.CmdResume, `"1"`, "operator", nil); c != http.StatusConflict {
 		t.Fatalf("resume a NEW work: %d", c)
 	}
 	if c := cmd(work.CmdCancel, `"1"`, "operator", nil); c != http.StatusOK {
@@ -199,7 +202,7 @@ func TestGoalAmendmentAndAssignments(t *testing.T) {
 	amend := map[string]any{"type": "replan", "reason": "widen scope", "payload": map[string]any{
 		"goal": map[string]any{"intent": "mitigate", "description": "include payments",
 			"subject_refs": []string{"service://prod/checkout", "service://prod/payments"}}}}
-	code, w2, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "operator", amend, map[string]string{"Idempotency-Key": "r1"})
+	code, w2, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "operator", amend, map[string]string{"Idempotency-Key": "r1", "If-Match": `"1"`})
 	if code != http.StatusOK || w2["generation"].(float64) != 2 {
 		t.Fatalf("replan with goal: %d %v", code, w2)
 	}
@@ -213,7 +216,7 @@ func TestGoalAmendmentAndAssignments(t *testing.T) {
 		t.Fatalf("generation 2 goal: %v", g2)
 	}
 	bad := map[string]any{"type": "replan", "payload": map[string]any{"goal": map[string]any{"intent": ""}}}
-	if code, _, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "operator", bad, map[string]string{"Idempotency-Key": "r2"}); code != http.StatusBadRequest {
+	if code, _, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "operator", bad, map[string]string{"Idempotency-Key": "r2", "If-Match": `"2"`}); code != http.StatusBadRequest {
 		t.Fatalf("invalid amended goal: %d", code)
 	}
 	code, as, _ := e.do("GET", "/api/works/"+id+"/assignments", "t1", "viewer", nil, nil)
@@ -314,7 +317,7 @@ func TestWorkQueueRoutes(t *testing.T) {
 	if code, _, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "viewer", cmd, nil); code != http.StatusForbidden {
 		t.Fatalf("viewer set_queue: %d", code)
 	}
-	code, moved, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "operator", cmd, map[string]string{"Idempotency-Key": "sq1"})
+	code, moved, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "operator", cmd, map[string]string{"Idempotency-Key": "sq1", "If-Match": `"1"`})
 	if code != 200 || moved["queue"] != "routine-work" {
 		t.Fatalf("set_queue: %d %v", code, moved)
 	}

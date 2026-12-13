@@ -86,6 +86,15 @@ func (a *App) WorkCommand(id, typ string, payload map[string]any, expectedVersio
 		body["reason"] = reason
 	}
 	h := http.Header{}
+	if expectedVersion <= 0 {
+		cur, err := a.get("/api/works/" + url.PathEscape(id))
+		if err != nil {
+			return nil, err
+		}
+		if v, ok := cur["version"].(float64); ok && v > 0 {
+			expectedVersion = int64(v)
+		}
+	}
 	if expectedVersion > 0 {
 		h.Set("If-Match", strconv.Quote(strconv.FormatInt(expectedVersion, 10)))
 	}
