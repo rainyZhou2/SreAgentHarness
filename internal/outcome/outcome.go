@@ -311,4 +311,7 @@ type Evaluation struct {
 	EvidenceRefs    []string          `json:"evidence_refs,omitempty"`
 	Stage           string            `json:"stage,omitempty"`
 	Generation      int               `json:"generation,omitempty"`
+	// Shadow carries an independent comparison evaluation (e.g. ingress-level
+	// request acceptance vs backend-only recovery) without changing Verdict.
+	Shadow *Evaluation `json:"shadow,omitempty"`
 }

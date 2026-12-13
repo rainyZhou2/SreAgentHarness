@@ -15,6 +15,7 @@ type EventGoalKey struct {
 type EventGoal struct {
 	Key     EventGoalKey
 	Success outcome.Spec
+	Shadow  *outcome.Spec
 	StageID string
 	Targets map[string]string
 }
@@ -32,6 +33,13 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 	if err != nil {
 		return err
 	}
+	var shadow *outcome.Spec
+	if g.Shadow != nil {
+		shadow, err = machineSuccess(g.Shadow)
+		if err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(n.Template)
 	if err != nil {
 		return err
@@ -41,7 +49,7 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 		return err
 	}
 	if len(g.Targets) == 0 {
-		n.Template, n.Goal.Success = tpl, success
+		n.Template, n.Goal.Success, n.Goal.Shadow = tpl, success, shadow
 		return nil
 	}
 	for _, stage := range tpl.Stages {
@@ -74,7 +82,7 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 			return invalidf("stage %q allows no configured action", g.StageID)
 		}
 		a.Allowed = allowed
-		n.Template, n.Goal.Success = tpl, success
+		n.Template, n.Goal.Success, n.Goal.Shadow = tpl, success, shadow
 		return nil
 	}
 	return invalidf("no proposal stage %q", g.StageID)

@@ -236,6 +236,9 @@ func (t Template) ValidateGoal(goal GoalSpec) error {
 			if _, err := child.InheritedSuccess(goal); err != nil {
 				return err
 			}
+			if _, err := child.InheritedShadow(goal); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

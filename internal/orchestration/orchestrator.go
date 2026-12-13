@@ -1463,11 +1463,12 @@ func (d *driver) latestOutcome(ctx context.Context, match func(outcome.Evaluatio
 
 func (d *driver) verifyStage(ctx context.Context, stage work.Stage, st stageState) (step, error) {
 	w := &d.w
-	var spec *outcome.Spec
+	var spec, shadowSpec *outcome.Spec
 	if stage.Verify != nil && stage.Verify.Spec != nil {
 		spec = stage.Verify.Spec
 	} else {
 		spec = w.Goal.Success
+		shadowSpec = w.Goal.Shadow
 	}
 	if spec == nil {
 		// No machine-checkable success: a human confirms (RFC §11).
@@ -1495,6 +1496,18 @@ func (d *driver) verifyStage(ctx context.Context, stage work.Stage, st stageStat
 	sp.End()
 	ev.ID, ev.Stage, ev.Generation = cpkit.NewID(), stage.ID, w.Generation
 	d.o.Metrics.outcome(string(ev.Verdict))
+	if shadowSpec != nil {
+		var prevShadow *outcome.Evaluation
+		if prev != nil && prev.Shadow != nil && prev.Shadow.SpecHash == shadowSpec.Hash() {
+			ps := *prev.Shadow
+			prevShadow = &ps
+		}
+		sev := d.o.Evaluator.Evaluate(ctx, *shadowSpec, outcome.Input{TenantID: w.TenantID, WorkID: w.ID, Now: now,
+			DefaultTarget: w.Goal.PrimarySubject(), Previous: prevShadow})
+		sev.ID, sev.Stage, sev.Generation = cpkit.NewID(), stage.ID, w.Generation
+		ev.Shadow = &sev
+		d.o.Metrics.shadowOutcome(string(ev.Verdict), string(sev.Verdict))
+	}
 	recheck, timeout := time.Minute, 30*time.Minute
 	if stage.Verify != nil {
 		if v := stage.Verify.RecheckEvery.D(); v > 0 {

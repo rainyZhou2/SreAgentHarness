@@ -191,6 +191,14 @@ func Record(ctx context.Context, src Source, tenantID, workID string) (Case, err
 			}
 		}
 	}
+	shadowMetricOf := map[string]seriesKey{}
+	if w.Goal.Shadow != nil {
+		for _, o := range append(slices.Clone(w.Goal.Shadow.AllOf), w.Goal.Shadow.AnyOf...) {
+			if o.Metric != nil {
+				shadowMetricOf[o.ID] = seriesKey{o.Metric.Source, o.Metric.Query, firstNonEmpty(o.TargetRef, w.Goal.PrimarySubject())}
+			}
+		}
+	}
 	series := map[seriesKey]*Series{}
 	var order []seriesKey
 	recordObjectives := func(evaluatedAt time.Time, objs []outcome.ObjectiveResult, lookup map[string]seriesKey) {
@@ -217,6 +225,9 @@ func Record(ctx context.Context, src Source, tenantID, workID string) (Case, err
 	for i := len(evals) - 1; i >= 0; i-- {
 		e := evals[i]
 		recordObjectives(e.EvaluatedAt, e.Objectives, metricOf)
+		if e.Shadow != nil {
+			recordObjectives(e.Shadow.EvaluatedAt, e.Shadow.Objectives, shadowMetricOf)
+		}
 	}
 	for _, k := range order {
 		c.Metrics = append(c.Metrics, *series[k])

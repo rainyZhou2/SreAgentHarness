@@ -234,6 +234,10 @@ func (d *driver) spawnChild(ctx context.Context, stage work.Stage, c work.ChildS
 	if err != nil {
 		return work.Work{}, err
 	}
+	goal.Shadow, err = c.InheritedShadow(w.Goal)
+	if err != nil {
+		return work.Work{}, err
+	}
 	title := cpkit.Truncate(work.Render(firstNonEmpty(c.Title, c.Key+": ${title}"), w, nil), work.MaxTitle)
 	n := work.NewChild{ParentID: w.ID, ParentGeneration: w.Generation, Key: c.Key, Work: work.NewWork{TenantID: w.TenantID, Kind: kind, Title: title, Goal: goal,
 		Template: tpl, Queue: c.Queue, ActorType: "system", ActorID: "work:" + w.ID, Now: d.o.now(),

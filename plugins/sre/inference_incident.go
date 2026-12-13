@@ -96,8 +96,9 @@ func (i *inference) EventGoals() []work.EventGoal {
 	goals := make([]work.EventGoal, 0, len(i.order))
 	for _, ref := range i.order {
 		s := i.byRef[ref]
+		primary, shadow := recoveryGoals(s)
 		goal := work.EventGoal{Key: work.EventGoalKey{TemplateID: "inference-latency", Subject: ref},
-			Success: recoveryGoal(s), StageID: "mitigate", Targets: map[string]string{}}
+			Success: primary, Shadow: shadow, StageID: "mitigate", Targets: map[string]string{}}
 		if s.Prefill != nil {
 			goal.Targets["serving.scale_prefill"] = s.Prefill.Ref
 		}
