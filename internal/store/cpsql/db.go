@@ -42,9 +42,10 @@ const (
 
 // Store implements the control-plane store ports.
 type Store struct {
-	db    *sql.DB
-	d     Dialect
-	Clock cpkit.Clock
+	snapshot *sql.Tx
+	db       *sql.DB
+	d        Dialect
+	Clock    cpkit.Clock
 	// TxRetries re-runs transactions PostgreSQL rolled back (deadlock,
 	// serialization failure, lock timeout).
 	TxRetries int

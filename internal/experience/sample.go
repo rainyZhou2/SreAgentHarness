@@ -1,0 +1,374 @@
+package experience
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/outcome"
+	"go-sre-harness/internal/quota"
+	"go-sre-harness/internal/work"
+	"go-sre-harness/internal/workeval"
+)
+
+type Ledger interface {
+	workeval.Ledger
+	WorkGraph(context.Context, string, string) (work.Graph, error)
+	SecondaryIncidentsFor(context.Context, string, string) ([]work.SecondaryIncident, error)
+	IncidentReview(context.Context, string, string) (*Assessment, error)
+}
+type Change struct {
+	ArgsHash       string       `json:"args_hash"`
+	DescriptorHash string       `json:"descriptor_hash"`
+	TargetVersion  string       `json:"target_version,omitempty"`
+	Risk           string       `json:"risk"`
+	Generation     int          `json:"generation"`
+	ID             string       `json:"id"`
+	WorkID         string       `json:"work_id"`
+	Name           string       `json:"name"`
+	Version        string       `json:"version"`
+	Target         string       `json:"target"`
+	State          action.State `json:"state"`
+	Approval       bool         `json:"human_approval"`
+	Applied        bool         `json:"applied"`
+	Restore        bool         `json:"compensation"`
+	Dispatched     *time.Time   `json:"dispatched_at,omitempty"`
+	GPUUnits       int64        `json:"gpu_units,omitempty"`
+}
+type Hypothesis struct {
+	WorkID     string   `json:"work_id"`
+	Key        string   `json:"key"`
+	Statement  string   `json:"statement"`
+	Supporting []string `json:"supporting"`
+	Refuting   []string `json:"refuting"`
+	Verdict    string   `json:"verdict,omitempty"`
+}
+type Measurement struct {
+	From       *time.Time `json:"observed_from,omitempty"`
+	Through    *time.Time `json:"observed_through,omitempty"`
+	WorkID     string     `json:"work_id"`
+	ID         string     `json:"objective"`
+	Evaluation string     `json:"evaluation_id"`
+	At         time.Time  `json:"at"`
+	Value      float64    `json:"value"`
+}
+type Sample struct {
+	GoalHash         string `json:"goal_hash,omitempty"`
+	TemplateHash     string `json:"template_hash"`
+	lastSeq          int64
+	EvidenceSnapshot string        `json:"evidence_snapshot"`
+	Scope            []string      `json:"resource_scope"`
+	TemplateVersion  int           `json:"template_version"`
+	WorkID           string        `json:"work_id"`
+	Generation       int           `json:"generation"`
+	Template         string        `json:"template"`
+	Subjects         []string      `json:"subjects"`
+	Status           work.Status   `json:"status"`
+	CreatedAt        time.Time     `json:"created_at"`
+	CostMicros       int64         `json:"agent_cost_usd_micros"`
+	RecoverySeconds  *float64      `json:"verified_recovery_seconds"`
+	Prediction       string        `json:"confirmed_root_cause_key,omitempty"`
+	Secondary        int           `json:"secondary_incidents"`
+	Actions          []Change      `json:"actions"`
+	Hypotheses       []Hypothesis  `json:"hypotheses"`
+	Measurements     []Measurement `json:"measurements"`
+	Unresolved       bool          `json:"unresolved_effects"`
+	Incomplete       bool          `json:"incomplete"`
+	Fingerprint      string        `json:"fingerprint"`
+	Review           *Review       `json:"review,omitempty"`
+	ReviewSeq        int64         `json:"review_seq"`
+	ReviewStale      bool          `json:"review_stale,omitempty"`
+}
+type Assessment struct {
+	Review
+	Fingerprint string `json:"fingerprint"`
+	ExpectedSeq int64  `json:"expected_review_seq"`
+	Seq         int64  `json:"-"`
+	Reviewer    string `json:"-"`
+}
+type Source struct {
+	Ledger       Ledger
+	Observations func(context.Context, string, string) ([]Observation, bool, error)
+}
+type Detail struct {
+	Sample
+	references          *evidence.ReferenceResolver
+	Effects             []Effect      `json:"effects,omitempty"`
+	Observations        []Observation `json:"observations,omitempty"`
+	ObservationsPartial bool          `json:"observations_partial"`
+}
+
+func recovery(w work.Work, evals []outcome.Evaluation) *float64 {
+	if w.Status != work.StatusSucceeded || w.Goal.Success == nil {
+		return nil
+	}
+	hash := w.Goal.Success.Hash()
+	for _, v := range evals {
+		if v.TenantID != w.TenantID || v.WorkID != w.ID || v.Generation != w.Generation {
+			continue
+		}
+		if v.SpecHash != hash || v.ValidateSpec(*w.Goal.Success) != nil || v.Verdict != outcome.Satisfied || v.EvaluatedAt.Before(w.CreatedAt) || w.ClosedAt != nil && v.EvaluatedAt.After(*w.ClosedAt) {
+			return nil
+		}
+		required := false
+		for _, o := range v.Objectives {
+			if o.Kind == outcome.KindHuman {
+				return nil
+			}
+			required = required || !o.Optional
+		}
+		if !required {
+			return nil
+		}
+		seconds := v.EvaluatedAt.Sub(w.CreatedAt).Seconds()
+		return &seconds
+	}
+	return nil
+}
+
+func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details bool) (Detail, error) {
+	var d Detail
+	if (w.Kind != work.KindIncident && w.Kind != work.KindAIInfra) || w.ParentID != "" {
+		return d, fmt.Errorf("%w: expected root incident", work.ErrInvalid)
+	}
+	d.Sample = Sample{lastSeq: w.LastSeq, WorkID: w.ID, Generation: w.Generation, Subjects: w.Goal.SubjectRefs, Status: w.Status, Template: w.Template.ID, TemplateVersion: w.Template.Version, CreatedAt: w.CreatedAt}
+	if w.Goal.Success != nil {
+		d.GoalHash = w.Goal.Success.Hash()
+	}
+	d.TemplateHash = cpkit.MustHash(w.Template)
+	graph, err := src.Ledger.WorkGraph(ctx, w.TenantID, w.ID)
+	if err != nil {
+		return d, err
+	}
+	if len(graph.Nodes) > 32 || graph.RootID != w.ID {
+		return d, work.ErrLimit
+	}
+	secondary, err := src.Ledger.SecondaryIncidentsFor(ctx, w.TenantID, w.ID)
+	if err != nil {
+		return d, err
+	}
+	d.Secondary = len(secondary)
+	if d.Secondary > 100 {
+		d.Incomplete = true
+	}
+	parts := []work.Work{w}
+	for _, node := range graph.Nodes {
+		if node.ID == w.ID {
+			continue
+		}
+		child, err := src.Ledger.GetWork(ctx, w.TenantID, node.ID)
+		if err != nil {
+			return d, err
+		}
+		if child.TenantID != w.TenantID || child.RootID != w.ID {
+			return d, work.ErrNotFound
+		}
+		if !child.Status.Terminal() {
+			d.Incomplete = true
+		}
+		parts = append(parts, child)
+	}
+	var runIDs []string
+	for _, part := range parts {
+		d.Scope = append(d.Scope, part.Goal.SubjectRefs...)
+		if part.Template.RepeatFrom != "" {
+			d.Incomplete = true
+		}
+		d.CostMicros += part.CostMicros
+		if err := src.collect(ctx, &d, part, at); err != nil {
+			return d, err
+		}
+		if details {
+			links, err := src.Ledger.ListRunLinks(ctx, w.TenantID, part.ID)
+			if err != nil {
+				return d, err
+			}
+			for _, link := range links {
+				runIDs = append(runIDs, link.RunID)
+			}
+		}
+	}
+	confirmed := map[string]bool{}
+	contested := false
+	for _, h := range d.Hypotheses {
+		if h.Verdict == evidence.DecisionConfirmed {
+			confirmed[h.Key] = true
+		}
+		contested = contested || h.Verdict == evidence.DecisionContested
+	}
+	if len(confirmed) == 1 && !contested {
+		for key := range confirmed {
+			d.Prediction = key
+		}
+	}
+	slices.SortFunc(d.Actions, compareAction)
+	slices.Sort(d.Scope)
+	d.Scope = slices.Compact(d.Scope)
+	if details {
+		d.Effects = d.Sample.effects()
+	}
+	d.Fingerprint, err = cpkit.Hash(d.Sample)
+	if err != nil {
+		return d, err
+	}
+	review, err := src.Ledger.IncidentReview(ctx, w.TenantID, w.ID)
+	if err != nil {
+		return d, err
+	}
+	if review != nil {
+		d.ReviewSeq = review.Seq
+		if review.Fingerprint == d.Fingerprint && d.ValidateReview(review.Review) == nil {
+			d.Review = &review.Review
+		} else {
+			d.ReviewStale = true
+		}
+	}
+	for j, id := range runIDs {
+		if src.Observations == nil || j >= 16 || len(d.Observations) >= 64 {
+			d.ObservationsPartial = true
+			break
+		}
+		obs, partial, err := src.Observations(ctx, w.TenantID, id)
+		if err != nil {
+			return d, err
+		}
+		d.ObservationsPartial = d.ObservationsPartial || partial
+		if len(obs) > 64-len(d.Observations) {
+			obs = obs[:64-len(d.Observations)]
+			d.ObservationsPartial = true
+		}
+		d.Observations = append(d.Observations, obs...)
+	}
+	return d, nil
+}
+
+func compareAction(a, b Change) int {
+	if a.Dispatched != nil && b.Dispatched != nil {
+		if c := a.Dispatched.Compare(*b.Dispatched); c != 0 {
+			return c
+		}
+	} else if a.Dispatched != nil {
+		return -1
+	} else if b.Dispatched != nil {
+		return 1
+	}
+	return strings.Compare(a.ID, b.ID)
+}
+
+func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.Time) error {
+	l, t, id := src.Ledger, w.TenantID, w.ID
+	evals, err := l.ListOutcomes(ctx, t, id, 500)
+	if err != nil {
+		return err
+	}
+	if len(evals) == 500 {
+		d.Incomplete = true
+	}
+	if w.Goal.Success == nil && len(w.Template.Stages) > 0 {
+		last := w.Template.Stages[len(w.Template.Stages)-1]
+		if last.Type == work.StageVerify && last.Verify != nil {
+			w.Goal.Success = last.Verify.Spec
+		}
+	}
+	if id == d.WorkID {
+		d.RecoverySeconds = recovery(w, evals)
+	}
+	if w.Goal.Success != nil {
+		hash := w.Goal.Success.Hash()
+		for i := len(evals) - 1; i >= 0; i-- {
+			v := evals[i]
+			if v.Generation != w.Generation || v.SpecHash != hash || v.WorkID != id || v.TenantID != t || v.ValidateSpec(*w.Goal.Success) != nil {
+				continue
+			}
+			for _, o := range v.Objectives {
+				if o.Value != nil {
+					d.Measurements = append(d.Measurements, Measurement{WorkID: id, ID: o.ID, Evaluation: v.ID, At: v.EvaluatedAt, Value: *o.Value, From: o.ObservedFrom, Through: o.ObservedThrough})
+				}
+			}
+		}
+	}
+	actions, err := l.ListActions(ctx, t, id)
+	if err != nil {
+		return err
+	}
+	if len(actions) >= 500 {
+		d.Incomplete = true
+	}
+	for _, a := range actions {
+		c := Change{
+			Generation: a.Generation, ID: a.ID, WorkID: id, Name: a.ActionName, Version: a.ActionVersion,
+			ArgsHash: a.ArgsHash, DescriptorHash: a.DescriptorHash, Target: a.TargetRef, TargetVersion: a.TargetVersion, State: a.State, Risk: string(a.Risk),
+			Approval: slices.ContainsFunc(a.ApprovalLog, func(x action.Approval) bool { return x.Decision != "preauthorized" }) || a.BreakGlass != nil, Restore: a.CompensatesID != "",
+			Dispatched: a.DispatchedAt, Applied: a.DispatchClass == action.ConfirmedApplied && !a.DryRun,
+		}
+		for _, n := range a.Resources {
+			if n.Resource == quota.ResourceGPU {
+				c.GPUUnits += n.Units
+			}
+		}
+		d.Actions = append(d.Actions, c)
+		if a.State == action.StateManualRecovery || a.State == action.StateEffectUnknown || a.State == action.StateDispatched || a.State == action.StateApplied || a.State == action.StateVerifying || a.State == action.StateCompensationPending {
+			d.Unresolved = true
+		}
+	}
+	hs, err := l.ListHypotheses(ctx, t, id)
+	if err != nil || len(hs) == 0 && id != d.WorkID {
+		return err
+	}
+	if len(hs) >= 500 {
+		d.Incomplete = true
+	}
+	ledger, err := l.ListEvidence(ctx, t, id, evidence.MaxDecisionEvidence)
+	if err != nil {
+		return err
+	}
+	if len(ledger) >= evidence.MaxDecisionEvidence {
+		d.Incomplete = true
+	}
+	if id == d.WorkID {
+		d.EvidenceSnapshot, err = cpkit.Hash(ledger)
+		if err != nil {
+			return err
+		}
+		d.references = evidence.NewReferenceResolver(evidence.DecisionScope{TenantID: t, WorkID: id, Generation: w.Generation}, ledger)
+	}
+	for _, h := range hs {
+		if h.Category != evidence.CatRootCause {
+			continue
+		}
+		entry := Hypothesis{WorkID: id, Key: h.Key, Statement: h.Statement, Supporting: h.Supporting, Refuting: h.Refuting}
+		if h.ValidDecisionFor(evidence.DecisionScope{TenantID: t, WorkID: id, Generation: w.Generation}, ledger, at) {
+			entry.Verdict = h.Decision.Verdict
+		}
+		d.Hypotheses = append(d.Hypotheses, entry)
+	}
+	return nil
+}
+
+func (d Detail) ValidateReview(r Review) error {
+	if err := d.Validate(r); err != nil {
+		return err
+	}
+	if !cpkit.ValidID(r.Evidence) || d.references == nil {
+		return work.ErrInvalid
+	}
+	ev, err := d.references.Resolve("evidence:"+r.Evidence, "")
+	if err != nil || ev.ID != r.Evidence || !ev.Usable() || ev.SourceType == evidence.SourceRun {
+		return work.ErrInvalid
+	}
+	if r.Truth != "" {
+		for _, h := range d.Hypotheses {
+			for _, ref := range []string{ev.ID, "evidence:" + ev.ID, ev.SourceRef} {
+				if ref != "" && (slices.Contains(h.Supporting, ref) || slices.Contains(h.Refuting, ref)) {
+					return work.ErrInvalid
+				}
+			}
+		}
+	}
+	return nil
+}

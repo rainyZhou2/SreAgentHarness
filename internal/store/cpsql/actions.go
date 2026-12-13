@@ -188,7 +188,7 @@ func (s *Store) GetAction(ctx context.Context, tenantID, id string) (action.Reco
 
 // ListActions lists the actions of a Work, oldest first.
 func (s *Store) ListActions(ctx context.Context, tenantID, workID string) ([]action.Record, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT record, version FROM work_actions WHERE tenant_id=? AND work_id=?
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT record, version FROM work_actions WHERE tenant_id=? AND work_id=?
 		ORDER BY created_at, id LIMIT 500`), tenantID, workID)
 	if err != nil {
 		return nil, err
@@ -457,7 +457,7 @@ func (s *Store) ListEvidence(ctx context.Context, tenantID, workID string, limit
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT record FROM work_evidence WHERE tenant_id=? AND work_id=?
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT record FROM work_evidence WHERE tenant_id=? AND work_id=?
 		ORDER BY captured_at, id LIMIT ?`), tenantID, workID, limit)
 	if err != nil {
 		return nil, err
@@ -545,7 +545,7 @@ func (s *Store) upsertHypothesis(ctx context.Context, db decisionWriter, h evide
 
 // ListHypotheses lists a Work's hypotheses.
 func (s *Store) ListHypotheses(ctx context.Context, tenantID, workID string) ([]evidence.Hypothesis, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT h.record, h.version, w.generation FROM work_hypotheses h
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT h.record, h.version, w.generation FROM work_hypotheses h
  JOIN agent_works w ON w.tenant_id=h.tenant_id AND w.id=h.work_id
  WHERE h.tenant_id=? AND h.work_id=? ORDER BY h.hyp_key LIMIT 500`), tenantID, workID)
 	if err != nil {
