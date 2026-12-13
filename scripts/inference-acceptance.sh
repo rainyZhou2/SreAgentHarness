@@ -3,13 +3,26 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 unset HARNESS_PG_TEST_URL HARNESS_INFERENCE_ACCEPTANCE_CONFIG
-packages=(./internal/placement ./internal/mitigation ./internal/action ./internal/store/cpsql ./internal/orchestration ./plugins/sre)
-tests='^Test(ProductionActionVersion|Fragmented|MIG|RankAndSize|ResourceApproval|Budget|VerifiedResource|ActionBudget|GPU|SharedNode|Failover|Inference|Serving|ManagedOwnership|SustainedRegression|PoolGPU|DiagnosePrefill|TrafficShift)'
+packages=(./internal/app ./internal/experience ./internal/traceproof ./internal/workapi ./internal/workbench ./internal/placement ./internal/mitigation ./internal/action ./internal/store/cpsql ./internal/orchestration ./plugins/sre)
+tests='^Test(ProductionActionVersion|Fragmented|MIG|RankAndSize|ResourceApproval|Budget|VerifiedResource|ActionBudget|GPU|SharedNode|Failover|Inference|Serving|ManagedOwnership|SustainedRegression|PoolGPU|DiagnosePrefill|TrafficShift|TraceProof|RequestProof|IncidentReview|ExperienceReview|ReportUses|RecommendationsRequire|ObservationIntegrity|CompareUses|RepeatedAction|TimelinePlayback|RecoveryRequires|EffectsRequire|LiveComparison|ReviewedAuthorization|IncidentReportAcrossPages)'
 
 case "${1:-}" in
   "")
     go test -count=1 -race -run "$tests" "${packages[@]}"
     go run ./cmd/harness work-bench run bench/cases >/dev/null
+    go run ./cmd/harness work-bench compare bench/cases/008_inference_ttft_queue_saturation.json -variants bench/variants/inference.json >/dev/null
+    ;;
+  --containers-local)
+    exec scripts/acceptance-local.sh
+    ;;
+  --models-local)
+    [[ $# == 2 ]] || { echo 'Supply a report output path.' >&2; exit 2; }
+    unset HARNESS_BENCH_MODEL_KEY
+    export HARNESS_BENCH_MODEL_URL=http://localhost/engines/v1
+    export HARNESS_BENCH_MODEL_SOCKET="${HARNESS_BENCH_MODEL_SOCKET:-$HOME/Library/Containers/com.docker.docker/Data/inference.sock}"
+    [[ -S "$HARNESS_BENCH_MODEL_SOCKET" ]] || { echo 'Local model socket unavailable.' >&2; exit 2; }
+    go run ./cmd/harness work-bench compare bench/cases/008_inference_ttft_queue_saturation.json \
+      -variants bench/variants/live-inference.json -live bench/variants/ttft-decision.json -out "$2"
     ;;
   --postgres-local)
     bin=$(pg_config --bindir)
@@ -31,7 +44,7 @@ case "${1:-}" in
     HARNESS_INFERENCE_ACCEPTANCE_CONFIG="$2" go test -count=1 -tags=inference_acceptance -v ./plugins/sre -run '^TestReadOnlyServingEnvironment$'
     ;;
   *)
-    echo "Usage: $0 [--postgres-local | --live-readonly /absolute/path/to/sre.json]" >&2
+    echo "Usage: $0 [--postgres-local | --containers-local | --models-local report.json | --live-readonly /absolute/path/to/sre.json]" >&2
     exit 2
     ;;
 esac

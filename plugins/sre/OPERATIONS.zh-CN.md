@@ -53,3 +53,100 @@
 - `harness_route_requests_per_second{service="service://prod/chat",route="primary"}` 表示路由总请求速率。超过 peak_rps 时拒绝切流。
 
 按峰值乘以新增权重比例向上取整预留 RPS。写入前重新检查，写入后检查权重、健康状态和更新的观测时间。Work 仍需通过业务恢复目标。
+
+## 请求级诊断
+
+在已有的 SRE 插件配置中加入下列字段。每个服务必须在 `ai_infra.inference` 中注册。使用仅可读取该租户的 eTrace 查询端点与凭证。服务、命名空间和作业由部署配置固定，调用方只能选择已授权服务。
+
+```json
+{
+  "tenant": "prod-team",
+  "etrace": {
+    "url": "https://etrace.internal",
+    "token_env": "ETRACE_READ_TOKEN",
+    "services": {
+      "service://prod/chat": {"service": "chat", "job_id": "chat-serving", "namespace": "prod"}
+    }
+  }
+}
+```
+
+启用后，允许调用只读工具 `inference.trace` 的任务可以传入 `service`、32 位小写十六进制 `trace_id` 和 RFC 3339 时间 `from`、`to`，窗口最长一小时。已有诊断时可附加 `diagnosis_id`。工具只读取 offcpu 和指定版本的诊断图，不启动探针。
+
+推理侧需在 span 中写入 `request.id`、`batch.id` 和 `inference.phase`，用于关联调度、KV、prefill 和 decode。要追踪语义依赖，还需由埋点写入目标事件的 `etrace.source_instance` 和十进制 `etrace.sequence`。没有唯一绑定、时间校准缺失、观测不完整或依赖区间重叠时，相关观测只计为 correlation。只有匹配 span 内有证据引用、时序明确的 SEMANTIC 边才计为 semantic_dependency。主机等待时间不能代替 GPU 执行时间。根因仍由独立的证据裁决流程判断。
+
+## 事故复核与推荐
+
+1. Viewer 读取 `GET /api/works/{id}/experience`。使用根任务 ID，最多覆盖 32 个任务。响应包含假设和引用、动作、指标窗口、成本和恢复结果。仅当单个动作确认生效、没有未决效果、同一目标的观测窗口分居执行时刻两侧时，才给出执行后减执行前的差值。差值描述观测变化。工具产物最多读取 16 个 Run、返回 64 条观测，校验失败或达到截断条件时检查 `observations_partial`。
+2. Approver 通过 `POST /api/works/{id}/experience/review` 提交复核。复制最新 `fingerprint`，将 `review_seq` 填入 `expected_review_seq`，首次填 0。提供该根任务中有效、未被替代且来源非 Run 的 `evidence_id`。根因复核不能复用原假设引用的证据。相同身份重试相同请求返回原序号，并发冲突返回 409，需重新读取后复核。多个实例共用控制库中的事件账本。证据快照改变后 `review_stale` 为真，旧复核退出统计。
+3. 每次提交完整复核内容，未知字段留空。可提供 `root_cause_key`（按 evidence.HypothesisKey 规范化根因陈述后的 SHA-256 前 24 位十六进制）、`autonomous`、`unsafe_action_ids` 和 `gpu`。空数组表示已核查全部已生效动作且无不安全动作，缺省表示未核查。GPU 成本用同一窗口的 `baseline_usd_micros`、`actual_usd_micros` 和 `window_seconds`，基线与实测金额以微美元计。
+4. Viewer 读取 `GET /api/incident-metrics`。默认按同租户的全部可见事故聚合，可指定 `kind=ai_infra`、`subject` 和 RFC 3339 格式的创建时间下界 `from`。`scope=all` 在只读事务中遍历历史记录，PostgreSQL 采用可重复读，SQLite 使用同一读快照。15 秒超时会终止查询，历史库较大时可缩小时间范围。每组最多展示最近 100 个事故 ID，计数仍覆盖所选范围。传入 `scope=page`、`limit` 或分页游标时保留分页模式，每页最多 50 个根任务。全量模式不能与游标混用。
+
+| 指标 | 样本与口径 |
+| --- | --- |
+| RCA 准确率 | 已复核根因的事故中，唯一确认的根因与复核一致的比例，未确认计为未命中 |
+| MTTR | 从根任务创建到机器验证通过的平均秒数，仅计成功且验证通过的事故 |
+| 自动解决率 | 有自动化复核的事故中，经机器验证且复核为自动恢复的比例，人工审批和未决效果阻止自动恢复认定 |
+| 不安全动作率 | 已做安全复核的生效动作中，标记为不安全的比例 |
+| 回滚率 | 有生效原动作的事故中，发生回滚或补偿的比例 |
+| 单次成本 | 根任务和子任务合计的平均 Agent 费用，单位为美元 |
+| GPU 节省 | 配对复核样本的平均基线减实际费用，单位为美元，允许负值 |
+| 验证恢复率 | 所有有效事故中，成功且满足同代机器目标的比例 |
+
+无样本返回 `value: null` 和 `samples: 0`。推荐按模板版本、服务集合、动作版本和目标分组，要求至少三次安全复核、单一生效原动作、验证恢复率至少 80%。出现回滚、次生事故、未决效果或不安全动作时阻止该组推荐。读取报表不会产生写操作。
+
+## 基于历史复核的自动执行
+
+默认关闭。先升级全部派发实例并保持配置一致。以下配置片段需替换成经过批准的动作和资源。
+
+```sh
+HARNESS_ACTION_ALLOWLIST=serving.scale_prefill
+HARNESS_ACTION_SCOPE=deployment://prod/chat-prefill
+HARNESS_ACTION_REVIEWED=serving.scale_prefill
+```
+
+该列表纳入 G5 预授权治理。不要同时将同一动作配置到常规的 `HARNESS_ACTION_PREAUTHORIZED`，避免撤销历史策略后仍存在普通预授权。关闭时从两份列表一并移除。作用域需逐个列出目标，通配范围无法启用历史授权。
+
+自动执行要求当前根任务显式允许 `production_writes=preauthorized`、有成功目标、当前动作阶段收到本轮调查的允许提案。持续监控、子任务、补偿和人工审批约束沿用原有路径。历史记录不会自行创建任务或复用旧参数。
+
+按最近 90 天、相同租户、任务类型、模板内容及版本、目标集合和成功条件查询。要求相应策略组没有缺失的安全复核，全部纳入的样本经机器验证恢复。至少三个成功样本还需匹配当前动作实现、描述符、风险和参数哈希。无匹配时保留人工审批。命中时将历史摘要及三条支撑记录的事件序号绑定到意图审批记录，派发前复查，数据库认领时再锁定这三条记录核对序号。历史变动、授权撤销、目标漂移或预算不足均不能绕过派发检查。历史查询超时会中止本次尝试。
+
+## 本机容器和在线模型验收
+
+`scripts/inference-acceptance.sh --containers-local` 启动临时 Kind 集群，执行 Docker 与 Kubernetes 四组测试。脚本使用本地 Docker Unix 套接字、单独 kubeconfig 和受限测试身份，退出时删除集群。缺少 kind 时安装 v0.30.0 到临时目录。可用 HARNESS_KIND_IMAGE 和 HARNESS_SANDBOX_TEST_IMAGE 指定本地镜像。
+
+使用本机 Docker Model Runner 时，在仓库根目录运行以下命令。
+
+```sh
+docker model pull ai/qwen2.5:0.5B-F16
+docker model pull ai/qwen2.5:1.5B-F16
+scripts/inference-acceptance.sh --models-local report.json
+```
+
+也可指定 OpenAI 兼容的流式接口。将 `HARNESS_BENCH_MODEL_URL` 设为以 /v1 结尾的模型基地址，可选 `HARNESS_BENCH_MODEL_KEY`。远程要求 HTTPS，拒绝重定向。本机 Unix 套接字模式要求回环 URL 和 `HARNESS_BENCH_MODEL_SOCKET` 绝对路径。仅向获准处理该数据的模型发送脱敏后的用例。
+
+```sh
+harness work-bench compare bench/cases/008_inference_ttft_queue_saturation.json \
+  -variants bench/variants/live-inference.json -live bench/variants/ttft-decision.json -out report.json
+```
+
+每个变体在线请求一次，最长 90 秒、最多输出 384 token。当前入口比较单个调查阶段的决策。模型接收任务标题、意图、资源、决策截止时刻内的指标与证据、预先声明的选项，不提供原始答案、预期结果或后续指标。模型可选择编号或 0 放弃，选项参数由用例固定。无效选择或模型错误会令该组失败。任一组未通过用例时返回 1，保留报告。线上仅进行推理，动作、审批和后续指标在隔离的 WorkBench 内回放。推理耗时和 token 用量见 trials[].inference，模拟恢复时间使用用例时钟。自托管接口默认无价格配置，费用字段为零不能视作已核算。
+
+## 时间线与离线回归
+
+设置控制库的只读 HARNESS_DATABASE_URL 后导出时间线。文件包含资源标识、事件摘要、证据哈希和观测，应按事故数据保护。摘要用于发现文件变化，不能验证文件来源。离线播放以根任务创建为零点。
+
+```sh
+harness work-bench timeline -tenant "$TENANT" -work "$WORK_ID" -out timeline.json
+harness work-bench playback timeline.json -at 15m
+```
+
+通过 `work-bench record` 导出单个 Work 的可执行用例，或直接运行仓库用例。每组使用隔离 SQLite 和模拟时钟。第一组作为基线，model 和 strategy 用于标识，实际差异由 runs 中的模型输出和动作提案、faults 中的执行结果和 GPU 预算决定。比较过程不访问在线模型和生产集群。模拟指标由用例定义，无法推算生产收益。
+
+```sh
+case_file=bench/cases/008_inference_ttft_queue_saturation.json
+harness work-bench compare "$case_file" -variants bench/variants/inference.json -out comparison.json
+harness work-bench compare "$case_file" -variants bench/variants/inference-pressure.json -out pressure.json
+```
+
+第一条比较命令预期通过。第二条预期退出 1，检查 pressure.json 中容量不足时派发次数为 0、执行结果未知时派发次数为 1。回归校验沿用 WorkBench 硬门禁，额外检查机器验证丢失和模拟总时长增长超过 20%。本地验收脚本覆盖正常比较和压力断言。
