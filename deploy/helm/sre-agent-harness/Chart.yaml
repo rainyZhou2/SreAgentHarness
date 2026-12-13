@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sre-agent-harness
+description: SRE investigation workers, API and schedulers with shared PostgreSQL state
+type: application
+version: 0.0.0
+appVersion: "v0.0.0"
