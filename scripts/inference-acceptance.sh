@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+unset HARNESS_PG_TEST_URL HARNESS_INFERENCE_ACCEPTANCE_CONFIG
+packages=(./internal/placement ./internal/mitigation ./internal/action ./internal/store/cpsql ./internal/orchestration ./plugins/sre)
+tests='^Test(ProductionActionVersion|Fragmented|MIG|RankAndSize|ResourceApproval|Budget|VerifiedResource|ActionBudget|GPU|SharedNode|Failover|Inference|Serving|ManagedOwnership|SustainedRegression|PoolGPU|DiagnosePrefill|TrafficShift)'
+
+case "${1:-}" in
+  "")
+    go test -count=1 -race -run "$tests" "${packages[@]}"
+    go run ./cmd/harness work-bench run bench/cases >/dev/null
+    ;;
+  --postgres-local)
+    bin=$(pg_config --bindir)
+    scratch=$(mktemp -d /tmp/harness-inference.XXXXXXXX)
+    cleanup() {
+      if [[ -f "$scratch/db/postmaster.pid" ]]; then
+        "$bin/pg_ctl" -D "$scratch/db" -m fast -w stop || return
+      fi
+      rm -rf -- "$scratch"
+    }
+    trap cleanup EXIT
+    "$bin/initdb" -D "$scratch/db" -E UTF8 --locale=C -A trust > "$scratch/init.log"
+    "$bin/pg_ctl" -D "$scratch/db" -l "$scratch/db.log" -o "-c listen_addresses='' -k $scratch -p 55432" -w start
+    HARNESS_PG_TEST_URL="postgres://localhost:55432/postgres?host=$scratch&sslmode=disable" \
+      go test -p 1 -race -tags=integration -count=1 -run "$tests" "${packages[@]}"
+    ;;
+  --live-readonly)
+    [[ $# == 2 && $2 == /* && -f $2 ]] || { echo 'Supply an absolute SRE JSON config path.' >&2; exit 2; }
+    HARNESS_INFERENCE_ACCEPTANCE_CONFIG="$2" go test -count=1 -tags=inference_acceptance -v ./plugins/sre -run '^TestReadOnlyServingEnvironment$'
+    ;;
+  *)
+    echo "Usage: $0 [--postgres-local | --live-readonly /absolute/path/to/sre.json]" >&2
+    exit 2
+    ;;
+esac
