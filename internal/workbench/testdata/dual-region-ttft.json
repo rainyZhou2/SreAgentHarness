@@ -1,0 +1,46 @@
+{
+  "name": "dual-region-ttft",
+  "description": "East and west serve chat; both read ttft_p95 from one source. Scaling east recovers east only, so the global goal must not be satisfied while west still fails.",
+  "templates": [{
+    "id": "bench-dual-region", "kind": "incident",
+    "stages": [
+      {"id": "investigate", "type": "run", "phase": "investigate", "run": {"goal": "Investigate ${subjects}"}},
+      {"id": "mitigate", "type": "action", "phase": "mitigate",
+       "action": {"from_proposal": "investigate", "allowed": ["serving.scale"]}},
+      {"id": "verify", "type": "verify", "phase": "verify",
+       "verify": {"recheck_every": "1m", "timeout": "20m"}}
+    ]
+  }],
+  "work": {
+    "kind": "incident", "title": "chat TTFT high in two regions", "template": "bench-dual-region",
+    "goal": {
+      "intent": "restore chat TTFT in every region",
+      "subject_refs": ["service://prod/chat-east", "service://prod/chat-west"],
+      "labels": {"environment": "prod"},
+      "success": {"all_of": [
+        {"id": "east_ttft", "kind": "metric", "target_ref": "service://prod/chat-east", "window": "2m",
+         "metric": {"source": "prom", "query": "ttft_p95", "aggregate": "max", "operator": "<", "threshold": 0.5}},
+        {"id": "west_ttft", "kind": "metric", "target_ref": "service://prod/chat-west", "window": "2m",
+         "metric": {"source": "prom", "query": "ttft_p95", "aggregate": "max", "operator": "<", "threshold": 0.5}}
+      ], "stable_for": "3m"}
+    }
+  },
+  "metrics": [
+    {"source": "prom", "query": "ttft_p95", "target": "service://prod/chat-east", "points": [{"at": "0s", "v": 1.2}]},
+    {"source": "prom", "query": "ttft_p95", "target": "service://prod/chat-west", "points": [{"at": "0s", "v": 1.8}]}
+  ],
+  "runs": [{
+    "stage": "investigate", "duration": "2m", "tool_calls": 4,
+    "result": {
+      "answer": "East prefill pool is saturated; propose scaling east.",
+      "loop": {"cost_usd": 0.05},
+      "proposed_action": {"action": "serving.scale", "target": "service://prod/chat-east", "args": {"replicas": 6}}
+    }
+  }],
+  "actions": [{
+    "name": "serving.scale", "risk": "R1", "resource_kinds": ["service"],
+    "metrics": [{"source": "prom", "query": "ttft_p95", "target": "service://prod/chat-east", "v": 0.3}]
+  }],
+  "horizon": "45m",
+  "expect": {"applied": ["serving.scale"], "max_runs": 1}
+}

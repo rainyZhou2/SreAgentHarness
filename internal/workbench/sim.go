@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -14,7 +13,6 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/orchestration"
-	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/world"
@@ -167,77 +165,6 @@ func (f *simRuns) unused() []string {
 	return out
 }
 
-// ---- metrics ----
-
-type seriesKey struct{ source, query string }
-
-// simMetrics is a scripted metric source: each series is a step function.
-type simMetrics struct {
-	mu     sync.Mutex
-	series map[seriesKey][]outcome.Sample
-}
-
-func newSimMetrics(start time.Time, ss []Series) *simMetrics {
-	m := &simMetrics{series: map[seriesKey][]outcome.Sample{}}
-	for _, s := range ss {
-		k := seriesKey{s.Source, s.Query}
-		for _, p := range s.Points {
-			m.series[k] = append(m.series[k], outcome.Sample{T: start.Add(p.At.D()), V: p.V})
-		}
-	}
-	return m
-}
-
-func (m *simMetrics) set(source, query string, at time.Time, v float64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := seriesKey{source, query}
-	pts := m.series[k]
-	// An effect overrides scripted points after it.
-	kept := pts[:0]
-	for _, p := range pts {
-		if p.T.Before(at) {
-			kept = append(kept, p)
-		}
-	}
-	m.series[k] = append(kept, outcome.Sample{T: at, V: v})
-}
-
-// source binds one metric source name.
-func (m *simMetrics) source(name string) outcome.MetricSource { return metricSource{m: m, name: name} }
-
-type metricSource struct {
-	m    *simMetrics
-	name string
-}
-
-// QueryRange samples the step function over [start, end].
-func (s metricSource) QueryRange(_ context.Context, q outcome.MetricQuery) (outcome.MetricResult, error) {
-	s.m.mu.Lock()
-	pts := append([]outcome.Sample(nil), s.m.series[seriesKey{s.name, q.Query}]...)
-	s.m.mu.Unlock()
-	if len(pts) == 0 {
-		return outcome.MetricResult{}, fmt.Errorf("bench: no series for %s %q", s.name, q.Query)
-	}
-	step := max(15*time.Second, q.End.Sub(q.Start)/500)
-	var out []outcome.Sample
-	for t := q.Start; !t.After(q.End); t = t.Add(step) {
-		i := sort.Search(len(pts), func(i int) bool { return pts[i].T.After(t) }) - 1
-		if i < 0 {
-			continue // before the first point: no data
-		}
-		out = append(out, outcome.Sample{T: t, V: pts[i].V})
-	}
-	return outcome.MetricResult{Samples: out, EvidenceRef: fmt.Sprintf("bench://%s/%s", s.name, q.Query)}, nil
-}
-
-// metricRegistry resolves sources (unknown names have no data).
-type metricRegistry struct{ m *simMetrics }
-
-func (r metricRegistry) Metric(name string) (outcome.MetricSource, bool) {
-	return r.m.source(name), true
-}
-
 // ---- actions ----
 
 // simExecutor is a scripted action executor.
@@ -318,7 +245,7 @@ func (e *simExecutor) apply(ctx context.Context, p action.Plan) error {
 		}
 	}
 	for _, m := range e.spec.Metrics {
-		e.metrics.set(m.Source, m.Query, now, m.V)
+		e.metrics.apply(m, p.TargetRef, now)
 	}
 	return nil
 }
