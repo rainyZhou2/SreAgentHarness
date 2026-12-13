@@ -33,6 +33,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
+	"go-sre-harness/internal/quota"
 )
 
 // State of an action.
@@ -62,8 +63,8 @@ var transitions = map[State][]State{
 	StateDispatched:          {StateApplied, StateEffectUnknown, StateFailed},
 	StateEffectUnknown:       {StateApplied, StateManualRecovery, StateFailed},
 	StateManualRecovery:      {StateApplied, StateFailed},
-	StateApplied:             {StateVerifying, StateVerified, StateDegraded},
-	StateVerifying:           {StateVerified, StateDegraded},
+	StateApplied:             {StateVerifying, StateVerified, StateDegraded, StateManualRecovery},
+	StateVerifying:           {StateVerified, StateDegraded, StateManualRecovery},
 	StateDegraded:            {StateCompensationPending},
 	StateCompensationPending: {StateCompensated, StateDegraded},
 }
@@ -134,13 +135,14 @@ type Descriptor struct {
 
 // PreflightResult is a read-only check of a plan.
 type PreflightResult struct {
-	Allowed        bool      `json:"allowed"`
-	Reasons        []string  `json:"reasons,omitempty"`
-	SnapshotID     string    `json:"snapshot_id,omitempty"`
-	SnapshotDigest string    `json:"snapshot_digest,omitempty"`
-	TargetVersion  string    `json:"target_version,omitempty"`
-	EvidenceRefs   []string  `json:"evidence_refs,omitempty"`
-	CheckedAt      time.Time `json:"checked_at"`
+	Resources      []quota.Quote `json:"resources,omitempty"`
+	Allowed        bool          `json:"allowed"`
+	Reasons        []string      `json:"reasons,omitempty"`
+	SnapshotID     string        `json:"snapshot_id,omitempty"`
+	SnapshotDigest string        `json:"snapshot_digest,omitempty"`
+	TargetVersion  string        `json:"target_version,omitempty"`
+	EvidenceRefs   []string      `json:"evidence_refs,omitempty"`
+	CheckedAt      time.Time     `json:"checked_at"`
 }
 
 // InspectResult is a read-only reconciliation of an uncertain effect.
@@ -184,6 +186,7 @@ type CompensationPlan struct {
 
 // Plan is the server-built, immutable description of one action.
 type Plan struct {
+	Resources      []quota.Demand   `json:"resources,omitempty"`
 	ID             string           `json:"id"`
 	TenantID       string           `json:"tenant_id"`
 	WorkID         string           `json:"work_id"`
@@ -259,14 +262,15 @@ func (p *Plan) Seal() {
 		Expiry         int64  `json:"approval_expiry"`
 		// Omitted when empty, so plans sealed before these fields existed
 		// keep their hash.
-		Identity    string `json:"target_identity,omitempty"`
-		Descriptor  string `json:"descriptor_hash,omitempty"`
-		Compensates string `json:"compensates_id,omitempty"`
-		RestoreKey  string `json:"restore_effect_key,omitempty"`
-		RestoreUID  string `json:"restore_target_uid,omitempty"`
+		Identity    string         `json:"target_identity,omitempty"`
+		Descriptor  string         `json:"descriptor_hash,omitempty"`
+		Compensates string         `json:"compensates_id,omitempty"`
+		RestoreKey  string         `json:"restore_effect_key,omitempty"`
+		RestoreUID  string         `json:"restore_target_uid,omitempty"`
+		Resources   []quota.Demand `json:"resources,omitempty"`
 	}{IntentSchemaVersion, p.TenantID, p.ActorScope, p.WorkID, p.RunID, p.ActionName, p.ActionVersion, p.TargetRef,
 		p.TargetVersion, p.ArgsHash, p.PolicyVersion, string(p.Risk), p.BlastRadius, p.SnapshotDigest, p.Generation,
-		p.ExpiresAt.Unix(), p.TargetIdentity, p.DescriptorHash, p.CompensatesID, p.RestoreEffectKey, restoreUID})
+		p.ExpiresAt.Unix(), p.TargetIdentity, p.DescriptorHash, p.CompensatesID, p.RestoreEffectKey, restoreUID, p.Resources})
 	p.PlanHash = cpkit.MustHash(struct {
 		Intent  string
 		Stage   string

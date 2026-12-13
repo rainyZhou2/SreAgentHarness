@@ -7,10 +7,12 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/security"
 )
 
 type DispatchClaim struct {
+	Resources         []quota.Quote
 	TargetRefs        []string
 	KernelTargets     []string
 	LockUntil         time.Time
