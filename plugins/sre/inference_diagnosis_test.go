@@ -81,10 +81,10 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		}
 		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": result}})
 	})
-	fk := &fakeKube{}
+	fk := &fakeKube{gpus: 2}
 	reset := func() {
 		fk.mu.Lock()
-		fk.image, fk.gen, fk.anno, fk.patches, fk.queries = "checkout:v2", 7, map[string]string{revisionAnno: "2"}, nil, nil
+		fk.image, fk.gen, fk.anno, fk.patches, fk.queries = "checkout:v2", 7, map[string]string{revisionAnno: "2", replicaOwner: "sre-harness"}, nil, nil
 		fk.replicas = 3
 		fk.mu.Unlock()
 		mu.Lock()
@@ -195,5 +195,27 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		}})
 	if len(rep.Checked) < 6 {
 		t.Fatalf("contract checks: %v skipped: %v", rep.Checked, rep.Skipped)
+	}
+	reset()
+	original := mk(4, "restore-origin")
+	original.Resources = needs
+	data, err := scale.Execute(ctx, original, original.EffectKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := action.Record{Plan: original, Result: data}
+	planner := scale.(action.CompensationPlanner)
+	undo, err := planner.PlanCompensation(ctx, rec)
+	if err != nil || string(undo.Args) != `{"replicas":3}` || undo.TargetVersion != "8" {
+		t.Fatalf("restore %+v %v", undo, err)
+	}
+	refused("cooldown", func() action.Plan { p := mk(5, "early"); p.TargetVersion = "8"; return p }(), "cooldown")
+	restore := mk(3, "restore-key")
+	restore.TargetVersion, restore.CompensatesID, restore.RestoreEffectKey = undo.TargetVersion, original.ID, original.EffectKey
+	if _, err := scale.Execute(ctx, restore, restore.EffectKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planner.PlanCompensation(ctx, rec); err == nil {
+		t.Fatal("reused stale receipt")
 	}
 }

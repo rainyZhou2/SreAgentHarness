@@ -12,12 +12,14 @@ import (
 const scaleReceiptAnnotation = "sre-harness.io/scale-receipt"
 
 type scaleReceipt struct {
-	EffectKey       string `json:"effect_key"`
-	UID             string `json:"uid"`
-	Generation      int64  `json:"generation"`
-	ResourceVersion string `json:"resource_version"`
-	Before          int    `json:"before"`
-	After           int    `json:"after"`
+	Baseline        float64 `json:"baseline_ttft_seconds,omitempty"`
+	IssuedAt        int64   `json:"issued_at,omitempty"`
+	EffectKey       string  `json:"effect_key"`
+	UID             string  `json:"uid"`
+	Generation      int64   `json:"generation"`
+	ResourceVersion string  `json:"resource_version"`
+	Before          int     `json:"before"`
+	After           int     `json:"after"`
 }
 
 type scaleEvidence struct {
@@ -42,6 +44,9 @@ func canRestoreScale(p action.Plan, d k8sDeployment, want int) bool {
 }
 
 func (s *k8sScale) PlanCompensation(ctx context.Context, rec action.Record) (action.CompensationPlan, error) {
+	return s.c.k.planScaleRestore(ctx, rec)
+}
+func (k *kube) planScaleRestore(ctx context.Context, rec action.Record) (action.CompensationPlan, error) {
 	var evidence scaleEvidence
 	if len(rec.Result) > 0 {
 		_ = json.Unmarshal(rec.Result, &evidence)
@@ -53,11 +58,11 @@ func (s *k8sScale) PlanCompensation(ctx context.Context, rec action.Record) (act
 	if err := parseArgs(rec.Plan, &args); err != nil {
 		return action.CompensationPlan{}, err
 	}
-	ns, name, err := s.c.k.nsName(rec.TargetRef, "deployment")
+	ns, name, err := k.nsName(rec.TargetRef, "deployment")
 	if err != nil {
 		return action.CompensationPlan{}, err
 	}
-	d, err := s.c.k.deployment(ctx, ns, name)
+	d, err := k.deployment(ctx, ns, name)
 	if err != nil {
 		return action.CompensationPlan{}, err
 	}

@@ -233,29 +233,49 @@ func TestBuildEnforcesDomainLimits(t *testing.T) {
 // ---------------- Kubernetes ----------------
 
 type fakeKube struct {
-	mu       sync.Mutex
-	image    string
-	anno     map[string]string
-	gen      int64
-	replicas int
-	patches  []string
-	queries  []string
+	gpus           int
+	pendingRollout bool
+	mu             sync.Mutex
+	image          string
+	anno           map[string]string
+	gen            int64
+	replicas       int
+	patches        []string
+	queries        []string
 }
 
 func (k *fakeKube) handler(w http.ResponseWriter, r *http.Request) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.gpus > 0 {
+		if data := gpuFixture(r.URL.Path); data != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(data))
+			return
+		}
+	}
 	list := func(items ...any) { writeJSON(w, map[string]any{"items": items, "metadata": map[string]string{}}) }
 	dep := func() map[string]any {
 		replicas := k.replicas
 		if replicas == 0 {
 			replicas = 3
 		}
+		status := map[string]any{"readyReplicas": replicas, "observedGeneration": k.gen}
+		if k.gpus > 0 {
+			status["replicas"], status["updatedReplicas"], status["availableReplicas"] = replicas, replicas, replicas
+			if k.pendingRollout && len(k.patches) > 0 {
+				status["availableReplicas"] = replicas - 1
+			}
+		}
+		app := map[string]any{"name": "app", "image": k.image}
+		if k.gpus > 0 {
+			app["resources"] = map[string]any{"limits": map[string]int{"nvidia.com/gpu": k.gpus}}
+		}
 		return map[string]any{"metadata": map[string]any{"name": "checkout", "namespace": "prod", "generation": k.gen,
 			"annotations": k.anno, "uid": "checkout-uid", "resourceVersion": strconv.FormatInt(k.gen, 10)},
 			"spec": map[string]any{"replicas": replicas, "template": map[string]any{"metadata": map[string]any{"labels": map[string]string{"app": "checkout"}},
-				"spec": map[string]any{"containers": []map[string]string{{"name": "app", "image": k.image}}}}},
-			"status": map[string]any{"readyReplicas": 3, "observedGeneration": k.gen}}
+				"spec": map[string]any{"containers": []map[string]any{app}}}},
+			"status": status}
 	}
 	switch {
 	case r.URL.Path == "/api/v1/nodes":
@@ -282,7 +302,7 @@ func (k *fakeKube) handler(w http.ResponseWriter, r *http.Request) {
 		k.patches = append(k.patches, string(b))
 		k.queries = append(k.queries, r.URL.RawQuery)
 		var p []patchOperation
-		if err := json.Unmarshal(b, &p); err != nil || len(p) != 4 || p[0].Op != "test" || p[0].Path != "/metadata/uid" ||
+		if err := json.Unmarshal(b, &p); err != nil || len(p) != 4 && len(p) != 5 || p[0].Op != "test" || p[0].Path != "/metadata/uid" ||
 			p[0].Value != "checkout-uid" || p[1].Op != "test" || p[1].Path != "/metadata/resourceVersion" ||
 			p[1].Value != strconv.FormatInt(k.gen, 10) || p[2].Path != "/metadata/annotations/sre-harness.io~1effect-key" {
 			http.Error(w, "invalid or stale deployment patch", http.StatusUnprocessableEntity)
@@ -297,6 +317,13 @@ func (k *fakeKube) handler(w http.ResponseWriter, r *http.Request) {
 		default:
 			http.Error(w, "unexpected deployment patch", http.StatusUnprocessableEntity)
 			return
+		}
+		if len(p) == 5 {
+			if p[4].Path != "/metadata/annotations/sre-harness.io~1scale-receipt" {
+				http.Error(w, "invalid receipt", http.StatusUnprocessableEntity)
+				return
+			}
+			k.anno[scaleReceiptAnnotation], _ = p[4].Value.(string)
 		}
 		k.anno[effectKeyAnno], _ = p[2].Value.(string)
 		k.gen++

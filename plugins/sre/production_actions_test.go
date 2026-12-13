@@ -83,7 +83,12 @@ func TestServingScalePinnedPhysicalTarget(t *testing.T) {
 		if r.Method == http.MethodPatch {
 			writes++
 		}
-		return kubeResponse(200, deploymentSnapshot)
+		if data := gpuFixture(r.URL.Path); data != "" {
+			return kubeResponse(200, data)
+		}
+		body := strings.Replace(deploymentSnapshot, `"spec":{"replicas":3`, `"status":{"observedGeneration":7,"replicas":3,"updatedReplicas":3,"availableReplicas":3},"spec":{"replicas":3`, 1)
+		body = strings.Replace(body, `"uid":"uid-1"`, `"uid":"uid-1","annotations":{"sre-harness.io/replica-owner":"sre-harness"}`, 1)
+		return kubeResponse(200, strings.Replace(body, `"name":"app"`, `"name":"app","resources":{"limits":{"nvidia.com/gpu":1}}`, 1))
 	})
 	service := InferenceService{Ref: "service://prod/model", Prefill: &ServingPool{Ref: "deployment://prod/pool", MaxReplicas: 6, MaxStep: 2}}
 	i := &inference{k: k.k, pools: map[string]string{service.Prefill.Ref: service.Ref}, byRef: map[string]InferenceService{service.Ref: service}, order: []string{service.Ref}}

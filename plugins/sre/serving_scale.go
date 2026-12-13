@@ -23,12 +23,12 @@ type servingScale struct {
 }
 
 func (a *servingScale) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "3" + a.configHash, ResourceKinds: []string{"deployment"},
+	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "4" + a.configHash, ResourceKinds: []string{"deployment"},
 		Risk:        domain.RiskR2,
 		Description: "Set the replicas of the " + a.pool + " pool of a prefill/decode-separated inference service, within its capacity and cost guards.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"replicas":{"type":"integer","minimum":1}},` +
 			`"required":["replicas"],"additionalProperties":false}`),
-		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsDryRun: true,
+		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsDryRun: true, SupportsRollback: true, Compensation: "serving.scale_" + a.pool,
 		RequiredFacts: []string{"replicas"}, VersionFact: "generation",
 		BlastRadius: "one_serving_pool", Timeout: 30 * time.Second}
 }
@@ -82,6 +82,16 @@ func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, erro
 		return sp, err
 	}
 	sp.cur = int(sp.d.replicas())
+	status := sp.d.Status
+	if status.ObservedGeneration != sp.d.Metadata.Generation || status.Replicas != sp.d.replicas() || status.UpdatedReplicas != status.Replicas || status.AvailableReplicas < status.Replicas {
+		return sp, capability.NotApplied("previous pool rollout has not converged")
+	}
+	if err := a.checkOwnership(ctx, sp, p.CompensatesID != ""); err != nil {
+		return sp, err
+	}
+	if p.CompensatesID != "" && !canRestoreScale(p, sp.d, sp.to) {
+		return sp, capability.NotApplied("pool no longer matches approved scale receipt")
+	}
 	if annotated(sp.d.Metadata, p.EffectKey) {
 		return sp, capability.NotApplied("this scaling was already applied")
 	}
@@ -137,11 +147,14 @@ func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (
 	if err != nil || !slices.Equal(needs, p.Resources) {
 		return nil, capability.NotApplied("resource demand differs from approved plan")
 	}
-	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: sp.to}
-	if err := a.i.k.patchDeployment(ctx, sp.ns, sp.name, sp.d.Metadata, key, patch, nil); err != nil {
-		return nil, err
+	var baseline float64
+	if p.CompensatesID == "" {
+		baseline, err = a.baseline(ctx, sp)
+		if err != nil {
+			return nil, capability.BeforeWrite(err)
+		}
 	}
-	return a.i.k.actionResult(map[string]any{"pool": a.pool, "deployment": sp.pool.Ref, "from": sp.cur, "to": sp.to})
+	return a.i.k.writeScale(ctx, sp.ns, sp.name, sp.d, sp.to, key, time.Now().Unix(), baseline)
 }
 
 func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -156,7 +169,17 @@ func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 	if err != nil {
 		return action.InspectResult{}, err
 	}
-	return inspectScale(p, d)
+	if pinned(p, d) == nil && !annotated(d.Metadata, p.EffectKey) {
+		return inspectScale(p, d)
+	}
+	if receipt, ok := liveScaleReceipt(d); !ok || receipt.EffectKey != p.EffectKey {
+		return action.InspectResult{}, nil
+	}
+	return inspectScaleReceipt(p, d)
+}
+
+func (a *servingScale) PlanCompensation(ctx context.Context, rec action.Record) (action.CompensationPlan, error) {
+	return a.i.k.planScaleRestore(ctx, rec)
 }
 
 // RegisterActions offers the pool scaling actions when a service has

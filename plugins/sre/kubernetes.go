@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
+
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/capability"
 	"go-sre-harness/internal/cpkit"
@@ -139,14 +141,16 @@ func (k *kube) actionResult(result map[string]any) (json.RawMessage, error) {
 // ---- API objects (the fields we read) ----
 
 type objMeta struct {
-	Name              string            `json:"name"`
-	Namespace         string            `json:"namespace"`
-	UID               string            `json:"uid"`
-	Generation        int64             `json:"generation"`
-	ResourceVersion   string            `json:"resourceVersion"`
-	Labels            map[string]string `json:"labels"`
-	Annotations       map[string]string `json:"annotations"`
-	CreationTimestamp time.Time         `json:"creationTimestamp"`
+	DeletionTimestamp *time.Time                              `json:"deletionTimestamp"`
+	ManagedFields     []struct{ Manager, Subresource string } `json:"managedFields"`
+	Name              string                                  `json:"name"`
+	Namespace         string                                  `json:"namespace"`
+	UID               string                                  `json:"uid"`
+	Generation        int64                                   `json:"generation"`
+	ResourceVersion   string                                  `json:"resourceVersion"`
+	Labels            map[string]string                       `json:"labels"`
+	Annotations       map[string]string                       `json:"annotations"`
+	CreationTimestamp time.Time                               `json:"creationTimestamp"`
 	OwnerReferences   []struct {
 		Kind       string `json:"kind"`
 		Name       string `json:"name"`
@@ -161,10 +165,8 @@ type container struct {
 }
 
 type podTemplate struct {
-	Metadata objMeta `json:"metadata"`
-	Spec     struct {
-		Containers []container `json:"containers"`
-	} `json:"spec"`
+	Metadata objMeta    `json:"metadata"`
+	Spec     v1.PodSpec `json:"spec"`
 }
 
 type k8sDeployment struct {
@@ -942,7 +944,10 @@ func (s *k8sScale) Execute(ctx context.Context, p action.Plan, key string) (json
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
-	receipt := scaleReceipt{EffectKey: key, UID: d.Metadata.UID, Generation: d.Metadata.Generation,
+	return s.c.k.writeScale(ctx, ns, name, d, n, key, 0, 0)
+}
+func (k *kube) writeScale(ctx context.Context, ns, name string, d k8sDeployment, n int, key string, issued int64, baseline float64) (json.RawMessage, error) {
+	receipt := scaleReceipt{IssuedAt: issued, Baseline: baseline, EffectKey: key, UID: d.Metadata.UID, Generation: d.Metadata.Generation,
 		ResourceVersion: d.Metadata.ResourceVersion, Before: int(d.replicas()), After: n}
 	stamp, err := json.Marshal(receipt)
 	if err != nil {
@@ -951,13 +956,13 @@ func (s *k8sScale) Execute(ctx context.Context, p action.Plan, key string) (json
 	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: n}
 	annotation := patchOperation{Op: "add", Path: "/metadata/annotations/" + strings.ReplaceAll(scaleReceiptAnnotation, "/", "~1"), Value: string(stamp)}
 	var written k8sDeployment
-	if err := s.c.k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, &written, annotation); err != nil {
+	if err := k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, &written, annotation); err != nil {
 		return nil, err
 	}
-	if live, ok := liveScaleReceipt(written); !s.c.k.dryRun && (!ok || live != receipt) {
+	if live, ok := liveScaleReceipt(written); !k.dryRun && (!ok || live != receipt) {
 		return nil, errors.New("deployment response did not confirm the scale receipt")
 	}
-	return s.c.k.actionResult(map[string]any{"from": receipt.Before, "to": n, "scale_receipt": receipt})
+	return k.actionResult(map[string]any{"from": receipt.Before, "to": n, "scale_receipt": receipt})
 }
 
 func (s *k8sScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
@@ -969,6 +974,9 @@ func (s *k8sScale) Inspect(ctx context.Context, p action.Plan) (action.InspectRe
 	if err != nil {
 		return action.InspectResult{}, err
 	}
+	return inspectScaleReceipt(p, d)
+}
+func inspectScaleReceipt(p action.Plan, d k8sDeployment) (action.InspectResult, error) {
 	result, err := inspectScale(p, d)
 	if err == nil && result.Applied != nil && *result.Applied {
 		if receipt, ok := liveScaleReceipt(d); ok && receipt.EffectKey == p.EffectKey {
