@@ -379,12 +379,31 @@ type GateDiff struct {
 // ReleaseGate judges a candidate attestation against a baseline.
 func ReleaseGate(baseline, candidate Attestation) GateDiff {
 	d := GateDiff{}
+	for name, a := range map[string]Attestation{"baseline": baseline, "candidate": candidate} {
+		tier, err := ParseTier(a.Tier)
+		if err != nil || a.Tier != string(tier) || a.SchemaVersion == "" || len(a.Gates) == 0 ||
+			len(a.Stage) != 2 || a.Stage < G0 || a.Stage > G5 || a.Stage[0] != 'G' ||
+			(a.Mode != ModeNormal && a.Mode != ModeInvestigation && a.Mode != ModeRefused) {
+			d.Regressions = append(d.Regressions, name+" attestation is incomplete or invalid")
+		}
+		for id, status := range a.Gates {
+			if id == "" || (status != Pass && status != Fail && status != Warn && status != Skip) {
+				d.Regressions = append(d.Regressions, name+" contains an invalid gate")
+			}
+		}
+	}
+	if !baseline.OK() || baseline.Tier != candidate.Tier {
+		d.Regressions = append(d.Regressions, "a runnable baseline from the same tier is required")
+	}
+	if candidate.Stage < baseline.Stage {
+		d.Regressions = append(d.Regressions, "candidate rollout stage decreased")
+	}
 	if !candidate.OK() {
 		d.Regressions = append(d.Regressions, "candidate is refused: "+strings.Join(candidate.Reasons, "; "))
 	}
 	for id, st := range baseline.Gates {
-		if st == Pass && candidate.Gates[id] == Fail {
-			d.Regressions = append(d.Regressions, "gate "+id+" passed in the baseline and fails in the candidate")
+		if st == Pass && candidate.Gates[id] != Pass {
+			d.Regressions = append(d.Regressions, "gate "+id+" no longer passes in the candidate")
 		}
 	}
 	if candidate.Stage > baseline.Stage {

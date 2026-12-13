@@ -223,6 +223,12 @@ func Govern(ctx context.Context, cmd string, args []string, getenv func(string) 
 			fmt.Fprintln(stderr, governUsage)
 			return 2
 		}
+		left, lerr := os.Stat(*baseline)
+		right, rerr := os.Stat(*candidate)
+		if lerr == nil && rerr == nil && os.SameFile(left, right) {
+			fmt.Fprintln(stderr, "release-gate: baseline and candidate must be separate files")
+			return 2
+		}
 		base, err := read(*baseline)
 		if err != nil {
 			fmt.Fprintln(stderr, "release-gate: baseline:", err)

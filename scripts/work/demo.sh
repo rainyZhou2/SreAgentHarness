@@ -58,15 +58,22 @@ for _ in $(seq 1 60); do
   [[ "$STATE" == WAITING_APPROVAL || "$STATE" == REJECTED ]] && break
   sleep 1
 done
+[[ $STATE == WAITING_APPROVAL ]] || { echo "expected a pending approval, got $STATE" >&2; exit 1; }
 ACT=$(curl -sf "${H[@]}" "$BASE_URL/api/works/$WORK/actions" | json 'd["items"][0]')
 echo "$ACT" | python3 -c "import sys,ast; a=ast.literal_eval(sys.stdin.read()); print('plan: %s %s args=%s risk=%s pinned_generation=%s\nintent_hash=%s\nstate=%s %s' % (a['action_name'], a['target_ref'], a['args'], a['risk'], a.get('target_version'), a['intent_hash'], a['state'], a.get('reason','')))"
 AID=$(echo "$ACT" | python3 -c "import sys,ast; print(ast.literal_eval(sys.stdin.read())['id'])")
 IH=$(echo "$ACT" | python3 -c "import sys,ast; print(ast.literal_eval(sys.stdin.read())['intent_hash'])")
 
+check_approval() {
+  local status
+  status=$(curl -sS -o /dev/null -w '%{http_code}' "${H[@]}" -d "$1" "$BASE_URL/api/actions/$AID/approve")
+  echo "  → HTTP $status"
+  [[ $status == "$2" ]] || { echo "expected HTTP $2" >&2; exit 1; }
+}
 echo "approving with a wrong intent hash (must be refused):"
-curl -s -o /dev/null -w "  → HTTP %{http_code}\n" "${H[@]}" -d '{"decision":"approve","intent_hash":"sha256:0000"}' "$BASE_URL/api/actions/$AID/approve"
+check_approval '{"decision":"approve","intent_hash":"sha256:0000"}' 422
 echo "approving with the intent hash shown above:"
-curl -s -o /dev/null -w "  → HTTP %{http_code}\n" "${H[@]}" -d "{\"decision\":\"approve\",\"intent_hash\":\"$IH\",\"comment\":\"demo\"}" "$BASE_URL/api/actions/$AID/approve"
+check_approval "$(python3 -c 'import json,sys; print(json.dumps(dict(decision="approve",intent_hash=sys.argv[1])))' "$IH")" 200
 
 echo "verifying the error rate (stable for 30s)…"
 for _ in $(seq 1 180); do
@@ -77,9 +84,31 @@ for _ in $(seq 1 180); do
 done
 echo
 echo "timeline:"
-curl -sf "${H[@]}" "$BASE_URL/api/works/$WORK/events" | json '"\n".join("  %3d %-24s %s" % (e["work_seq"], e["type"], e["actor_type"]) for e in d["items"])'
+curl -sf "${H[@]}" "$BASE_URL/api/works/$WORK/events" | python3 -c '
+import sys,json
+events=json.load(sys.stdin)["items"]
+for e in events:
+    print("  %3d %-24s %s" % (e["work_seq"], e["type"], e["actor_type"]))
+if sum(e["type"]=="work.action_executed" for e in events)!=1:
+    sys.exit("expected exactly one recorded execution")'
+curl -sf "${H[@]}" "$BASE_URL/api/works/$WORK/actions" | python3 -c '
+import sys,json
+actions=json.load(sys.stdin)["items"]
+if len(actions)!=1 or actions[0]["id"]!=sys.argv[1] or actions[0]["state"]!="VERIFIED" or actions[0]["action_name"]!="deployment.rollback":
+    sys.exit("expected one verified rollback")' "$AID"
 echo "latest outcome:"
-curl -sf "${H[@]}" "$BASE_URL/api/works/$WORK/outcomes" | json '"  %s (%s)" % (d["items"][0]["verdict"], ", ".join(o["id"]+"="+o["verdict"] for o in d["items"][0]["objectives"])) if d["items"] else "  none"'
+curl -sf "${H[@]}" "$BASE_URL/api/works/$WORK/outcomes" | python3 -c '
+import sys,json
+outcome=(json.load(sys.stdin)["items"] or [{}])[0]
+objectives={o["id"]:o["verdict"] for o in outcome.get("objectives",[])}
+if outcome.get("verdict")!="SATISFIED" or objectives.get("error_rate_below_1pct")!="SATISFIED":
+    sys.exit("error-rate recovery not verified")
+print("  SATISFIED (error_rate_below_1pct=SATISFIED)")'
 echo "world (deployment image now):"
-curl -sf "${H[@]}" "$BASE_URL/api/world/facts?subject=deployment://prod/checkout&predicate=image" | json '"  "+", ".join(f["value"]+" ("+f["source"]+")" for f in d["items"])'
+curl -sf "${H[@]}" "$BASE_URL/api/world/facts?subject=deployment://prod/checkout&predicate=image" | python3 -c '
+import sys,json
+facts=json.load(sys.stdin)["items"]
+if not facts or any(f["value"]!="checkout:v1" for f in facts):
+    sys.exit("unexpected deployment image")
+print("  checkout:v1")'
 [[ "$ST" == SUCCEEDED* ]]
