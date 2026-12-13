@@ -54,6 +54,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/impact"
 	"go-sre-harness/internal/memory"
@@ -85,11 +86,12 @@ type ActionRecovery interface {
 
 // API is the HTTP extension.
 type API struct {
-	Store    *cpsql.Store
-	Service  *orchestration.Service
-	Ingestor *orchestration.Ingestor // nil: event ingestion disabled
-	Actions  *action.Runtime
-	Recovery ActionRecovery
+	IncidentObservations func(context.Context, string, string) ([]experience.Observation, bool, error)
+	Store                *cpsql.Store
+	Service              *orchestration.Service
+	Ingestor             *orchestration.Ingestor // nil: event ingestion disabled
+	Actions              *action.Runtime
+	Recovery             ActionRecovery
 	// Audit receives security-relevant decisions (scope denials,
 	// approvals, break-glass); nil disables the audit trail.
 	Audit Auditor

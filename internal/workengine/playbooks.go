@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/playbook"
 	"go-sre-harness/internal/postmortem"
@@ -131,6 +132,9 @@ type stepLister interface {
 func (e *Engine) wireEval(o Options) {
 	ev := &workeval.Evaluator{Ledger: o.Store}
 	if sl, ok := o.Server.Store.(stepLister); ok {
+		if o.Server.Artifacts != nil {
+			e.API.IncidentObservations = (experience.Reader{Steps: sl, Artifacts: o.Server.Artifacts}).Read
+		}
 		ev.ToolCalls = func(ctx context.Context, tenantID, runID string) (int, error) {
 			steps, err := sl.ListSteps(ctx, tenantID, runID)
 			n := 0
