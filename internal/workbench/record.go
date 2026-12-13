@@ -12,6 +12,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/postmortem"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workeval"
@@ -178,38 +179,44 @@ func Record(ctx context.Context, src Source, tenantID, workID string) (Case, err
 		spec.Attempts = append(spec.Attempts, attempt)
 	}
 
-	// Metric objectives -> series (oldest evaluation first).
-	metricOf := map[string][2]string{}
+	// Metric objectives -> series (oldest evaluation first). Each series is
+	// keyed by the target the objective read, so two targets sharing a
+	// source and query stay apart. Values are evaluation aggregates, so the
+	// series are marked reconstructed: raw sampling gaps are not recoverable.
+	metricOf := map[string]seriesKey{}
 	if w.Goal.Success != nil {
 		for _, o := range append(slices.Clone(w.Goal.Success.AllOf), w.Goal.Success.AnyOf...) {
 			if o.Metric != nil {
-				metricOf[o.ID] = [2]string{o.Metric.Source, o.Metric.Query}
+				metricOf[o.ID] = seriesKey{o.Metric.Source, o.Metric.Query, firstNonEmpty(o.TargetRef, w.Goal.PrimarySubject())}
 			}
 		}
 	}
-	series := map[[2]string]*Series{}
-	var order [][2]string
-	for i := len(evals) - 1; i >= 0; i-- {
-		e := evals[i]
-		for _, ob := range e.Objectives {
-			k, ok := metricOf[ob.ID]
+	series := map[seriesKey]*Series{}
+	var order []seriesKey
+	recordObjectives := func(evaluatedAt time.Time, objs []outcome.ObjectiveResult, lookup map[string]seriesKey) {
+		for _, ob := range objs {
+			k, ok := lookup[ob.ID]
 			if !ok || ob.Value == nil {
 				continue
 			}
 			s := series[k]
 			if s == nil {
-				s = &Series{Source: k[0], Query: k[1]}
+				s = &Series{Source: k.source, Query: k.query, Target: k.target, Origin: OriginReconstructed}
 				series[k] = s
 				order = append(order, k)
 			}
 			// Values hold from a window before the evaluation, so the
 			// replayed evaluation aggregates the same value.
-			at := off(e.EvaluatedAt.Add(-time.Minute))
+			at := off(evaluatedAt.Add(-time.Minute))
 			if n := len(s.Points); n > 0 && s.Points[n-1].At >= at {
 				at = s.Points[n-1].At + cpkit.Duration(time.Second)
 			}
 			s.Points = append(s.Points, Point{At: at, V: *ob.Value})
 		}
+	}
+	for i := len(evals) - 1; i >= 0; i-- {
+		e := evals[i]
+		recordObjectives(e.EvaluatedAt, e.Objectives, metricOf)
 	}
 	for _, k := range order {
 		c.Metrics = append(c.Metrics, *series[k])

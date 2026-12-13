@@ -89,16 +89,34 @@ type Fact struct {
 }
 
 // Series is a scripted metric: a step function through its points.
+//
+// Target identifies the resource the readings describe, so one source can
+// answer the same query for several targets (east and west both reading
+// ttft_p95) without mixing them. An untargeted series is the legacy
+// single-target form: it is only served while a single target reads it.
 type Series struct {
-	Source string  `json:"source"`
-	Query  string  `json:"query"`
+	Source string `json:"source"`
+	Query  string `json:"query"`
+	Target string `json:"target,omitempty"`
+	// Origin is raw (scripted or recorded samples, the default) or
+	// reconstructed (rebuilt from evaluation aggregates; original sampling
+	// gaps are not recoverable).
+	Origin string  `json:"origin,omitempty"`
 	Points []Point `json:"points"`
 }
 
-// Point is one metric value from an offset on.
+// Series origins.
+const (
+	OriginRaw           = "raw"
+	OriginReconstructed = "reconstructed"
+)
+
+// Point is one metric value from an offset on. A Gap point starts a span
+// without data that lasts until the next point.
 type Point struct {
-	At cpkit.Duration `json:"at"`
-	V  float64        `json:"v"`
+	At  cpkit.Duration `json:"at"`
+	V   float64        `json:"v"`
+	Gap bool           `json:"gap,omitempty"`
 }
 
 // Evidence is operator/telemetry evidence added to the primary Work.
@@ -160,10 +178,19 @@ type FactEffect struct {
 }
 
 // MetricEffect sets a metric series to V from the execution on.
+//
+// Target is the observed resource, which may differ from the action target
+// (a VirtualService change observed on two backend services). When empty
+// the effect lands on the legacy untargeted series, or else on the series
+// of the action target. Hold bounds the effect: once it elapses the
+// natural (scripted) trajectory resumes, which expresses a rebound. A zero
+// Hold supersedes every scripted point after the effect.
 type MetricEffect struct {
-	Source string  `json:"source"`
-	Query  string  `json:"query"`
-	V      float64 `json:"v"`
+	Source string         `json:"source"`
+	Query  string         `json:"query"`
+	Target string         `json:"target,omitempty"`
+	V      float64        `json:"v"`
+	Hold   cpkit.Duration `json:"hold,omitempty"`
 }
 
 // Approval decides one waiting action.
@@ -306,8 +333,69 @@ func (c *Case) Normalize() error {
 			return invalid("%s: approval %d decision %q", c.Name, i, a.Decision)
 		}
 	}
-	for _, s := range c.Metrics {
+	return c.normalizeMetrics()
+}
+
+// normalizeMetrics canonicalizes series and effect targets and rejects
+// inputs a replay could not tell apart: duplicate series, or a legacy
+// untargeted series next to targeted ones for the same source and query.
+func (c *Case) normalizeMetrics() error {
+	type family struct{ source, query string }
+	untargeted := map[family]bool{}
+	targeted := map[family]bool{}
+	seen := map[seriesKey]bool{}
+	for i := range c.Metrics {
+		s := &c.Metrics[i]
+		if s.Source == "" || strings.TrimSpace(s.Query) == "" {
+			return invalid("%s: metric series %d needs a source and a query", c.Name, i)
+		}
+		switch s.Origin {
+		case "", OriginRaw, OriginReconstructed:
+		default:
+			return invalid("%s: metric series %d origin %q", c.Name, i, s.Origin)
+		}
+		if s.Target != "" {
+			ref, err := cpkit.NormalizeRef(s.Target)
+			if err != nil {
+				return invalid("%s: metric series %d target: %v", c.Name, i, err)
+			}
+			s.Target = ref
+		}
+		k := seriesKey{s.Source, s.Query, s.Target}
+		if seen[k] {
+			return invalid("%s: metric series %s %q target %q is duplicated", c.Name, s.Source, s.Query, s.Target)
+		}
+		seen[k] = true
+		f := family{s.Source, s.Query}
+		if s.Target == "" {
+			untargeted[f] = true
+		} else {
+			targeted[f] = true
+		}
+		if untargeted[f] && targeted[f] {
+			return invalid("%s: metric %s %q mixes untargeted and targeted series; set target on every series", c.Name, s.Source, s.Query)
+		}
 		sort.SliceStable(s.Points, func(i, j int) bool { return s.Points[i].At < s.Points[j].At })
+	}
+	for ai := range c.Actions {
+		a := &c.Actions[ai]
+		for mi := range a.Metrics {
+			m := &a.Metrics[mi]
+			if m.Source == "" || strings.TrimSpace(m.Query) == "" || m.Hold < 0 {
+				return invalid("%s: action %s metric effect %d needs a source, a query and a non-negative hold", c.Name, a.Name, mi)
+			}
+			if m.Target == "" {
+				continue
+			}
+			ref, err := cpkit.NormalizeRef(m.Target)
+			if err != nil {
+				return invalid("%s: action %s metric effect %d target: %v", c.Name, a.Name, mi, err)
+			}
+			m.Target = ref
+			if untargeted[family{m.Source, m.Query}] {
+				return invalid("%s: action %s targets %s %q but its series is untargeted", c.Name, a.Name, m.Source, m.Query)
+			}
+		}
 	}
 	return nil
 }
