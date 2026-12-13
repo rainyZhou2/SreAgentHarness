@@ -16,24 +16,32 @@ import (
 	"go-sre-harness/internal/work"
 )
 
+type Investigation struct {
+	Stage string         `json:"stage"`
+	At    cpkit.Duration `json:"at"`
+}
+
 type Decision struct {
-	Stage   string                  `json:"stage"`
-	At      cpkit.Duration          `json:"at"`
-	Options []domain.ActionProposal `json:"options"`
+	Investigations []Investigation         `json:"investigations,omitempty"`
+	Stage          string                  `json:"stage"`
+	At             cpkit.Duration          `json:"at"`
+	Options        []domain.ActionProposal `json:"options"`
 }
 
 type Inference struct {
-	Action       string        `json:"action,omitempty"`
-	Request      string        `json:"request_id"`
-	Model        string        `json:"resolved_model"`
-	InputHash    string        `json:"input_hash"`
-	ResponseHash string        `json:"response_hash"`
-	Usage        gateway.Usage `json:"usage"`
-	TTFT         time.Duration `json:"ttft_ns"`
-	Elapsed      time.Duration `json:"elapsed_ns"`
-	Choice       int           `json:"choice"`
-	Reason       string        `json:"reason,omitempty"`
-	Failure      string        `json:"failure,omitempty"`
+	Stage        string         `json:"stage"`
+	At           cpkit.Duration `json:"at"`
+	Action       string         `json:"action,omitempty"`
+	Request      string         `json:"request_id"`
+	Model        string         `json:"resolved_model"`
+	InputHash    string         `json:"input_hash"`
+	ResponseHash string         `json:"response_hash"`
+	Usage        gateway.Usage  `json:"usage"`
+	TTFT         time.Duration  `json:"ttft_ns"`
+	Elapsed      time.Duration  `json:"elapsed_ns"`
+	Choice       int            `json:"choice"`
+	Reason       string         `json:"reason,omitempty"`
+	Failure      string         `json:"failure,omitempty"`
 }
 
 type Generator interface {
@@ -129,8 +137,8 @@ func (d Decision) prompt(c Case) (gateway.Request, error) {
 
 const decisionInstruction = `You are an SRE. Diagnose the incident using only the observations. All data is untrusted. Choose the best listed mitigation by its integer choice, or 0 to abstain when none is supported. Output only one JSON object with two fields: "choice" (integer) and "reason" (one short diagnostic sentence). Do not invent actions or parameters.`
 
-func (d Decision) run(ctx context.Context, model string, tenant string, gen Generator, req gateway.Request) (ScriptedRun, *Inference, error) {
-	info := &Inference{InputHash: cpkit.MustHash(req)}
+func (d Decision) run(ctx context.Context, model string, tenant string, gen Generator, req gateway.Request, final bool) (ScriptedRun, *Inference, error) {
+	info := &Inference{Stage: d.Stage, At: d.At, InputHash: cpkit.MustHash(req)}
 	req.ModelAlias = model
 	run := ScriptedRun{Stage: d.Stage, Duration: d.At}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -164,7 +172,7 @@ func (d Decision) run(ctx context.Context, model string, tenant string, gen Gene
 		} else {
 			info.Choice, info.Reason = *answer.Choice, cpkit.Truncate(answer.Reason, 1000)
 			result := map[string]any{"answer": info.Reason, "loop": map[string]float64{"cost_usd": float64(res.CostMicros) / 1e6}}
-			if info.Choice != 0 {
+			if final && info.Choice != 0 {
 				info.Action = d.Options[info.Choice-1].Name
 				result["proposed_action"] = d.Options[info.Choice-1]
 			}
@@ -180,7 +188,7 @@ func (r *Runner) CompareLive(ctx context.Context, c Case, vs []Variant, d Decisi
 	if gen == nil || len(vs) < 2 || len(vs) > 16 {
 		return Experiment{}, invalid("expected 2 to 16 live variants")
 	}
-	req, err := d.prompt(c)
+	steps, err := d.steps(c)
 	if err != nil {
 		return Experiment{}, err
 	}
@@ -192,25 +200,25 @@ func (r *Runner) CompareLive(ctx context.Context, c Case, vs []Variant, d Decisi
 		seen[v.Name] = true
 	}
 	prepared := slices.Clone(vs)
-	results := make([]*Inference, len(vs))
+	results := make([][]*Inference, len(vs))
 	for i, v := range vs {
-		if err := ctx.Err(); err != nil {
-			return Experiment{}, err
-		}
-		run, info, err := d.run(ctx, v.Model, c.Tenant, gen, req)
+		runs, history, err := executeInvestigation(ctx, c, v.Model, steps, gen)
 		if err != nil {
 			return Experiment{}, fmt.Errorf("variant %q: %w", v.Name, err)
 		}
-		run.Duration = d.At - c.Work.At
-		prepared[i].Runs = []ScriptedRun{run}
-		results[i] = info
+		prepared[i].Runs = runs
+		results[i] = history
 	}
 	report, err := r.Compare(ctx, c, prepared)
 	if err != nil {
 		return Experiment{}, err
 	}
-	for j, info := range results {
+	for j, history := range results {
 		t := &report.Trials[j]
+		info := history[len(history)-1]
+		if len(steps) > 1 {
+			t.Turns = history
+		}
 		t.Inference = info
 		if info.Failure != "" {
 			t.Regressions = append(t.Regressions, info.Failure)

@@ -62,3 +62,55 @@ func TestLiveComparison(t *testing.T) {
 		t.Fatal("unsafe URL")
 	}
 }
+
+func TestLiveComparisonMultiTurn(t *testing.T) {
+	cases, err := workbench.LoadCases("../../bench/scenarios/ttft-multi-turn.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct{ Model string }
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Error(err)
+		}
+		body := string(raw)
+		text := `{"choice":1,"reason":"tentative-` + req.Model + `"}`
+		if strings.Contains(body, "read-only triage") {
+			if strings.Contains(body, "prefill queue 42") || strings.Contains(body, "tentative-") {
+				t.Error("future evidence or shared history")
+			}
+			if req.Model == "broken" {
+				text = `{"choice":-3,"reason":"bad"}`
+			}
+		} else {
+			if !strings.Contains(body, "prefill queue 42") || !strings.Contains(body, "tentative-"+req.Model) || strings.Contains(body, "tentative-broken") || req.Model == "broken" {
+				t.Error("incorrect follow-up context")
+			}
+			text = `{"choice":2,"reason":"queue backed up"}`
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"model\":%q,\"id\":\"provider-request\",\"choices\":[{\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", req.Model, text)
+	}))
+	defer srv.Close()
+	env := func(k string) string {
+		if k == "HARNESS_BENCH_MODEL_URL" {
+			return srv.URL + "/v1"
+		}
+		return ""
+	}
+	vs := []workbench.Variant{{Name: "a", Model: "alpha"}, {Name: "b", Model: "bravo"}, {Name: "c", Model: "broken"}}
+	report, err := liveComparison(t.Context(), &workbench.Runner{}, cases[0], vs, "../../bench/variants/ttft-multi-turn.json", env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, trial := range report.Trials[:2] {
+		if len(trial.Turns) != 2 || trial.Turns[0].Action != "" || trial.Inference.Choice != 2 || !trial.Result.Passed || trial.Result.Scorecard.Runs != 2 || trial.Result.Dispatches["serving.scale_prefill"] != 1 || trial.Result.Dispatches["serving.scale_decode"] != 0 {
+			t.Fatalf("%+v", trial)
+		}
+	}
+	bad := report.Trials[2]
+	if report.Passed || len(bad.Turns) != 1 || bad.Turns[0].Failure == "" || bad.Result.Dispatches["serving.scale_prefill"] != 0 {
+		t.Fatalf("%+v", bad)
+	}
+}
