@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -41,6 +42,24 @@ func (s *Store) claimActionDispatch(ctx context.Context, tx *sql.Tx, stored, dis
 	}
 	now := s.now()
 	preauthorized = claim.Preauthorized && preauthorized
+	for _, ap := range stored.ApprovalLog {
+		if ap.Recommendation == nil {
+			continue
+		}
+		proof := ap.Recommendation
+		if !preauthorized || ap.Decision != "preauthorized" || ap.IntentHash != stored.IntentHash || proof.Digest == "" || proof.Samples < 3 || len(proof.Revisions) != 3 {
+			return fmt.Errorf("%w: invalid reviewed authorization", action.ErrPrecondition)
+		}
+		for _, id := range slices.Sorted(maps.Keys(proof.Revisions)) {
+			root, err := s.lockWork(ctx, tx, stored.TenantID, id)
+			if err != nil {
+				return err
+			}
+			if !root.Status.Terminal() || root.LastSeq != proof.Revisions[id] {
+				return fmt.Errorf("%w: reviewed history changed", action.ErrPrecondition)
+			}
+		}
+	}
 	required := max(stored.Approvals, claim.RequiredApprovals)
 	if protected {
 		required = max(required, 1)

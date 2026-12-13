@@ -30,6 +30,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/envctx"
 	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/notify"
@@ -115,7 +116,8 @@ type Flags struct {
 	// Preauthorized actions may run without a per-action approval for
 	// Works with production_writes=preauthorized (stage G5;
 	// HARNESS_ACTION_PREAUTHORIZED).
-	Preauthorized []string
+	Preauthorized   []string
+	ReviewedActions []string
 }
 
 func csv(v string) []string {
@@ -165,7 +167,8 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 	f.InlineTemplates = b("HARNESS_WORK_INLINE_TEMPLATES", f.Tier != governance.TierProduction)
 	f.ActionDryRun = b("HARNESS_ACTION_DRY_RUN", false)
 	f.ActionAllowlist, f.ActionScope = csv(getenv("HARNESS_ACTION_ALLOWLIST")), csv(getenv("HARNESS_ACTION_SCOPE"))
-	f.Preauthorized = csv(getenv("HARNESS_ACTION_PREAUTHORIZED"))
+	f.ReviewedActions = csv(getenv("HARNESS_ACTION_REVIEWED"))
+	f.Preauthorized = append(csv(getenv("HARNESS_ACTION_PREAUTHORIZED")), f.ReviewedActions...)
 	f.TriggerMirror = b("HARNESS_TRIGGER_MIRROR", f.Shadow)
 	f.InboxPayloadRetention, f.InboxRecordRetention = 14*24*time.Hour, 90*24*time.Hour
 	if v := strings.TrimSpace(getenv("HARNESS_EVENT_PAYLOAD_RETENTION")); v != "" {
@@ -343,7 +346,7 @@ func New(o Options) (*Engine, error) {
 	if att.Mode == governance.ModeInvestigation {
 		log.Warn("deployment gate: production actions are withheld; running in investigation mode",
 			"tier", att.Tier, "requested_stage", att.RequestedStage, "stage", att.Stage, "reasons", att.Reasons)
-		o.Flags.Actions, o.Flags.ActionDryRun, o.Flags.Preauthorized = false, false, nil
+		o.Flags.Actions, o.Flags.ActionDryRun, o.Flags.Preauthorized, o.Flags.ReviewedActions = false, false, nil, nil
 	}
 	sources2, err := eventSources(o.Config.EventSources)
 	if err != nil {
@@ -375,7 +378,8 @@ func New(o Options) (*Engine, error) {
 			Effects: o.Store, Identity: action.WorldIdentity{World: ws},
 			Quality: provenance.Quality{Health: o.Store, Authority: authority, Clock: clock},
 			DryRun:  o.Flags.ActionDryRun, Allowed: o.Flags.ActionAllowlist, Scope: o.Flags.ActionScope,
-			Preauthorized: o.Flags.Preauthorized}
+			Preauthorized: o.Flags.Preauthorized, Reviewed: o.Flags.ReviewedActions,
+			Recommend: (experience.Advisor{Store: o.Store, Clock: clock}).Match}
 		if production {
 			recovery.Security = o.ActionSecurity
 		}

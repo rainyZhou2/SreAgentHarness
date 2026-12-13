@@ -132,11 +132,22 @@ type Runtime struct {
 	// idempotent or inspectable actions inside Scope qualify, and never
 	// where the policy denies.
 	Preauthorized []string
+	Reviewed      []string
+	Recommend     func(context.Context, Plan) (*Recommendation, error)
 	// BreakGlassTTL bounds an emergency release (default 15m).
 	BreakGlassTTL time.Duration
 }
 
 func (rt *Runtime) now() time.Time { return rt.Clock.Now() }
+
+func (rt *Runtime) recommend(ctx context.Context, p Plan) (*Recommendation, error) {
+	if rt.Recommend == nil || p.RunID == "" || p.StageID == "" || !slices.Contains(rt.Allowed, p.ActionName) || !slices.Contains(rt.Scope, p.TargetRef) {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return rt.Recommend(ctx, p)
+}
 
 func (rt *Runtime) log() *slog.Logger {
 	if rt.Log != nil {
@@ -400,14 +411,25 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 	switch {
 	case !pf.Allowed:
 		rec.State, rec.Reason = StateRejected, strings.Join(reasons, "; ")
-	case d.Verdict == policy.Allow && p.Approvals == 0:
+	case d.Verdict == policy.Allow && p.Approvals == 0 && !slices.Contains(rt.Reviewed, p.ActionName):
 		rec.State = StateReady
 	case req.compensation == nil && rt.preauthorized(req, desc, d):
 		// Strict pre-authorization (INV-03): the operator listed this
 		// action for this scope ahead of time. It is recorded like an
 		// approval, bound to this plan's intent hash.
+		var recommendation *Recommendation
+		if slices.Contains(rt.Reviewed, p.ActionName) {
+			recommendation, err = rt.recommend(ctx, p)
+			if err != nil {
+				return Record{}, err
+			}
+			if recommendation == nil {
+				rec.State, rec.Reason = StateWaitingApproval, "insufficient reviewed recoveries for this plan"
+				break
+			}
+		}
 		rec.State, rec.Reason = StateReady, "pre-authorized by operator policy"
-		rec.ApprovalLog = append(rec.ApprovalLog, Approval{ApproverID: "preauthorization:" + desc.Name, Decision: "preauthorized",
+		rec.ApprovalLog = append(rec.ApprovalLog, Approval{Recommendation: recommendation, ApproverID: "preauthorization:" + desc.Name, Decision: "preauthorized",
 			IntentHash: p.IntentHash, Comment: "production_writes=preauthorized within the configured scope", At: now})
 	default:
 		rec.State = StateWaitingApproval
@@ -776,6 +798,21 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		decisionID = decision.DecisionID
 		if decisionID == "" {
 			return rt.reject(ctx, rec, "production authorization was not recorded")
+		}
+	}
+	for _, ap := range rec.ApprovalLog {
+		if ap.Decision != "preauthorized" || (ap.Recommendation == nil && !slices.Contains(rt.Reviewed, rec.ActionName)) {
+			continue
+		}
+		if !preauthorized || ap.Recommendation == nil || !slices.Contains(rt.Reviewed, rec.ActionName) {
+			return rt.reject(ctx, rec, "reviewed authorization policy changed")
+		}
+		current, err := rt.recommend(ctx, rec.Plan)
+		if err != nil {
+			return rec, err
+		}
+		if current == nil || cpkit.MustHash(current) != cpkit.MustHash(ap.Recommendation) {
+			return rt.reject(ctx, rec, "reviewed recovery evidence changed")
 		}
 	}
 	if !rec.ApprovalsSatisfied(required, preauthorized, distinct, nil, rt.now()) {
