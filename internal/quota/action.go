@@ -16,6 +16,7 @@ const (
 
 type NodeCapacity struct {
 	UID  string
+	Name string
 	Free int64
 }
 

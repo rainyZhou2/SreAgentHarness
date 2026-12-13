@@ -42,16 +42,17 @@ func (a *servingScale) scaleOutBudget(ctx context.Context, sp scalePlan) ([]quot
 	if age := time.Since(at); age < 0 || age > quota.MaxObservationAge {
 		return nil, fmt.Errorf("%w: stale GPU observation", quota.ErrExhausted)
 	}
-	free, ok, err := a.i.p.scalarAt(ctx, "count("+idle+")", evaluation)
-	if err != nil || !validGPUCount(free) {
-		return nil, capability.NotApplied("free GPU capacity cannot be read")
+	free, aligned, err := a.alignedIdleGPUs(ctx, idle, &quote, int64(gpr), evaluation)
+	if err != nil {
+		return nil, err
 	}
-	if !ok || int64(free) < need {
-		return nil, fmt.Errorf("%w: scaling out needs %d idle GPUs, %.0f are free", quota.ErrExhausted, need, free)
+	if aligned < need {
+		return nil, fmt.Errorf("%w: scaling out needs %d co-located schedulable idle GPUs (%d per replica), %d available across eligible nodes (%.0f raw idle)",
+			quota.ErrExhausted, need, gpr, aligned, free)
 	}
 	quote.ObservedAt = at
 	quote.PhysicalLimit = int64(free)
-	quote.Available = min(quote.Available, int64(free))
+	quote.Available = aligned
 	if cap := sp.pool.MaxPendingGPUs; cap > 0 {
 		if need > cap {
 			return nil, capability.NotApplied("request exceeds tenant pool GPU limit")
@@ -84,6 +85,74 @@ func (a *servingScale) scaleOutBudget(ctx context.Context, sp scalePlan) ([]quot
 		return nil, fmt.Errorf("%w: hourly cost would be $%.2f, the budget is $%.2f", quota.ErrExhausted, c.HourlyUSD(cur+float64(need)), c.MaxHourlyUSD)
 	}
 	return append(quotes, quota.Quote{Demand: quota.Demand{Resource: quota.ResourceHourlyCost, Scope: sp.svc.Ref, Units: need * price}, Available: available, ObservedAt: at}), nil
+}
+
+// alignedIdleGPUs reconciles Kubernetes node placement with DCGM idle device
+// telemetry on the same eligible nodes (§6.3 Counterexample B).
+//
+// When DCGM reports per-host or per-device labels (Hostname, node, or
+// kubernetes_node), each eligible node's free capacity is intersected with its
+// co-located idle device count:
+//
+//	floor(min(schedulable_free, dcgm_idle_on_node) / gpus_per_replica) * gpus_per_replica
+//
+// Legacy aggregate-only mocks that return no host labels on idle series fall
+// back to count(idle) bounded by quote.Available.
+func (a *servingScale) alignedIdleGPUs(ctx context.Context, idle string, quote *quota.Quote, gpr int64, evaluation time.Time) (rawIdle float64, aligned int64, err error) {
+	byHost, err := a.i.p.instant(ctx, "count by (Hostname, node, kubernetes_node, GPU_I_PROFILE) ("+idle+")", evaluation)
+	if err == nil && len(byHost) > 0 {
+		hostFree := map[string]int64{}
+		hasHostLabels := false
+		var totalIdle float64
+		for _, s := range byHost {
+			if !validGPUCount(s.Value) {
+				return 0, 0, capability.NotApplied("free GPU capacity cannot be read")
+			}
+			totalIdle += s.Value
+			host := firstHostLabel(s.Labels)
+			if host != "" {
+				hasHostLabels = true
+				hostFree[strings.ToLower(host)] += int64(s.Value)
+			}
+		}
+		if hasHostLabels {
+			var kept []quota.NodeCapacity
+			var sum int64
+			for _, n := range quote.Nodes {
+				key := strings.ToLower(n.Name)
+				if key == "" {
+					key = strings.ToLower(n.UID)
+				}
+				phys := hostFree[key]
+				colocated := (min(n.Free, phys) / gpr) * gpr
+				if colocated <= 0 {
+					continue
+				}
+				n.Free = colocated
+				kept = append(kept, n)
+				sum += colocated
+			}
+			quote.Nodes = kept
+			return totalIdle, sum, nil
+		}
+	}
+	free, ok, err := a.i.p.scalarAt(ctx, "count("+idle+")", evaluation)
+	if err != nil || !validGPUCount(free) {
+		return 0, 0, capability.NotApplied("free GPU capacity cannot be read")
+	}
+	if !ok {
+		return 0, 0, nil
+	}
+	return free, (min(quote.Available, int64(free)) / gpr) * gpr, nil
+}
+
+func firstHostLabel(labels map[string]string) string {
+	for _, k := range []string{"Hostname", "node", "kubernetes_node"} {
+		if v := strings.TrimSpace(labels[k]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func validGPUCount(n float64) bool {
