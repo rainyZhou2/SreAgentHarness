@@ -1,0 +1,24 @@
+name: "Bug report / 缺陷"
+description: "Report unexpected behavior / 反馈异常行为"
+body:
+  - type: markdown
+    attributes:
+      value: "Remove sensitive data. For vulnerabilities use SECURITY.md. 请先脱敏，漏洞请按 SECURITY.md 私下报告。"
+  - type: textarea
+    id: field0
+    attributes:
+      label: "Version, OS and deployment mode / 版本、平台与部署方式"
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: "Minimal reproduction / 最小复现"
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: "Expected and observed results / 预期与实际结果"
+    validations:
+      required: true

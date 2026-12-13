@@ -1,0 +1,30 @@
+name: "Incident replay / 事故回放"
+description: "Propose a sanitized regression case / 提议脱敏回归用例"
+body:
+  - type: markdown
+    attributes:
+      value: "Remove sensitive data. For vulnerabilities use SECURITY.md. 请先脱敏，漏洞请按 SECURITY.md 私下报告。"
+  - type: textarea
+    id: field0
+    attributes:
+      label: "Signals and relative timestamps / 信号与相对时间"
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: "Permitted and forbidden actions / 允许与禁止的动作"
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: "Recovery or blocking criteria / 恢复或阻断条件"
+    validations:
+      required: true
+  - type: textarea
+    id: field3
+    attributes:
+      label: "Replay command and result / 回放命令和结果"
+    validations:
+      required: false
