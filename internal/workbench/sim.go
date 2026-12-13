@@ -15,6 +15,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/outcome"
+	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/world"
 )
@@ -246,6 +247,7 @@ type simExecutor struct {
 	metrics *simMetrics
 	mu      sync.Mutex
 	calls   int
+	bound   map[string]Attempt
 }
 
 func (e *simExecutor) Descriptor() action.Descriptor {
@@ -259,18 +261,23 @@ func (e *simExecutor) Descriptor() action.Descriptor {
 }
 
 func (e *simExecutor) Preflight(context.Context, action.Plan) (action.PreflightResult, error) {
-	return action.PreflightResult{Allowed: true}, nil
+	pf := action.PreflightResult{Allowed: true}
+	if g := e.spec.GPU; g != nil {
+		pf.Resources = []quota.Quote{{Demand: quota.Demand{Resource: quota.ResourceGPU, Scope: "simulation", Units: g.Need}, ObservedAt: e.world.Clock(), Available: g.Free}}
+	}
+	return pf, nil
 }
 
 func (e *simExecutor) Execute(ctx context.Context, p action.Plan, _ string) (json.RawMessage, error) {
-	e.mu.Lock()
-	e.calls++
-	e.mu.Unlock()
-	switch e.spec.Outcome {
+	attempt, err := e.bind(p)
+	if err != nil {
+		return nil, err
+	}
+	switch attempt.Outcome {
 	case "not_applied":
 		return nil, fmt.Errorf("%w: simulated rejection", action.ErrNotApplied)
 	case "unknown":
-		if e.inspect() == "applied" {
+		if attempt.inspection() == "applied" {
 			if err := e.apply(ctx, p); err != nil {
 				return nil, err
 			}
@@ -283,15 +290,14 @@ func (e *simExecutor) Execute(ctx context.Context, p action.Plan, _ string) (jso
 	return json.RawMessage(`{"simulated":true}`), nil
 }
 
-func (e *simExecutor) inspect() string {
-	if e.spec.Inspect != "" {
-		return e.spec.Inspect
+func (e *simExecutor) Inspect(_ context.Context, p action.Plan) (action.InspectResult, error) {
+	e.mu.Lock()
+	attempt, found := e.bound[p.EffectKey]
+	e.mu.Unlock()
+	if !found {
+		return action.InspectResult{}, nil
 	}
-	return firstNonEmpty(e.spec.Outcome, "applied")
-}
-
-func (e *simExecutor) Inspect(context.Context, action.Plan) (action.InspectResult, error) {
-	switch e.inspect() {
+	switch attempt.inspection() {
 	case "applied":
 		t := true
 		return action.InspectResult{Applied: &t, Detail: json.RawMessage(`"simulated"`)}, nil

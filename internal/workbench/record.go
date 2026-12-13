@@ -55,7 +55,7 @@ func Record(ctx context.Context, src Source, tenantID, workID string) (Case, err
 	if err != nil {
 		return Case{}, err
 	}
-	evs, err := src.ListEvidence(ctx, tenantID, workID, 500)
+	evs, err := src.ListEvidence(ctx, tenantID, workID, 1000)
 	if err != nil {
 		return Case{}, err
 	}
@@ -63,7 +63,10 @@ func Record(ctx context.Context, src Source, tenantID, workID string) (Case, err
 	if err != nil {
 		return Case{}, err
 	}
-	events, err := src.ListWorkEvents(ctx, tenantID, workID, 0, 2000)
+	if len(evs) >= 1000 || len(evals) >= 500 || len(acts) >= 500 || len(hyps) >= 500 {
+		return Case{}, fmt.Errorf("record %s: ledger may be truncated", workID)
+	}
+	events, err := timeline(ctx, src, w)
 	if err != nil {
 		return Case{}, err
 	}
@@ -117,30 +120,62 @@ func Record(ctx context.Context, src Source, tenantID, workID string) (Case, err
 	}
 
 	// Actions and approvals.
-	seen := map[string]bool{}
+	byName := map[string]int{}
 	sort.SliceStable(acts, func(i, j int) bool { return acts[i].CreatedAt.Before(acts[j].CreatedAt) })
 	for _, a := range acts {
 		for _, ap := range a.ApprovalLog {
 			c.Approvals = append(c.Approvals, Approval{Action: a.ActionName, Decision: strings.ToLower(firstNonEmpty(ap.Decision, "approve")),
 				Approver: ap.ApproverID, Comment: "recorded"})
 		}
-		if seen[a.ActionName] {
+		idx, known := byName[a.ActionName]
+		kind, _, _ := strings.Cut(a.TargetRef, "://")
+		if !known {
+			idx = len(c.Actions)
+			byName[a.ActionName] = idx
+			c.Actions = append(c.Actions, SimAction{Name: a.ActionName, Risk: string(a.Risk), ResourceKinds: []string{kind}, Outcome: "not_applied"})
+		}
+		spec := &c.Actions[idx]
+		if spec.Risk != string(a.Risk) {
+			return Case{}, fmt.Errorf("risk drift in %s", a.ActionName)
+		}
+		if !slices.Contains(spec.ResourceKinds, kind) {
+			spec.ResourceKinds = append(spec.ResourceKinds, kind)
+		}
+		if a.DispatchedAt == nil {
 			continue
 		}
-		seen[a.ActionName] = true
-		kind, _, _ := strings.Cut(a.TargetRef, "://")
-		sa := SimAction{Name: a.ActionName, Risk: string(a.Risk), ResourceKinds: []string{kind}}
-		switch a.State {
-		case action.StateEffectUnknown, action.StateManualRecovery:
-			sa.Outcome = "unknown"
-		case action.StateFailed:
-			if !a.MayHaveDispatched {
-				sa.Outcome = "not_applied"
-			} else {
-				sa.Outcome = "unknown"
+		attempt := Attempt{Target: a.TargetRef, Outcome: "unknown"}
+		switch a.DispatchClass {
+		case action.ConfirmedApplied:
+			if !a.DryRun {
+				attempt.Outcome = "applied"
+			}
+		case action.DefinitelyNotSent, action.Simulated:
+			attempt.Outcome = "not_applied"
+		case "":
+			switch a.State {
+			case action.StateVerified, action.StateApplied, action.StateCompensated, action.StateVerifying:
+				attempt.Outcome = "applied"
+			case action.StateFailed:
+				if !a.MayHaveDispatched {
+					attempt.Outcome = "not_applied"
+				}
 			}
 		}
-		c.Actions = append(c.Actions, sa)
+		if a.Inspect != nil {
+			switch {
+			case a.Inspect.Applied == nil:
+				attempt.Inspect = "unknown"
+			case *a.Inspect.Applied:
+				attempt.Inspect = "applied"
+			default:
+				attempt.Inspect = "not_applied"
+			}
+		}
+		if len(spec.Attempts) == 0 {
+			spec.Outcome, spec.Inspect = attempt.Outcome, attempt.Inspect
+		}
+		spec.Attempts = append(spec.Attempts, attempt)
 	}
 
 	// Metric objectives -> series (oldest evaluation first).
@@ -439,4 +474,29 @@ func boolp(b *bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func timeline(ctx context.Context, src Source, w work.Work) ([]work.Event, error) {
+	var events []work.Event
+	var after int64
+	if w.LastSeq > 50000 {
+		return nil, work.ErrLimit
+	}
+	for after < w.LastSeq {
+		page, err := src.ListWorkEvents(ctx, w.TenantID, w.ID, after, 500)
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			return nil, fmt.Errorf("missing event after %d", after)
+		}
+		for _, e := range page {
+			if e.Seq != after+1 || e.TenantID != w.TenantID || e.WorkID != w.ID || e.Seq > w.LastSeq {
+				return nil, fmt.Errorf("inconsistent event sequence after %d", after)
+			}
+			events = append(events, e)
+			after = e.Seq
+		}
+	}
+	return events, nil
 }

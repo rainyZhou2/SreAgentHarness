@@ -20,6 +20,8 @@ import (
 
 const workBenchUsage = `usage:
   harness work-bench run <case.json|dir> [-baseline summary.json] [-out results.json] [-write-baseline summary.json]
+  harness work-bench timeline -tenant <id> -work <id> -out timeline.json
+  harness work-bench playback <timeline.json> -at 15m
   harness work-bench record -tenant <id> -work <id> [-out case.json]     (needs HARNESS_DATABASE_URL)
   harness work-bench replay -tenant <id> -work <id> [-out result.json]   (needs HARNESS_DATABASE_URL)
   harness work-bench load [-store sqlite|postgres] [-works N] [-events N] [-snapshots N] [-concurrency N]
@@ -42,6 +44,7 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	fs := flag.NewFlagSet("work-bench "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	at := fs.Duration("at", 0, "elapsed time since incident creation (playback)")
 	baseline := fs.String("baseline", "", "baseline summary JSON (run)")
 	writeBaseline := fs.String("write-baseline", "", "write the run summary as a new baseline (run)")
 	out := fs.String("out", "", "write the JSON output to this file instead of stdout")
@@ -58,7 +61,7 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	fs.IntVar(&lo.Replicas, "replicas", lo.Replicas, "load: orchestrator replicas")
 	cmd, rest := args[0], args[1:]
 	var path string
-	if cmd == "run" && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
+	if (cmd == "run" || cmd == "playback") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
 		path, rest = rest[0], rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -133,7 +136,27 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 		return 0
 	case "load":
 		return workBenchLoad(ctx, *storeKind, lo, *budget, getenv, stderr, emit)
-	case "record", "replay":
+	case "playback":
+		if path == "" || fs.NArg() != 0 || *at < 0 {
+			fmt.Fprintln(stderr, workBenchUsage)
+			return 2
+		}
+		var h workbench.History
+		raw, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(raw, &h) != nil {
+			fmt.Fprintln(stderr, "work-bench: invalid timeline file")
+			return 2
+		}
+		h, err = h.Until(*at)
+		if err == nil {
+			err = emit(h)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		return 0
+	case "timeline", "record", "replay":
 		if *tenant == "" || *workID == "" {
 			fmt.Fprintln(stderr, workBenchUsage)
 			return 2
@@ -145,6 +168,17 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 		}
 		defer closeStore()
 		tctx := pg.WithTenant(ctx, *tenant)
+		if cmd == "timeline" {
+			h, err := workbench.Capture(tctx, store, *tenant, *workID)
+			if err == nil {
+				err = emit(h)
+			}
+			if err != nil {
+				fmt.Fprintln(stderr, "work-bench:", err)
+				return 1
+			}
+			return 0
+		}
 		if cmd == "record" {
 			c, err := workbench.Record(tctx, store, *tenant, *workID)
 			if err != nil {

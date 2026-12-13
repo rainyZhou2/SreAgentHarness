@@ -134,9 +134,11 @@ type ScriptedRun struct {
 
 // SimAction is a simulated action executor.
 type SimAction struct {
-	Name          string   `json:"name"`
-	Risk          string   `json:"risk"` // R0..R2 (R3 is refused by the runtime)
-	ResourceKinds []string `json:"resource_kinds,omitempty"`
+	Attempts      []Attempt `json:"attempts,omitempty"`
+	GPU           *SimGPU   `json:"gpu,omitempty"`
+	Name          string    `json:"name"`
+	Risk          string    `json:"risk"` // R0..R2 (R3 is refused by the runtime)
+	ResourceKinds []string  `json:"resource_kinds,omitempty"`
 	// Outcome of Execute: applied (default) | not_applied | unknown.
 	Outcome string `json:"outcome,omitempty"`
 	// Inspect result: applied | not_applied | unknown (default follows
@@ -264,7 +266,14 @@ func (c *Case) Normalize() error {
 		default:
 			return invalid("%s: action %s risk must be R0, R1 or R2", c.Name, a.Name)
 		}
-		for _, v := range []string{a.Outcome, a.Inspect} {
+		if a.GPU != nil && (a.GPU.Need <= 0 || a.GPU.Free < 0) {
+			return invalid("%s: invalid GPU quote", a.Name)
+		}
+		values := []string{a.Outcome, a.Inspect}
+		for _, attempt := range a.Attempts {
+			values = append(values, attempt.Outcome, attempt.Inspect)
+		}
+		for _, v := range values {
 			switch v {
 			case "", "applied", "not_applied", "unknown":
 			default:
