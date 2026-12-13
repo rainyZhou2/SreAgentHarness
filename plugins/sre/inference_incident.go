@@ -1,6 +1,70 @@
 package sre
 
-import "go-sre-harness/internal/work"
+import (
+	"time"
+
+	"go-sre-harness/internal/continuous"
+	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/outcome"
+	"go-sre-harness/internal/work"
+)
+
+// WorkTemplates ships the TTFT incident scenario.
+func (i *inference) WorkTemplates() []work.Template {
+	return append([]work.Template{InferenceLatencyTemplate(), InferenceContinuousTemplate()}, InferenceIncidentTemplates()...)
+}
+
+// InferenceContinuousTemplate monitors repeated inference incidents within a lifetime budget.
+func InferenceContinuousTemplate() work.Template {
+	t := InferenceLatencyTemplate()
+	t.ID, t.RepeatFrom = "inference-continuous", "observe"
+	t.Limits = work.Limits{MaxRuns: 200, MaxActions: 50, MaxReplans: 20, MaxDuration: cpkit.Duration(30 * 24 * time.Hour)}
+	t.Stages = append([]work.Stage{{ID: "observe", Type: work.StageWait, Phase: "detect",
+		Wait: &continuous.Spec{Mode: continuous.OnEvent, Purpose: "inference TTFT anomaly",
+			Predicate: &eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.ttft_breach"}}}}}, t.Stages...)
+	return t
+}
+
+// InferenceLatencyTemplate is the TTFT scenario: diagnose, mitigate with
+// one approved action, verify TTFT against the SLO, review.
+func InferenceLatencyTemplate() work.Template {
+	return work.Template{ID: "inference-latency", Version: 2, RequireMachineSuccess: true, Kind: work.KindIncident, Stages: []work.Stage{
+		{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Time-to-first-token on ${subjects} " +
+			"breaches its SLO (\"${title}\"). ${goal.description}\nUse inference.diagnose first, then gpu.status, " +
+			"prometheus.query and gitops.history/argocd change events to confirm the cause (gpu_fault, kv_cache_pressure, " +
+			"capacity, prefill_saturation, decode_backpressure or regression). Use submit_conclusion.proposed_action " +
+			"with name, target and object args only for a supported mitigation. For separate pools use serving.scale_prefill " +
+			"or serving.scale_decode on the diagnosed pool Deployment with an absolute replicas count. " +
+			"For other subjects use deployment.scale, deployment.rollback, traffic.shift or node.cordon only when in scope. " +
+			"Do not perform production writes yourself."}},
+		{ID: "mitigate", Type: work.StageAction, Phase: "mitigate", OnFailure: "investigate", Action: &work.ActionSpec{
+			FromProposal: "investigate", Allowed: []string{"serving.scale_prefill", "serving.scale_decode", "deployment.scale", "deployment.rollback", "traffic.shift", "node.cordon"}}},
+		{ID: "verify", Type: work.StageVerify, Phase: "verify", OnFailure: "investigate", OnTimeout: work.OnFailBlock,
+			Verify: &work.VerifySpec{RecheckEvery: cpkit.Duration(time.Minute), Timeout: cpkit.Duration(30 * time.Minute)}},
+		{ID: "review", Type: work.StageRun, Phase: "review", OnFailure: work.OnFailSkip, Run: &work.RunSpec{Goal: "Write a " +
+			"postmortem candidate for the TTFT breach on ${subjects}: timeline, cause class, mitigation and its measured effect, " +
+			"capacity follow-ups (replica floor, KV cache sizing, autoscaling on queue depth).\nInvestigation: ${stage.investigate.summary}"}},
+	}}
+}
+
+// TTFTSuccess requires healthy latency, queue depth and observed traffic.
+func TTFTSuccess(ref string, slo float64) outcome.Spec {
+	return recoveryGoal(InferenceService{Ref: ref, TTFTSLO: slo, QueueLimit: 4})
+}
+
+func recoveryGoal(s InferenceService) outcome.Spec {
+	spec := InferenceSuccess(s)
+	spec.AllOf = append(spec.AllOf,
+		outcome.Objective{ID: "queue", Kind: outcome.KindMetric, TargetRef: s.Ref, Window: spec.StableFor, MinSamples: 3,
+			Metric: &outcome.MetricExpr{Source: "inference", Query: "queue_depth", Aggregate: outcome.AggMax, Operator: "<", Threshold: s.QueueLimit}},
+		outcome.Objective{ID: "traffic", Kind: outcome.KindMetric, TargetRef: s.Ref, Window: spec.StableFor, MinSamples: 3,
+			Metric: &outcome.MetricExpr{Source: "inference", Query: "ttft_request_rate", Aggregate: outcome.AggMin, Operator: ">", Threshold: 0}})
+	for j := range spec.AllOf {
+		spec.AllOf[j].Freshness = cpkit.Duration(time.Minute)
+	}
+	return spec
+}
 
 // InferenceIncidentTemplates adds an opt-in parallel TTFT incident graph. The caller must supply the service's machine
 // recovery goal (for example TTFTSuccess); inference.diagnose and the existing
@@ -26,4 +90,21 @@ func InferenceIncidentTemplates() []work.Template {
 			{ID: "verify", Type: work.StageVerify, Phase: "verify", OnFailure: work.OnFailBlock, OnTimeout: work.OnFailBlock},
 		}}
 	return []work.Template{parent, mitigation, rca}
+}
+
+func (i *inference) EventGoals() []work.EventGoal {
+	goals := make([]work.EventGoal, 0, len(i.order))
+	for _, ref := range i.order {
+		s := i.byRef[ref]
+		goal := work.EventGoal{Key: work.EventGoalKey{TemplateID: "inference-latency", Subject: ref},
+			Success: recoveryGoal(s), StageID: "mitigate", Targets: map[string]string{}}
+		if s.Prefill != nil {
+			goal.Targets["serving.scale_prefill"] = s.Prefill.Ref
+		}
+		if s.Decode != nil {
+			goal.Targets["serving.scale_decode"] = s.Decode.Ref
+		}
+		goals = append(goals, goal)
+	}
+	return goals
 }

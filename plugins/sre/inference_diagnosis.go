@@ -2,16 +2,13 @@ package sre
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
 
-	"go-sre-harness/internal/action"
-	"go-sre-harness/internal/capability"
 	"go-sre-harness/internal/cpkit"
-	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
 )
 
@@ -72,6 +69,23 @@ func (s InferenceService) metric(key string) string {
 	return engineExtra[s.Engine][key]
 }
 
+func (s InferenceService) clone() InferenceService {
+	s.Metrics = maps.Clone(s.Metrics)
+	if s.Prefill != nil {
+		p := *s.Prefill
+		s.Prefill = &p
+	}
+	if s.Decode != nil {
+		p := *s.Decode
+		s.Decode = &p
+	}
+	if s.Cost != nil {
+		c := *s.Cost
+		s.Cost = &c
+	}
+	return s
+}
+
 func (s InferenceService) validateDiagnosis() error {
 	for k, v := range s.Metrics {
 		if !metricNameRe.MatchString(v) {
@@ -109,15 +123,26 @@ func (s InferenceService) validateDiagnosis() error {
 	return nil
 }
 
-// podSelector is the DCGM matcher of the service's pods (the exporter
-// labels each GPU with the pod using it).
-func (s InferenceService) podSelector() string {
-	_, path, _ := strings.Cut(s.Ref, "://")
-	ns, name, ok := strings.Cut(path, "/")
-	if !ok {
-		return ""
+func (s InferenceService) gpuCountExpr() (string, error) {
+	var refs []string
+	for _, pool := range []*ServingPool{s.Prefill, s.Decode} {
+		if pool != nil {
+			refs = append(refs, pool.Ref)
+		}
 	}
-	return `namespace="` + labelValue(ns) + `",pod=~"` + regexp.QuoteMeta(name) + `-.*"`
+	if len(refs) == 0 {
+		refs = []string{s.Ref}
+	}
+	var series []string
+	for _, ref := range refs {
+		_, path, _ := strings.Cut(ref, "://")
+		ns, name, ok := strings.Cut(path, "/")
+		if !ok || !dns1123.MatchString(ns) || !dns1123.MatchString(name) {
+			return "", fmt.Errorf("inference: %s has no valid namespace/name for GPU accounting", ref)
+		}
+		series = append(series, `DCGM_FI_DEV_GPU_UTIL{namespace="`+ns+`",pod=~"`+labelValue(regexp.QuoteMeta(name))+`-.*"}`)
+	}
+	return "count(" + strings.Join(series, " or ") + ")", nil
 }
 
 // exprDiagnosis renders the inference diagnosis queries; ok is false for a query it does not own.
@@ -147,13 +172,6 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		}
 		return fmt.Sprintf("sum(%s{%s})", m, p.Selector), true, nil
 	}
-	gpus := func() (string, error) {
-		ps := s.podSelector()
-		if ps == "" {
-			return "", fmt.Errorf("inference: %s has no namespace/name to find its GPUs by", s.Ref)
-		}
-		return "count(DCGM_FI_DEV_GPU_UTIL{" + ps + "})", nil
-	}
 	switch query {
 	case "tpot_p95":
 		return quantile("tpot")
@@ -177,10 +195,10 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 	case "decode_queue":
 		return pool(s.Decode, "decode")
 	case "gpu_count":
-		e, err := gpus()
+		e, err := s.gpuCountExpr()
 		return e, true, err
 	case "tokens_per_gpu_second":
-		g, err := gpus()
+		g, err := s.gpuCountExpr()
 		if err != nil {
 			return "", true, err
 		}
@@ -193,7 +211,7 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		if s.Cost == nil {
 			return "", true, fmt.Errorf("inference: %s has no cost model", s.Ref)
 		}
-		g, err := gpus()
+		g, err := s.gpuCountExpr()
 		return fmt.Sprintf("%s * %g", g, s.Cost.GPUHourUSD), true, err
 	}
 	return "", false, nil
@@ -266,11 +284,11 @@ func diagnosePD(s InferenceService, snap snapshot) (Diagnosis, bool) {
 		d.Cause = "decode_backpressure"
 		d.Suggested = "deployment.scale (add replicas)"
 		if s.Decode != nil {
-			d.Suggested = "serving.scale_decode on " + s.Ref
+			d.Suggested = "serving.scale_decode on " + s.Decode.Ref
 		}
 	case prefillBacked:
 		d.Cause = "prefill_saturation"
-		d.Suggested = "serving.scale_prefill on " + s.Ref
+		d.Suggested = "serving.scale_prefill on " + s.Prefill.Ref
 	default:
 		return Diagnosis{}, false
 	}
@@ -298,220 +316,4 @@ func InferenceSuccess(s InferenceService) outcome.Spec {
 		spec.AllOf = append(spec.AllOf, metric("cost", "hourly_cost_usd", "<=", s.Cost.MaxHourlyUSD, false))
 	}
 	return spec
-}
-
-// ---- serving.scale_prefill / serving.scale_decode ----
-
-// servingScale scales one pool of a prefill/decode-separated service. The
-// target is the service; which Deployment that means is operator
-// configuration, so a proposal cannot point the action at another workload.
-//
-// Guards, all checked in Preflight and again at dispatch:
-//   - the pool's replica bounds and the step per action;
-//   - capacity: a scale-out needs that many idle GPUs in the cluster, a
-//     scale-in is refused while the pool is backed up;
-//   - cost: the hourly cost after the change stays inside the budget.
-type servingScale struct {
-	i    *inference
-	pool string // prefill | decode
-}
-
-func (a *servingScale) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "1", ResourceKinds: []string{"deployment", "service"},
-		Risk:        domain.RiskR2,
-		Description: "Set the replicas of the " + a.pool + " pool of a prefill/decode-separated inference service, within its capacity and cost guards.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"replicas":{"type":"integer","minimum":1}},` +
-			`"required":["replicas"],"additionalProperties":false}`),
-		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsRollback: true, Compensation: "serving.scale_" + a.pool,
-		BlastRadius: "one_serving_pool", Timeout: 30 * time.Second}
-}
-
-type scalePlan struct {
-	svc      InferenceService
-	pool     *ServingPool
-	ns, name string
-	d        k8sDeployment
-	cur, to  int
-}
-
-func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, error) {
-	var sp scalePlan
-	svc, err := a.i.service(p.TargetRef)
-	if err != nil {
-		return sp, capability.NotApplied("%v", err)
-	}
-	sp.svc, sp.pool = svc, svc.Prefill
-	if a.pool == "decode" {
-		sp.pool = svc.Decode
-	}
-	if sp.pool == nil {
-		return sp, capability.NotApplied("%s has no %s pool configured", svc.Ref, a.pool)
-	}
-	if p.TargetUID != "" && p.TargetRef != sp.pool.Ref {
-		return sp, capability.NotApplied("the approved target must be the %s Deployment %s", a.pool, sp.pool.Ref)
-	}
-	var args struct {
-		Replicas *int `json:"replicas"`
-	}
-	if err := parseArgs(p, &args); err != nil {
-		return sp, err
-	}
-	if args.Replicas == nil {
-		return sp, capability.NotApplied("replicas is required")
-	}
-	sp.to = *args.Replicas
-	if sp.to < sp.pool.MinReplicas || sp.to > sp.pool.MaxReplicas {
-		return sp, capability.NotApplied("replicas must be within [%d, %d] for the %s pool", sp.pool.MinReplicas, sp.pool.MaxReplicas, a.pool)
-	}
-	if sp.ns, sp.name, err = a.i.k.nsName(sp.pool.Ref, "deployment"); err != nil {
-		return sp, capability.NotApplied("%v", err)
-	}
-	if sp.d, err = a.i.k.deployment(ctx, sp.ns, sp.name); err != nil {
-		return sp, err // a failed read: nothing was sent
-	}
-	sp.cur = int(sp.d.replicas())
-	if annotated(sp.d.Metadata, p.EffectKey) {
-		return sp, capability.NotApplied("this scaling was already applied")
-	}
-	if sp.to == sp.cur {
-		return sp, capability.NotApplied("the %s pool already has %d replicas", a.pool, sp.cur)
-	}
-	if step := sp.to - sp.cur; step > sp.pool.MaxStep || -step > sp.pool.MaxStep {
-		return sp, capability.NotApplied("scaling %d -> %d exceeds %d replicas per action", sp.cur, sp.to, sp.pool.MaxStep)
-	}
-	return sp, nil
-}
-
-// guards checks capacity and cost for a plan that is within its bounds.
-func (a *servingScale) guards(ctx context.Context, sp scalePlan) error {
-	delta := sp.to - sp.cur
-	gpr := sp.pool.GPUsPerReplica
-	if gpr == 0 {
-		gpr = sp.svc.GPUsPerReplica
-	}
-	if delta < 0 {
-		// Capacity guard for a scale-in: never shrink a pool that is behind.
-		expr, err := sp.svc.expr(a.pool + "_queue")
-		if err != nil {
-			return capability.NotApplied("%v", err)
-		}
-		q, ok, err := a.i.p.scalar(ctx, expr)
-		if err != nil || !ok {
-			return capability.NotApplied("the %s queue cannot be read; a scale-in needs it", a.pool)
-		}
-		limit := sp.pool.QueueLimit
-		if limit <= 0 {
-			limit = sp.svc.QueueLimit
-		}
-		if q >= limit/2 {
-			return capability.NotApplied("the %s pool has %.0f queued requests; scaling in would breach the SLO", a.pool, q)
-		}
-		return nil
-	}
-	if gpr > 0 {
-		// Capacity guard for a scale-out: the GPUs must exist and be idle.
-		need := float64(delta * gpr)
-		free, ok, err := a.i.p.scalar(ctx, `count(DCGM_FI_DEV_GPU_UTIL{pod=""})`)
-		if err != nil {
-			return capability.NotApplied("free GPU capacity cannot be read; a scale-out needs it")
-		}
-		if !ok {
-			free = 0
-		}
-		if free < need {
-			return capability.NotApplied("scaling out needs %.0f idle GPUs, %.0f are free", need, free)
-		}
-		if c := sp.svc.Cost; c != nil && c.MaxHourlyUSD > 0 {
-			expr, err := sp.svc.expr("gpu_count")
-			if err != nil {
-				return capability.NotApplied("%v", err)
-			}
-			cur, _, err := a.i.p.scalar(ctx, expr)
-			if err != nil {
-				return capability.NotApplied("the current GPU count cannot be read; the cost guard needs it")
-			}
-			if after := c.HourlyUSD(cur + need); after > c.MaxHourlyUSD {
-				return capability.NotApplied("hourly cost would be $%.2f, the budget is $%.2f", after, c.MaxHourlyUSD)
-			}
-		}
-	}
-	return nil
-}
-
-func (a *servingScale) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
-	sp, err := a.plan(ctx, p)
-	if err == nil {
-		err = a.guards(ctx, sp)
-	}
-	if err != nil {
-		return refused(err.Error()), nil
-	}
-	return action.PreflightResult{Allowed: true, EvidenceRefs: []string{fmt.Sprintf("%s#replicas=%d->%d", sp.pool.Ref, sp.cur, sp.to)}}, nil
-}
-
-func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
-	sp, err := a.plan(ctx, p)
-	if err == nil {
-		err = a.guards(ctx, sp)
-	}
-	if err != nil {
-		return nil, capability.BeforeWrite(err)
-	}
-	if p.TargetRef == sp.pool.Ref {
-		if err := pinned(p, sp.d); err != nil {
-			return nil, err
-		}
-	}
-	patch := patchOperation{Op: "add", Path: "/spec/replicas", Value: sp.to}
-	if err := a.i.k.patchDeployment(ctx, sp.ns, sp.name, sp.d.Metadata, key, patch, nil); err != nil {
-		return nil, err
-	}
-	return a.i.k.actionResult(map[string]any{"pool": a.pool, "deployment": sp.pool.Ref, "from": sp.cur, "to": sp.to})
-}
-
-func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
-	svc, err := a.i.service(p.TargetRef)
-	if err != nil {
-		return action.InspectResult{}, err
-	}
-	pool := svc.Prefill
-	if a.pool == "decode" {
-		pool = svc.Decode
-	}
-	if pool == nil {
-		return action.InspectResult{}, action.ErrUnsupported
-	}
-	if p.TargetUID != "" && p.TargetRef != pool.Ref {
-		return action.InspectResult{}, nil
-	}
-	ns, name, err := a.i.k.nsName(pool.Ref, "deployment")
-	if err != nil {
-		return action.InspectResult{}, err
-	}
-	d, err := a.i.k.deployment(ctx, ns, name)
-	if err != nil {
-		return action.InspectResult{}, err
-	}
-	return inspectScale(p, d)
-}
-
-// RegisterActions offers the pool scaling actions when a service has
-// pools and the Kubernetes client is configured.
-func (i *inference) RegisterActions(r capability.ActionRegistry) error {
-	if i.k == nil {
-		return nil
-	}
-	pools := map[string]bool{}
-	for _, s := range i.byRef {
-		pools["prefill"] = pools["prefill"] || s.Prefill != nil
-		pools["decode"] = pools["decode"] || s.Decode != nil
-	}
-	for _, name := range []string{"prefill", "decode"} {
-		if pools[name] {
-			if err := r.AddAction(&servingScale{i: i, pool: name}); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }

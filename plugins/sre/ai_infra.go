@@ -16,13 +16,11 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/capability"
-	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/tools"
-	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/world"
 )
 
@@ -53,8 +51,7 @@ type GPUConfig struct {
 
 // InferenceService is one model deployment served by vLLM or SGLang.
 type InferenceService struct {
-	// Ref is the subject (deployment://<ns>/<name> lets the TTFT scenario
-	// scale it; service://... works for investigation only).
+	// Ref identifies the SLO subject. Split pools use their own Deployment refs.
 	Ref    string `json:"ref"`
 	Engine string `json:"engine"` // vllm | sglang
 	// Selector is the PromQL label matcher of the engine's series, e.g.
@@ -177,9 +174,16 @@ func (p promAPI) instant(ctx context.Context, expr string, at time.Time) ([]prom
 
 // scalar runs an instant query expected to return at most one series.
 func (p promAPI) scalar(ctx context.Context, expr string) (float64, bool, error) {
-	ss, err := p.instant(ctx, expr, time.Time{})
+	return p.scalarAt(ctx, expr, time.Time{})
+}
+
+func (p promAPI) scalarAt(ctx context.Context, expr string, at time.Time) (float64, bool, error) {
+	ss, err := p.instant(ctx, expr, at)
 	if err != nil || len(ss) == 0 {
 		return 0, false, err
+	}
+	if len(ss) != 1 {
+		return 0, false, fmt.Errorf("prometheus: expected one series, got %d", len(ss))
 	}
 	return ss[0].Value, true, nil
 }
@@ -247,7 +251,9 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 		if cfg.InferenceEvery == 0 {
 			inf.every = 30 * time.Second
 		}
-		for _, s := range cfg.Inference {
+		inf.pools = make(map[string]string)
+		for _, configured := range cfg.Inference {
+			s := configured.clone()
 			ref, err := cpkit.NormalizeRef(s.Ref)
 			if err != nil {
 				return nil, fmt.Errorf("ai_infra: inference ref %q: %w", s.Ref, err)
@@ -271,11 +277,26 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 			if _, dup := inf.byRef[ref]; dup {
 				return nil, fmt.Errorf("ai_infra: %s configured twice", ref)
 			}
+			for _, pool := range []*ServingPool{s.Prefill, s.Decode} {
+				if pool == nil {
+					continue
+				}
+				if k != nil {
+					if _, _, err := k.k.nsName(pool.Ref, "deployment"); err != nil {
+						return nil, fmt.Errorf("ai_infra: %s: %w", ref, err)
+					}
+				}
+				if owner, ok := inf.pools[pool.Ref]; ok {
+					return nil, fmt.Errorf("ai_infra: pool %s already assigned to %s", pool.Ref, owner)
+				}
+				inf.pools[pool.Ref] = ref
+			}
 			inf.byRef[ref] = s
 			inf.order = append(inf.order, ref)
 		}
 		if k != nil {
 			inf.k = k.k
+			k.managedScaleTargets = inf.pools
 		}
 		caps = append(caps, inf)
 	}
@@ -566,6 +587,7 @@ type inference struct {
 	every time.Duration
 	group string
 	byRef map[string]InferenceService
+	pools map[string]string
 	order []string
 	// k is the Kubernetes client the serving.scale_* actions use (nil:
 	// the actions are not registered).
@@ -783,56 +805,6 @@ func (i *inference) toolDiagnose(ctx context.Context, _ string, args json.RawMes
 	d := diagnose(s, snap, gpus)
 	return json.Marshal(map[string]any{"service": ref, "engine": s.Engine, "slo_seconds": s.TTFTSLO, "state": snap,
 		"gpus": len(gpus), "diagnosis": d})
-}
-
-// WorkTemplates ships the TTFT incident scenario.
-func (i *inference) WorkTemplates() []work.Template {
-	return append([]work.Template{InferenceLatencyTemplate(), InferenceContinuousTemplate()}, InferenceIncidentTemplates()...)
-}
-
-// InferenceContinuousTemplate monitors repeated inference incidents within a lifetime budget.
-func InferenceContinuousTemplate() work.Template {
-	t := InferenceLatencyTemplate()
-	t.ID, t.RepeatFrom = "inference-continuous", "observe"
-	t.Limits = work.Limits{MaxRuns: 200, MaxActions: 50, MaxReplans: 20, MaxDuration: cpkit.Duration(30 * 24 * time.Hour)}
-	t.Stages = append([]work.Stage{{ID: "observe", Type: work.StageWait, Phase: "detect",
-		Wait: &continuous.Spec{Mode: continuous.OnEvent, Purpose: "inference TTFT anomaly",
-			Predicate: &eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.ttft_breach"}}}}}, t.Stages...)
-	return t
-}
-
-// InferenceLatencyTemplate is the TTFT scenario: diagnose, mitigate with
-// one approved action, verify TTFT against the SLO, review.
-func InferenceLatencyTemplate() work.Template {
-	return work.Template{ID: "inference-latency", Version: 1, Kind: work.KindIncident, Stages: []work.Stage{
-		{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Time-to-first-token on ${subjects} " +
-			"breaches its SLO (\"${title}\"). ${goal.description}\nUse inference.diagnose first, then gpu.status, " +
-			"prometheus.query and gitops.history/argocd change events to confirm the cause (gpu_fault, kv_cache_pressure, " +
-			"capacity or prefill_bound/regression). Propose exactly one mitigation as " +
-			"{\"proposed_action\":{\"name\":...,\"target\":...,\"args\":...}}: deployment.scale (capacity, KV pressure), " +
-			"deployment.rollback (a deploy preceded the breach), traffic.shift (canary regression) or node.cordon (GPU fault). " +
-			"Do not perform production writes yourself."}},
-		{ID: "mitigate", Type: work.StageAction, Phase: "mitigate", OnFailure: "investigate", Action: &work.ActionSpec{
-			FromProposal: "investigate", Allowed: []string{"deployment.scale", "deployment.rollback", "traffic.shift", "node.cordon"}}},
-		{ID: "verify", Type: work.StageVerify, Phase: "verify", OnFailure: "investigate", OnTimeout: work.OnFailBlock,
-			Verify: &work.VerifySpec{RecheckEvery: cpkit.Duration(time.Minute), Timeout: cpkit.Duration(30 * time.Minute)}},
-		{ID: "review", Type: work.StageRun, Phase: "review", OnFailure: work.OnFailSkip, Run: &work.RunSpec{Goal: "Write a " +
-			"postmortem candidate for the TTFT breach on ${subjects}: timeline, cause class, mitigation and its measured effect, " +
-			"capacity follow-ups (replica floor, KV cache sizing, autoscaling on queue depth).\nInvestigation: ${stage.investigate.summary}"}},
-	}}
-}
-
-// TTFTSuccess requires healthy latency, queue depth and observed traffic.
-func TTFTSuccess(ref string, slo float64) outcome.Spec {
-	window, freshness := cpkit.Duration(10*time.Minute), cpkit.Duration(time.Minute)
-	return outcome.Spec{Version: 1, StableFor: cpkit.Duration(10 * time.Minute), AllOf: []outcome.Objective{
-		{ID: "ttft", Kind: outcome.KindMetric, TargetRef: ref, Window: window, Freshness: freshness, MinSamples: 3,
-			Metric: &outcome.MetricExpr{Source: "inference", Query: "ttft_p95", Aggregate: outcome.AggMax, Operator: "<", Threshold: slo}},
-		{ID: "queue", Kind: outcome.KindMetric, TargetRef: ref, Window: window, Freshness: freshness, MinSamples: 3,
-			Metric: &outcome.MetricExpr{Source: "inference", Query: "queue_depth", Aggregate: outcome.AggMax, Operator: "<", Threshold: 4}},
-		{ID: "traffic", Kind: outcome.KindMetric, TargetRef: ref, Window: window, Freshness: freshness, MinSamples: 3,
-			Metric: &outcome.MetricExpr{Source: "inference", Query: "ttft_request_rate", Aggregate: outcome.AggMin, Operator: ">", Threshold: 0}},
-	}}
 }
 
 // ================= Training jobs =================
