@@ -135,11 +135,13 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 		}
 		caps = append(caps, k)
 	}
+	var routes *traffic
 	if cfg.Traffic != nil {
 		if k == nil {
 			return nil, fmt.Errorf("sre: traffic requires the kubernetes section")
 		}
-		caps = append(caps, newTraffic(*cfg.Traffic, k.k))
+		routes = newTraffic(*cfg.Traffic, k.k)
+		caps = append(caps, routes)
 	}
 	if cfg.OTel != nil {
 		o, err := newOTel(*cfg.OTel)
@@ -178,12 +180,23 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 		}
 		caps = append(caps, t)
 	}
+	var serving *inference
 	if cfg.AIInfra != nil {
 		ai, err := newAIInfra(*cfg.AIInfra, k)
 		if err != nil {
 			return nil, err
 		}
+		for _, c := range ai {
+			if i, ok := c.(*inference); ok {
+				serving = i
+			}
+		}
 		caps = append(caps, ai...)
+	}
+	if routes != nil && len(routes.cfg.Failover) > 0 {
+		if err := routes.bindFailover(serving); err != nil {
+			return nil, err
+		}
 	}
 	return caps, nil
 }

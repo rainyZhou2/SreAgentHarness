@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/capability"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/world"
 )
@@ -20,6 +23,7 @@ import (
 // through the same API server client (and namespace allowlist and dry-run
 // default) as the Kubernetes capability.
 type TrafficConfig struct {
+	Failover map[string]FailoverRoute `json:"failover,omitempty"`
 	// MaxStep bounds the weight moved onto any one destination per action
 	// (default 100: a full shift is allowed, but stays R2 + approval).
 	MaxStep int `json:"max_step,omitempty"`
@@ -27,14 +31,17 @@ type TrafficConfig struct {
 
 type traffic struct {
 	capability.Base
-	cfg TrafficConfig
-	k   *kube
+	cfg     TrafficConfig
+	p       promAPI
+	version string
+	k       *kube
 }
 
 func newTraffic(cfg TrafficConfig, k *kube) *traffic {
 	if cfg.MaxStep <= 0 || cfg.MaxStep > 100 {
 		cfg.MaxStep = 100
 	}
+	cfg.Failover = maps.Clone(cfg.Failover)
 	return &traffic{cfg: cfg, k: k}
 }
 
@@ -183,7 +190,11 @@ func (t *traffic) RegisterActions(r capability.ActionRegistry) error {
 type trafficShift struct{ t *traffic }
 
 func (a *trafficShift) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "traffic.shift", Version: "2", ResourceKinds: []string{"virtualservice"}, Risk: domain.RiskR2,
+	version := "2"
+	if a.t != nil && a.t.version != "" {
+		version = a.t.version
+	}
+	return action.Descriptor{Name: "traffic.shift", Version: version, ResourceKinds: []string{"virtualservice"}, Risk: domain.RiskR2,
 		Description: "Set destination weights (summing to 100) on one HTTP route of an Istio VirtualService.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"route":{"type":"string"},` +
 			`"weights":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100}}},` +
@@ -281,11 +292,18 @@ func keys(m map[string]int) []string {
 }
 
 func (a *trafficShift) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
-	_, _, vs, _, _, err := a.plan(ctx, p)
+	_, _, vs, idx, args, err := a.plan(ctx, p)
 	if err != nil {
 		return refused(err.Error()), nil
 	}
-	return action.PreflightResult{Allowed: true, TargetVersion: strconv.FormatInt(vs.meta.Generation, 10),
+	quotes, err := a.failoverQuote(ctx, p, vs, idx, args)
+	if err != nil {
+		if len(p.Resources) > 0 {
+			return action.PreflightResult{}, err
+		}
+		return refused(err.Error()), nil
+	}
+	return action.PreflightResult{Allowed: true, Resources: quotes, TargetVersion: strconv.FormatInt(vs.meta.Generation, 10),
 		EvidenceRefs: []string{p.TargetRef + "@" + vs.meta.ResourceVersion}}, nil
 }
 
@@ -299,6 +317,14 @@ func (a *trafficShift) Execute(ctx context.Context, p action.Plan, key string) (
 	}
 	if annotated(vs.meta, key) {
 		return json.Marshal(map[string]any{"already_applied": true})
+	}
+	quotes, err := a.failoverQuote(ctx, p, vs, idx, args)
+	if err != nil {
+		return nil, capability.BeforeWrite(err)
+	}
+	needs, err := quota.Demands(quotes)
+	if err != nil || !slices.Equal(needs, p.Resources) {
+		return nil, capability.NotApplied("remote capacity reservation changed")
 	}
 	routes, _ := vs.httpRoutes()
 	rs, _ := routes[idx]["route"].([]any)
@@ -317,6 +343,9 @@ func (a *trafficShift) Execute(ctx context.Context, p action.Plan, key string) (
 		md["annotations"] = ann
 	}
 	ann[effectKeyAnno] = key
+	if len(quotes) > 0 {
+		ann[shiftTime] = strconv.FormatInt(time.Now().Unix(), 10)
+	}
 	// PUT with the resourceVersion read above: a concurrent change fails
 	// with 409 (refused, nothing applied) instead of being overwritten.
 	err = a.t.k.c.Do(ctx, capability.Request{Method: http.MethodPut, Path: vsPath(ns, name), Query: a.t.k.writeQuery(),
@@ -354,6 +383,12 @@ func (a *trafficShift) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 				weight, known := args.Weights[d.key()]
 				ready = ready && known && weight == d.Weight
 			}
+		}
+		if cfg, protected := a.t.cfg.Failover[p.TargetRef]; ready && protected {
+			stamp, err := strconv.ParseInt(vs.meta.Annotations[shiftTime], 10, 64)
+			_, at, healthErr := a.t.headroom(ctx, cfg)
+			_, shapeErr := cfg.current(vs, i)
+			ready = shapeErr == nil && err == nil && stamp > 0 && healthErr == nil && at.Unix() > stamp
 		}
 		result.Ready = &ready
 	}
