@@ -772,9 +772,9 @@ func diagnose(s InferenceService, snap snapshot, gpus []*gpuRow) Diagnosis {
 }
 
 func (i *inference) RegisterTools(r capability.ToolRegistry) error {
-	return r.AddTool(&tools.Func{Desc: tools.Descriptor{Name: "inference.diagnose", Version: "1", Risk: domain.RiskR0, Trust: "T3",
+	return r.AddTool(&tools.Func{Desc: tools.Descriptor{Name: "inference.diagnose", Version: "2", Risk: domain.RiskR0, Trust: "T3",
 		Source: "native", TargetArg: "service",
-		Description: "Serving state of an inference service (TTFT p95, queue, KV cache, throughput, GPU faults) with a first-pass cause.",
+		Description: "Serving state of an inference service (TTFT p95, queue, KV cache, throughput, GPU faults) with ranked mitigation options. Estimates require approval and fresh preflight before action.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"service":{"type":"string","description":"the configured ref, e.g. deployment://prod/llama"}},` +
 			`"required":["service"],"additionalProperties":false}`)},
 		Fn: i.toolDiagnose})
@@ -805,7 +805,7 @@ func (i *inference) toolDiagnose(ctx context.Context, _ string, args json.RawMes
 	}
 	d := diagnose(s, snap, gpus)
 	return json.Marshal(map[string]any{"service": ref, "engine": s.Engine, "slo_seconds": s.TTFTSLO, "state": snap,
-		"gpus": len(gpus), "diagnosis": d})
+		"gpus": len(gpus), "diagnosis": d, "plans": i.options(ctx, s, snap, d)})
 }
 
 // ================= Training jobs =================
