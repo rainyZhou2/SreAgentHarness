@@ -383,6 +383,8 @@ func (m *Metrics) FactAge(trust string, age time.Duration) {
 // registerBacklog exports the operator backlog (RFC §21.3) at scrape time.
 func registerBacklog(reg *obs.Registry, store *cpsql.Store) {
 	gauges := map[string]string{
+		"harness_action_budget_holds":           "Active action reservations per resource.",
+		"harness_action_budget_oldest_seconds":  "Age of the oldest unresolved action reservation per resource.",
 		"harness_action_backlog":                "Work actions waiting for a decision, dispatch result, verification or recovery, by state.",
 		"harness_action_backlog_oldest_seconds": "Age of the oldest action in each backlog state.",
 		"harness_work_waiting":                  "Works waiting on a human (WAITING, BLOCKED, SUSPENDED).",
@@ -410,6 +412,7 @@ func registerBacklog(reg *obs.Registry, store *cpsql.Store) {
 				emit(oldest, map[string]string{label: k}, it.Oldest.Seconds())
 			}
 		}
+		emitItems("harness_action_budget_holds", "harness_action_budget_oldest_seconds", "resource", b.BudgetHolds, []string{"gpu_devices", "hourly_usd_micros", "failover_rps"})
 		emitItems("harness_action_backlog", "harness_action_backlog_oldest_seconds", "state", b.Actions,
 			[]string{"WAITING_APPROVAL", "READY", "DISPATCHED", "EFFECT_UNKNOWN", "MANUAL_RECOVERY", "VERIFYING", "DEGRADED", "COMPENSATION_PENDING"})
 		emitItems("harness_work_waiting", "harness_work_waiting_oldest_seconds", "status", b.Works,

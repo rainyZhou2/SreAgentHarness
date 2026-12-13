@@ -4,6 +4,13 @@
 groups:
   - name: harness-v2-safety
     rules:
+      - alert: HarnessActionBudgetStalled
+        expr: harness_action_budget_oldest_seconds > 900
+        for: 2m
+        labels: {severity: page}
+        annotations:
+          summary: "Unresolved {{ $labels.resource }} reservation for over 15 minutes"
+          description: "Review budget_incidents in GET /api/quotas. Check provider state before reconciling or resolving the action."
       - alert: HarnessActionEffectUnknown
         expr: increase(harness_action_effect_unknown_total[10m]) > 0
         labels: {severity: page}

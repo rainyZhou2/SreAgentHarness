@@ -15,9 +15,10 @@ type BacklogItem struct {
 // a decision or recovery, Works waiting on humans, unprocessed events,
 // overdue watches, and an approval invariant that must stay zero.
 type Backlog struct {
-	Actions map[string]BacklogItem // by action state
-	Works   map[string]BacklogItem // WAITING / BLOCKED / SUSPENDED
-	Inbox   map[string]BacklogItem // NEW / FAILED / DEAD
+	BudgetHolds map[string]BacklogItem
+	Actions     map[string]BacklogItem // by action state
+	Works       map[string]BacklogItem // WAITING / BLOCKED / SUSPENDED
+	Inbox       map[string]BacklogItem // NEW / FAILED / DEAD
 	// Due are Works ready to be processed and not leased, per queue: a
 	// growing count or age shows a starved queue.
 	Due map[string]BacklogItem
@@ -56,6 +57,10 @@ func (s *Store) Backlog(ctx context.Context, now time.Time) (Backlog, error) {
 			dst[k] = it
 		}
 		return rows.Err()
+	}
+	b.BudgetHolds = map[string]BacklogItem{}
+	if err := group(b.BudgetHolds, `SELECT resource,count(*),min(created_at) FROM admission_reservations WHERE status='ACTIVE' AND resource IN ('gpu_devices','hourly_usd_micros','failover_rps') GROUP BY resource`); err != nil {
+		return b, err
 	}
 	if err := group(b.Actions, `SELECT state, count(*), min(updated_at) FROM work_actions
 		WHERE state IN ('WAITING_APPROVAL','READY','DISPATCHED','EFFECT_UNKNOWN','MANUAL_RECOVERY','VERIFYING','DEGRADED','COMPENSATION_PENDING')
