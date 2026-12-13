@@ -49,7 +49,7 @@ Darwin)
   done
   iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
   rm -r "$(dirname "$iconset")"
-  CGO_ENABLED=1 CGO_LDFLAGS="-framework UniformTypeIdentifiers -mmacosx-version-min=11.0" \
+  CGO_ENABLED=1 CGO_LDFLAGS="-mmacosx-version-min=11.0" \
   CGO_CFLAGS="-mmacosx-version-min=11.0" \
     go build -tags "$tags" -ldflags "-w -s -X main.Version=${version}" -o "$app/Contents/MacOS/sre-harness-desktop" .
   cat > "$app/Contents/Info.plist" <<PLIST
