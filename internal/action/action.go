@@ -317,19 +317,21 @@ type Approval struct {
 // Record is the persisted action (the Work-level effect ledger entry).
 type Record struct {
 	Plan
-	State            State               `json:"state"`
-	Version          int64               `json:"version"`
-	Preflight        *PreflightResult    `json:"preflight,omitempty"`
-	ApprovalLog      []Approval          `json:"approvals,omitempty"`
-	Result           json.RawMessage     `json:"result,omitempty"`
-	Inspect          *InspectResult      `json:"inspect,omitempty"`
-	EffectEval       *outcome.Evaluation `json:"effect_evaluation,omitempty"`
-	LastError        string              `json:"last_error,omitempty"`
-	Reason           string              `json:"reason,omitempty"`
-	DispatchedAt     *time.Time          `json:"dispatched_at,omitempty"`
-	DispatchDeadline *time.Time          `json:"dispatch_deadline,omitempty"`
-	UpdatedAt        time.Time           `json:"updated_at"`
-	CompensationID   string              `json:"compensation_id,omitempty"`
+	ReadySince            *time.Time          `json:"ready_since,omitempty"`
+	RecommendCompensation bool                `json:"recommend_compensation,omitempty"`
+	State                 State               `json:"state"`
+	Version               int64               `json:"version"`
+	Preflight             *PreflightResult    `json:"preflight,omitempty"`
+	ApprovalLog           []Approval          `json:"approvals,omitempty"`
+	Result                json.RawMessage     `json:"result,omitempty"`
+	Inspect               *InspectResult      `json:"inspect,omitempty"`
+	EffectEval            *outcome.Evaluation `json:"effect_evaluation,omitempty"`
+	LastError             string              `json:"last_error,omitempty"`
+	Reason                string              `json:"reason,omitempty"`
+	DispatchedAt          *time.Time          `json:"dispatched_at,omitempty"`
+	DispatchDeadline      *time.Time          `json:"dispatch_deadline,omitempty"`
+	UpdatedAt             time.Time           `json:"updated_at"`
+	CompensationID        string              `json:"compensation_id,omitempty"`
 	// BreakGlass is set when the action was released by an emergency
 	// approval instead of the regular approval quorum.
 	BreakGlass *BreakGlassGrant `json:"break_glass,omitempty"`

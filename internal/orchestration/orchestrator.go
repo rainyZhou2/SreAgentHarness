@@ -1379,6 +1379,13 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 		if rec.CompensationID != "" {
 			return d.block(rec.Reason + "; review the incident before continuing"), nil
 		}
+		if rec.RecommendCompensation {
+			_, _, err := rt.ProposeCompensation(ctx, w.TenantID, rec.ID, "work:"+w.ID, w.Goal.Constraints.ProductionWrites)
+			if err != nil {
+				return d.block("compensation needs operator review: " + cpkit.Truncate(err.Error(), 300)), nil
+			}
+			return step{again: true}, nil
+		}
 		return d.fail(stage, stage.OnFailure, "action effect not achieved: "+rec.Reason), nil
 	case action.StateEffectUnknown:
 		release, ok := d.o.Pools.actionSlot(w.TenantID)

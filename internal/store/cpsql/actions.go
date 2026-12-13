@@ -235,7 +235,7 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 			return action.ErrInvalidState
 		}
 		if len(stored.Resources) > 0 && stored.State != r.State &&
-			(!action.CanTransition(stored.State, r.State) || r.State == action.StateDegraded) {
+			(!action.CanTransition(stored.State, r.State) || r.State == action.StateDegraded && !confirmedRegression(r)) {
 			return action.ErrInvalidState
 		}
 		w, err := s.lockWork(ctx, tx, stored.TenantID, stored.WorkID)
@@ -280,7 +280,7 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 				return err
 			}
 		}
-		if len(stored.Resources) > 0 && stored.State != r.State && (r.State == action.StateVerified || r.State == action.StateFailed) {
+		if len(stored.Resources) > 0 && stored.State != r.State && (r.State == action.StateVerified || r.State == action.StateFailed || r.State == action.StateDegraded) {
 			if err := s.releaseActionBudget(ctx, tx, r); err != nil {
 				return err
 			}
