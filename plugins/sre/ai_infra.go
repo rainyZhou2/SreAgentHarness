@@ -582,6 +582,7 @@ func (g *gpuCap) toolStatus(ctx context.Context, _ string, args json.RawMessage)
 // ================= Inference (vLLM / SGLang) =================
 
 type inference struct {
+	routes *traffic
 	capability.Base
 	p     promAPI
 	every time.Duration
