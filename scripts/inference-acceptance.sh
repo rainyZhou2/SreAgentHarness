@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 unset HARNESS_PG_TEST_URL HARNESS_INFERENCE_ACCEPTANCE_CONFIG HARNESS_INFERENCE_REPORT
 packages=(./internal/app ./internal/experience ./internal/traceproof ./internal/workapi ./internal/workbench ./internal/placement ./internal/mitigation ./internal/action ./internal/store/cpsql ./internal/orchestration ./plugins/sre)
-tests='^Test(ProductionActionVersion|Fragmented|MIG|RankAndSize|ResourceApproval|Budget|VerifiedResource|ActionBudget|GPU|SharedNode|Failover|Inference|Serving|ManagedOwnership|SustainedRegression|PoolGPU|DiagnosePrefill|TrafficShift|TraceProof|RequestProof|IncidentReview|ExperienceReview|ReportUses|RecommendationsRequire|ObservationIntegrity|CompareUses|RepeatedAction|TimelinePlayback|RecoveryRequires|EffectsRequire|LiveComparison|ReviewedAuthorization|IncidentReportAcrossPages)'
+tests='^Test(ProductionActionVersion|Fragmented|MIG|RankAndSize|ResourceApproval|Budget|VerifiedResource|ActionBudget|GPU|SharedNode|Failover|Inference|Serving|ManagedOwnership|SustainedRegression|PoolGPU|DiagnosePrefill|TrafficShift|TraceProof|RequestProof|IncidentReview|ExperienceReview|ReportUses|RecommendationsRequire|ObservationIntegrity|CompareUses|RepeatedAction|TimelinePlayback|RecoveryRequires|EffectsRequire|LiveComparison|ReviewedAuthorization|IncidentReportAcrossPages|SameQueryIsIsolatedPerTarget|MissingWestTelemetryIsNeverRecovery|ReboundAfterHoldIsNotRecovery|BothRegionsRecoveredRecordAndReplay|CounterexampleA|IngressMissingData|IngressShadow|CounterexampleB|ActionContributionSeparatesFourQuestions|KubeSentinelDelegatedScaleOut|TPOTOnlyAndStreamBreakTriggers)'
 
 case "${1:-}" in
   "")

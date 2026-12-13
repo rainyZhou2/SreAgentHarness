@@ -79,6 +79,9 @@ type Orchestrator struct {
 	World *world.Service
 	// Catalog resolves the templates of child Works (children stages).
 	Catalog *Catalog
+	// EventGoals binds subject-scoped proposal targets onto spawned child
+	// Works (e.g. inference-mitigation children of inference-incident).
+	EventGoals map[work.EventGoalKey]work.EventGoal
 	// Checks enables evidence planning (RFC §12.4): before a run or agents
 	// stage starts, the read-only checks that best separate the Work's
 	// hypotheses are ranked within the run's tool and policy constraints.

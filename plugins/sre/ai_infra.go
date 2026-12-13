@@ -36,6 +36,10 @@ type AIInfraConfig struct {
 	// InferenceEvery is the inference collection interval (default 30s).
 	InferenceEvery capability.Duration `json:"inference_every,omitempty"`
 	Training       *TrainingConfig     `json:"training,omitempty"`
+	// ParallelIncident routes built-in inference anomaly rules to the
+	// parallel "inference-incident" template (mitigation + read-only RCA)
+	// instead of the serial "inference-latency" template (§2.3).
+	ParallelIncident bool `json:"parallel_incident,omitempty"`
 	// Group is the correlation group of AI-infra events (default
 	// "service-health", shared with alerts and deploys).
 	Group string `json:"group,omitempty"`
@@ -65,6 +69,11 @@ type InferenceService struct {
 	// latency objectives in seconds (optional).
 	TPOTSLO float64 `json:"tpot_slo_seconds,omitempty"`
 	E2ESLO  float64 `json:"e2e_slo_seconds,omitempty"`
+	// StreamBreakSLO is the maximum allowed mid-stream interruption ratio
+	// in [0, 1) (optional; requires metrics.stream_breaks).
+	StreamBreakSLO float64 `json:"stream_break_slo_ratio,omitempty"`
+	// ParallelIncident overrides AIInfraConfig.ParallelIncident for this service.
+	ParallelIncident *bool `json:"parallel_incident,omitempty"`
 	// Metrics overrides the engine's series names by key (ttft, tpot, e2e,
 	// queue, running, kv, gen, prompt, cache_hits, cache_queries). Engine
 	// versions rename their metrics; set the names your exporter serves.
@@ -107,7 +116,8 @@ var engines = map[string]engineMetrics{
 // inferenceQueries are the named queries of the "inference" metric source.
 var inferenceQueries = []string{"ttft_p95", "ttft_p99", "ttft_request_rate", "queue_depth", "running", "kv_cache_usage", "gen_tokens_per_s",
 	"tpot_p95", "e2e_p95", "prompt_tokens_per_s", "cache_hit_rate", "prefill_queue", "decode_queue", "gpu_count",
-	"tokens_per_gpu_second", "hourly_cost_usd", "ingress_effective_rps", "ingress_satisfied_rps", "ingress_satisfied_ratio"}
+	"tokens_per_gpu_second", "hourly_cost_usd", "stream_break_rate", "stream_break_ratio",
+	"ingress_effective_rps", "ingress_satisfied_rps", "ingress_satisfied_ratio"}
 
 func (s InferenceService) expr(query string) (string, error) {
 	if e, ok, err := s.exprIngress(query); ok || err != nil {
@@ -251,13 +261,16 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 		caps = append(caps, &gpuCap{cfg: g, p: p, lastUUID: map[string]string{}, lastMIG: map[string]string{}})
 	}
 	if len(cfg.Inference) > 0 {
-		inf := &inference{p: p, every: cfg.InferenceEvery.D(), group: group, byRef: map[string]InferenceService{}}
+		inf := &inference{p: p, every: cfg.InferenceEvery.D(), group: group, parallel: cfg.ParallelIncident, byRef: map[string]InferenceService{}}
 		if cfg.InferenceEvery == 0 {
 			inf.every = 30 * time.Second
 		}
 		inf.pools = make(map[string]string)
 		for _, configured := range cfg.Inference {
 			s := configured.clone()
+			if s.ParallelIncident != nil && *s.ParallelIncident != cfg.ParallelIncident {
+				return nil, fmt.Errorf("ai_infra: %s: service parallel_incident conflicts with ai_infra.parallel_incident", s.Ref)
+			}
 			ref, err := cpkit.NormalizeRef(s.Ref)
 			if err != nil {
 				return nil, fmt.Errorf("ai_infra: inference ref %q: %w", s.Ref, err)
@@ -600,12 +613,13 @@ type inference struct {
 	trace  *traceSource
 	routes *traffic
 	capability.Base
-	p     promAPI
-	every time.Duration
-	group string
-	byRef map[string]InferenceService
-	pools map[string]string
-	order []string
+	p        promAPI
+	every    time.Duration
+	group    string
+	parallel bool
+	byRef    map[string]InferenceService
+	pools    map[string]string
+	order    []string
 	// k is the Kubernetes client the serving.scale_* actions use (nil:
 	// the actions are not registered).
 	k *kube
@@ -626,10 +640,29 @@ func (i *inference) RegisterWorld(r capability.WorldRegistry) error {
 }
 
 func (i *inference) RegisterEvents(r capability.EventRegistry) error {
-	return r.AddRule(eventing.Rule{Name: "inference-ttft", Group: i.group, Lookback: cpkit.Duration(time.Hour),
-		Match: eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.ttft_breach"}},
-		Key:   "subject", WorkKind: "incident", Template: "inference-latency", Window: cpkit.Duration(time.Hour),
-		Title: "TTFT p95 above SLO on ${subject}", Intent: "restore time-to-first-token within SLO"})
+	tpl := "inference-latency"
+	if i.parallel {
+		tpl = "inference-incident"
+	}
+	for _, rule := range []eventing.Rule{
+		{Name: "inference-ttft", Group: i.group, Lookback: cpkit.Duration(time.Hour),
+			Match: eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.ttft_breach"}},
+			Key:   "subject", WorkKind: "incident", Template: tpl, Window: cpkit.Duration(time.Hour),
+			Title: "TTFT p95 above SLO on ${subject}", Intent: "restore time-to-first-token within SLO"},
+		{Name: "inference-tpot", Group: i.group, Lookback: cpkit.Duration(time.Hour),
+			Match: eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.tpot_breach"}},
+			Key:   "subject", WorkKind: "incident", Template: tpl, Window: cpkit.Duration(time.Hour),
+			Title: "TPOT p95 above SLO on ${subject}", Intent: "restore time-per-output-token within SLO"},
+		{Name: "inference-stream", Group: i.group, Lookback: cpkit.Duration(time.Hour),
+			Match: eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.stream_break"}},
+			Key:   "subject", WorkKind: "incident", Template: tpl, Window: cpkit.Duration(time.Hour),
+			Title: "Streaming output interrupted on ${subject}", Intent: "restore uninterrupted streaming completion within SLO"},
+	} {
+		if err := r.AddRule(rule); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (i *inference) service(ref string) (InferenceService, error) {
@@ -660,12 +693,13 @@ type snapshot struct {
 	KVCache   *float64 `json:"kv_cache_usage,omitempty"`
 	GenTokens *float64 `json:"gen_tokens_per_s,omitempty"`
 	// The fields below are read when the service configures them.
-	TPOTp95      *float64 `json:"tpot_p95_seconds,omitempty"`
-	E2Ep95       *float64 `json:"e2e_p95_seconds,omitempty"`
-	PromptTokens *float64 `json:"prompt_tokens_per_s,omitempty"`
-	CacheHitRate *float64 `json:"cache_hit_rate,omitempty"`
-	PrefillQueue *float64 `json:"prefill_queue,omitempty"`
-	DecodeQueue  *float64 `json:"decode_queue,omitempty"`
+	TPOTp95          *float64 `json:"tpot_p95_seconds,omitempty"`
+	E2Ep95           *float64 `json:"e2e_p95_seconds,omitempty"`
+	PromptTokens     *float64 `json:"prompt_tokens_per_s,omitempty"`
+	CacheHitRate     *float64 `json:"cache_hit_rate,omitempty"`
+	PrefillQueue     *float64 `json:"prefill_queue,omitempty"`
+	DecodeQueue      *float64 `json:"decode_queue,omitempty"`
+	StreamBreakRatio *float64 `json:"stream_break_ratio,omitempty"`
 }
 
 func (i *inference) snapshot(ctx context.Context, s InferenceService) (snapshot, error) {
@@ -717,24 +751,61 @@ func (i *inference) collect(ctx context.Context, now time.Time) (capability.Obse
 		add("cache_hit_rate", snap.CacheHitRate)
 		add("prefill_queue", snap.PrefillQueue)
 		add("decode_queue", snap.DecodeQueue)
+		add("stream_break_ratio", snap.StreamBreakRatio)
 		o.Facts = append(o.Facts, world.Fact{SubjectRef: ref, Predicate: "serving_engine", Value: s.Engine, TrustTier: t3})
-		if snap.TTFTp95 == nil {
-			continue
+		bucket := now.UTC().Truncate(10 * time.Minute).Format("200601021504")
+		ttftBreached := false
+		if snap.TTFTp95 != nil {
+			state := "ok"
+			if *snap.TTFTp95 > s.TTFTSLO {
+				state = "breach"
+				ttftBreached = true
+				d := diagnose(s, snap, nil)
+				payload, _ := json.Marshal(map[string]any{"snapshot": snap, "slo_seconds": s.TTFTSLO, "diagnosis": d})
+				o.Events = append(o.Events, eventing.Envelope{ID: "ttft:" + ref + ":" + bucket, Source: "inference",
+					Type: "inference.ttft_breach", SubjectRef: ref, DedupKey: "ttft:" + ref + ":" + bucket, OccurredAt: now,
+					ObservedAt: now, Confidence: 0.9, Labels: map[string]string{"engine": s.Engine,
+						"ttft_p95": fmtF(*snap.TTFTp95), "slo": fmtF(s.TTFTSLO), "cause": d.Cause}, Payload: payload})
+			}
+			o.Facts = append(o.Facts, world.Fact{SubjectRef: ref, Predicate: "ttft_slo", Value: state, TrustTier: t3})
 		}
-		state := "ok"
-		if *snap.TTFTp95 > s.TTFTSLO {
-			state = "breach"
-			// One event per service per 10 minutes while breaching; the
-			// rule window keeps them in one Work.
-			bucket := now.UTC().Truncate(10 * time.Minute).Format("200601021504")
-			d := diagnose(s, snap, nil)
-			payload, _ := json.Marshal(map[string]any{"snapshot": snap, "slo_seconds": s.TTFTSLO, "diagnosis": d})
-			o.Events = append(o.Events, eventing.Envelope{ID: "ttft:" + ref + ":" + bucket, Source: "inference",
-				Type: "inference.ttft_breach", SubjectRef: ref, DedupKey: "ttft:" + ref + ":" + bucket, OccurredAt: now,
-				ObservedAt: now, Confidence: 0.9, Labels: map[string]string{"engine": s.Engine,
-					"ttft_p95": fmtF(*snap.TTFTp95), "slo": fmtF(s.TTFTSLO), "cause": d.Cause}, Payload: payload})
+		// Independent TPOT degradation trigger when TTFT has not already fired.
+		if s.TPOTSLO > 0 && snap.TPOTp95 != nil {
+			tpotState := "ok"
+			if *snap.TPOTp95 > s.TPOTSLO {
+				tpotState = "breach"
+				if !ttftBreached {
+					d := diagnose(s, snap, nil)
+					payload, _ := json.Marshal(map[string]any{"snapshot": snap, "tpot_slo_seconds": s.TPOTSLO, "diagnosis": d})
+					o.Events = append(o.Events, eventing.Envelope{ID: "tpot:" + ref + ":" + bucket, Source: "inference",
+						Type: "inference.tpot_breach", SubjectRef: ref, DedupKey: "tpot:" + ref + ":" + bucket, OccurredAt: now,
+						ObservedAt: now, Confidence: 0.9, Labels: map[string]string{"engine": s.Engine,
+							"tpot_p95": fmtF(*snap.TPOTp95), "slo": fmtF(s.TPOTSLO), "cause": d.Cause}, Payload: payload})
+				}
+			}
+			o.Facts = append(o.Facts, world.Fact{SubjectRef: ref, Predicate: "tpot_slo", Value: tpotState, TrustTier: t3})
 		}
-		o.Facts = append(o.Facts, world.Fact{SubjectRef: ref, Predicate: "ttft_slo", Value: state, TrustTier: t3})
+		// Independent streaming interruption trigger.
+		if s.StreamBreakSLO > 0 && snap.StreamBreakRatio != nil {
+			streamState := "ok"
+			if *snap.StreamBreakRatio > s.StreamBreakSLO {
+				streamState = "breach"
+				d := Diagnosis{
+					Cause:     "stream_interruption",
+					Evidence:  []string{fmt.Sprintf("stream break ratio %.4f (SLO %.4f)", *snap.StreamBreakRatio, s.StreamBreakSLO)},
+					Suggested: "check decode backpressure, worker OOM/restarts and gateway idle timeouts",
+				}
+				if s.Decode != nil {
+					d.Suggested = "serving.scale_decode on " + s.Decode.Ref + " or check worker restarts / gateway timeouts"
+				}
+				payload, _ := json.Marshal(map[string]any{"snapshot": snap, "stream_break_slo_ratio": s.StreamBreakSLO, "diagnosis": d})
+				o.Events = append(o.Events, eventing.Envelope{ID: "stream:" + ref + ":" + bucket, Source: "inference",
+					Type: "inference.stream_break", SubjectRef: ref, DedupKey: "stream:" + ref + ":" + bucket, OccurredAt: now,
+					ObservedAt: now, Confidence: 0.9, Labels: map[string]string{"engine": s.Engine,
+						"stream_break_ratio": fmtF(*snap.StreamBreakRatio), "slo": fmtF(s.StreamBreakSLO), "cause": d.Cause}, Payload: payload})
+			}
+			o.Facts = append(o.Facts, world.Fact{SubjectRef: ref, Predicate: "stream_break_slo", Value: streamState, TrustTier: t3})
+		}
 	}
 	return o, firstErr
 }

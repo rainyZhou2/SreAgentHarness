@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -228,8 +229,9 @@ func (d *driver) spawnChild(ctx context.Context, stage work.Stage, c work.ChildS
 		return work.Work{}, err
 	}
 	intent := cpkit.Truncate(work.Render(firstNonEmpty(c.Intent, "${goal.intent}"), w, nil), work.MaxIntent)
+	subjectRefs := slices.Clone(w.Goal.SubjectRefs)
 	goal := work.GoalSpec{Intent: intent, Description: cpkit.Truncate(work.Render(c.Description, w, nil), work.MaxDescription),
-		Constraints: c.Constraints, Labels: map[string]string{"parent_work": w.ID, "child_key": c.Key}}
+		SubjectRefs: subjectRefs, Constraints: c.Constraints, Labels: map[string]string{"parent_work": w.ID, "child_key": c.Key}}
 	goal.Success, err = c.InheritedSuccess(w.Goal)
 	if err != nil {
 		return work.Work{}, err
@@ -239,10 +241,31 @@ func (d *driver) spawnChild(ctx context.Context, stage work.Stage, c work.ChildS
 		return work.Work{}, err
 	}
 	title := cpkit.Truncate(work.Render(firstNonEmpty(c.Title, c.Key+": ${title}"), w, nil), work.MaxTitle)
-	n := work.NewChild{ParentID: w.ID, ParentGeneration: w.Generation, Key: c.Key, Work: work.NewWork{TenantID: w.TenantID, Kind: kind, Title: title, Goal: goal,
+	subjects := []work.SubjectLink{{Kind: "parent_work", ID: w.ID}}
+	for _, ref := range subjectRefs {
+		subjects = append(subjects, work.SubjectLink{Kind: "subject", ID: ref})
+	}
+	nw := work.NewWork{TenantID: w.TenantID, Kind: kind, Title: title, Goal: goal,
 		Template: tpl, Queue: c.Queue, ActorType: "system", ActorID: "work:" + w.ID, Now: d.o.now(),
 		IdempotencyKey: fmt.Sprintf("child:%s:g%d:%s:%s", w.ID, w.Generation, stage.ID, c.Key),
-		Subjects:       []work.SubjectLink{{Kind: "parent_work", ID: w.ID}}}}
+		Subjects:       subjects}
+	if d.o.EventGoals != nil && len(nw.Goal.SubjectRefs) > 0 {
+		for _, subj := range nw.Goal.SubjectRefs {
+			key := work.EventGoalKey{TenantID: w.TenantID, TemplateID: tpl.ID, Subject: subj}
+			if binding, ok := d.o.EventGoals[key]; ok {
+				prevSuccess, prevShadow := nw.Goal.Success, nw.Goal.Shadow
+				if err := nw.BindEventGoal(binding); err != nil {
+					return work.Work{}, err
+				}
+				// Preserve explicit child InheritSuccess=false (e.g. read-only RCA).
+				if !c.InheritSuccess {
+					nw.Goal.Success, nw.Goal.Shadow = prevSuccess, prevShadow
+				}
+				break
+			}
+		}
+	}
+	n := work.NewChild{ParentID: w.ID, ParentGeneration: w.Generation, Key: c.Key, Work: nw}
 	for _, a := range c.After {
 		if up, ok := ids[a]; ok {
 			n.DependsOn = append(n.DependsOn, work.Dependency{ParentWorkID: up, Kind: c.AfterKind, Required: true})

@@ -21,8 +21,9 @@ func InferenceContinuousTemplate() work.Template {
 	t.ID, t.RepeatFrom = "inference-continuous", "observe"
 	t.Limits = work.Limits{MaxRuns: 200, MaxActions: 50, MaxReplans: 20, MaxDuration: cpkit.Duration(30 * 24 * time.Hour)}
 	t.Stages = append([]work.Stage{{ID: "observe", Type: work.StageWait, Phase: "detect",
-		Wait: &continuous.Spec{Mode: continuous.OnEvent, Purpose: "inference TTFT anomaly",
-			Predicate: &eventing.Predicate{Sources: []string{"inference"}, EventTypes: []string{"inference.ttft_breach"}}}}}, t.Stages...)
+		Wait: &continuous.Spec{Mode: continuous.OnEvent, Purpose: "inference serving anomaly",
+			Predicate: &eventing.Predicate{Sources: []string{"inference"},
+				EventTypes: []string{"inference.ttft_breach", "inference.tpot_breach", "inference.stream_break"}}}}}, t.Stages...)
 	return t
 }
 
@@ -93,19 +94,44 @@ func InferenceIncidentTemplates() []work.Template {
 }
 
 func (i *inference) EventGoals() []work.EventGoal {
-	goals := make([]work.EventGoal, 0, len(i.order))
+	goals := make([]work.EventGoal, 0, len(i.order)*3)
 	for _, ref := range i.order {
 		s := i.byRef[ref]
 		primary, shadow := recoveryGoals(s)
-		goal := work.EventGoal{Key: work.EventGoalKey{TemplateID: "inference-latency", Subject: ref},
-			Success: primary, Shadow: shadow, StageID: "mitigate", Targets: map[string]string{}}
+		targets := map[string]string{}
 		if s.Prefill != nil {
-			goal.Targets["serving.scale_prefill"] = s.Prefill.Ref
+			targets["serving.scale_prefill"] = s.Prefill.Ref
 		}
 		if s.Decode != nil {
-			goal.Targets["serving.scale_decode"] = s.Decode.Ref
+			targets["serving.scale_decode"] = s.Decode.Ref
 		}
-		goals = append(goals, goal)
+		for _, tplID := range []string{"inference-latency", "inference-mitigation"} {
+			tmap := make(map[string]string, len(targets))
+			for k, v := range targets {
+				tmap[k] = v
+			}
+			goals = append(goals, work.EventGoal{
+				Key:     work.EventGoalKey{TemplateID: tplID, Subject: ref},
+				Success: primary,
+				Shadow:  shadow,
+				StageID: "mitigate",
+				Targets: tmap,
+			})
+		}
+		// Parallel parent template binds machine success and shadow specs plus
+		// pool subjects so its mitigation child stays within the parent's scope.
+		var poolSubjects []string
+		for _, poolRef := range []string{targets["serving.scale_prefill"], targets["serving.scale_decode"]} {
+			if poolRef != "" {
+				poolSubjects = append(poolSubjects, poolRef)
+			}
+		}
+		goals = append(goals, work.EventGoal{
+			Key:      work.EventGoalKey{TemplateID: "inference-incident", Subject: ref},
+			Success:  primary,
+			Shadow:   shadow,
+			Subjects: poolSubjects,
+		})
 	}
 	return goals
 }

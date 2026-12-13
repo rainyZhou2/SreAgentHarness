@@ -15,8 +15,10 @@
 1. 先停止旧版本的分池和切流派发，核对未结预留，应用 0047 迁移，再统一升级派发实例。多副本需使用同一个 PostgreSQL 控制库。旧版本不会参与新增容量锁。
 2. Kubernetes 只读身份需要 get 指定 Deployment 和 kube-system Namespace，list 全集群 Nodes 和 Pods，以及 list 目标命名空间的 autoscaling/v2 HPA。查询历史版本还需要 list ReplicaSets。切流预检需要 get 对应 VirtualService。仅向执行身份授予受管对象所需的 patch Deployment 或 update VirtualService 权限。
 3. 确认副本控制权已移交，Deployment 注解为 `sre-harness.io/replica-owner=sre-harness`。HPA、外部 scale 管理器、未收敛的发布和不匹配的回执会阻止变更。发生漂移时先核对动作与集群审计，确认当前期望副本及唯一控制者后再由维护人员处理旧回执。
-4. Pod 模板使用 `nvidia.com/gpu` 或具体 `nvidia.com/mig-*` 资源，数量与 `gpus_per_replica` 一致。通过 nodeSelector 的 `sre-harness.io/pool` 和 `nvidia.com/gpu.product` 划分资源池与型号，缺省维度使用通配范围。DCGM 数据源应限定在该 Kubernetes 集群，闲置设备要求 pod 标签为空，MIG 数据需要 GPU_I_PROFILE。拒绝过期或不完整的读数。
+4. Pod 模板使用 `nvidia.com/gpu` 或具体 `nvidia.com/mig-*` 资源，数量与 `gpus_per_replica` 一致。通过 nodeSelector 的 `sre-harness.io/pool` 和 `nvidia.com/gpu.product` 划分资源池与型号，缺省维度使用通配范围。DCGM 数据源应限定在该 Kubernetes 集群，闲置设备要求 pod 标签为空，MIG 数据需要 GPU_I_PROFILE。预检按节点交集计算 `floor(min(调度余量, 同节点 DCGM 空闲设备量) / 单副本卡数)` 并拒绝跨节点错配、过期或不完整的读数。
 5. 在 prefill 或 decode 下设置 `max_pending_gpus` 限制租户在该范围内未结的 GPU 数。设置 `cooldown` 控制连续扩缩容间隔，默认 2 分钟。相同范围应使用一致的额度。控制库按节点记录预留，实际绑定由 Kubernetes 决定。其他调度器、调度插件、存储拓扑和外部写入仍可能改变结果。
+6. 如需并行启用止损与只读根因调查，在 `ai_infra` 中设置 `"parallel_incident": true`。配置 `tpot_slo_seconds` 或 `stream_break_slo_ratio`（需同时指定 `metrics.stream_breaks`）后，系统会在首 Token 正常但流式输出劣化或中断时触发独立事故事件并纳入恢复目标。配置 `ingress` 段可启用网关有效请求分母的达标率验收（默认 `"mode": "shadow"` 对照旧判定，`"enforce"` 升为主判定并支持分层 `strata`）。
+7. 可选启用 `kubesentinel` 段将指定 Deployment 的扩容委托给独立的 KubeSentinel Operator（创建带确定性名称、幂等键与请求摘要的 `ActionRequest`，并在 `wait_timeout` 内核验真实写入回执）。已委托目标自动关闭 Harness 直连 `deployment.scale`，超时或断联仅进入 `EFFECT_UNKNOWN` 只读对账或转人工，绝不切换回直写。
 
 ## 诊断与恢复
 
@@ -77,7 +79,7 @@
 
 ## 事故复核与推荐
 
-1. Viewer 读取 `GET /api/works/{id}/experience`。使用根任务 ID，最多覆盖 32 个任务。响应包含假设和引用、动作、指标窗口、成本和恢复结果。仅当单个动作确认生效、没有未决效果、同一目标的观测窗口分居执行时刻两侧时，才给出执行后减执行前的差值。差值描述观测变化。工具产物最多读取 16 个 Run、返回 64 条观测，校验失败或达到截断条件时检查 `observations_partial`。
+1. Viewer 读取 `GET /api/works/{id}/experience`。使用根任务 ID，最多覆盖 32 个任务。响应包含假设和引用、动作、指标窗口、成本、恢复结果以及四维分离的 `attribution`（分别报告变更是否生效、用户是否恢复、基于实际就绪时刻 `ready_since` 的动作贡献判定、以及根因裁决）。仅当单个动作确认生效、没有未决效果、同一目标的观测窗口分居执行时刻两侧时，才给出执行后减执行前的差值。新副本就绪晚于用户指标恢复时，先前好转不计为扩容贡献。工具产物最多读取 16 个 Run、返回 64 条观测，校验失败或达到截断条件时检查 `observations_partial`。
 2. Approver 通过 `POST /api/works/{id}/experience/review` 提交复核。复制最新 `fingerprint`，将 `review_seq` 填入 `expected_review_seq`，首次填 0。提供该根任务中有效、未被替代且来源非 Run 的 `evidence_id`。根因复核不能复用原假设引用的证据。相同身份重试相同请求返回原序号，并发冲突返回 409，需重新读取后复核。多个实例共用控制库中的事件账本。证据快照改变后 `review_stale` 为真，旧复核退出统计。
 3. 每次提交完整复核内容，未知字段留空。可提供 `root_cause_key`（按 evidence.HypothesisKey 规范化根因陈述后的 SHA-256 前 24 位十六进制）、`autonomous`、`unsafe_action_ids` 和 `gpu`。空数组表示已核查全部已生效动作且无不安全动作，缺省表示未核查。GPU 成本用同一窗口的 `baseline_usd_micros`、`actual_usd_micros` 和 `window_seconds`，基线与实测金额以微美元计。
 4. Viewer 读取 `GET /api/incident-metrics`。默认按同租户的全部可见事故聚合，可指定 `kind=ai_infra`、`subject` 和 RFC 3339 格式的创建时间下界 `from`。`scope=all` 在只读事务中遍历历史记录，PostgreSQL 采用可重复读，SQLite 使用同一读快照。15 秒超时会终止查询，历史库较大时可缩小时间范围。每组最多展示最近 100 个事故 ID，计数仍覆盖所选范围。传入 `scope=page`、`limit` 或分页游标时保留分页模式，每页最多 50 个根任务。全量模式不能与游标混用。
