@@ -47,17 +47,18 @@ type Metrics struct {
 	planExcluded   obs.Counter
 
 	// Scheduling, dispatch, reconciliation and correlation (design §6, §7.6, §10, §11).
-	reapedHolds   obs.Counter
-	shedWorks     obs.Counter
-	queuedLong    obs.Counter
-	dispatches    obs.Counter
-	reconcile     obs.Histogram
-	approvalLag   obs.Histogram
-	runWakes      obs.Counter
-	graphEvents   obs.Counter
-	findings      obs.Counter
-	sourceStale   obs.Counter
-	decisionKinds obs.Counter
+	reapedHolds    obs.Counter
+	shedWorks      obs.Counter
+	queuedLong     obs.Counter
+	dispatches     obs.Counter
+	reconcile      obs.Histogram
+	approvalLag    obs.Histogram
+	runWakes       obs.Counter
+	graphEvents    obs.Counter
+	findings       obs.Counter
+	sourceStale    obs.Counter
+	decisionKinds  obs.Counter
+	shadowOutcomes obs.Counter
 }
 
 var (
@@ -81,9 +82,11 @@ func NewMetrics(reg *obs.Registry, store *cpsql.Store) *Metrics {
 		stages:      reg.Counter("harness_work_stage_total", "Work stage lifecycle events.", "type", "result"),
 		actions:     reg.Counter("harness_action_state_total", "Work action state changes observed.", "state"),
 		outcomes:    reg.Counter("harness_outcome_evaluations_total", "Outcome evaluations by verdict.", "verdict"),
-		events:      reg.Counter("harness_event_ingested_total", "Ingested events by decision.", "decision"),
-		watches:     reg.Counter("harness_watch_fired_total", "Watch firings by kind.", "kind"),
-		inboxPurge:  reg.Counter("harness_event_inbox_purged_total", "Inbox retention: payloads stripped and rows deleted.", "op"),
+		shadowOutcomes: reg.Counter("harness_outcome_shadow_comparisons_total",
+			"Shadow outcome comparisons by authoritative and shadow verdict.", "primary", "shadow"),
+		events:     reg.Counter("harness_event_ingested_total", "Ingested events by decision.", "decision"),
+		watches:    reg.Counter("harness_watch_fired_total", "Watch firings by kind.", "kind"),
+		inboxPurge: reg.Counter("harness_event_inbox_purged_total", "Inbox retention: payloads stripped and rows deleted.", "op"),
 
 		workAge: reg.Histogram("harness_work_age_seconds", "Time from Work creation to its terminal status.",
 			ageBuckets, "kind", "status"),
@@ -252,6 +255,12 @@ func (m *Metrics) action(state string) {
 func (m *Metrics) outcome(verdict string) {
 	if m != nil {
 		m.outcomes.Inc(verdict)
+	}
+}
+
+func (m *Metrics) shadowOutcome(primary, shadow string) {
+	if m != nil {
+		m.shadowOutcomes.Inc(primary, shadow)
 	}
 }
 

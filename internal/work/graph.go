@@ -149,6 +149,19 @@ type ChildSpec struct {
 	Queue    Queue `json:"queue,omitempty"`
 }
 
+// InheritedShadow returns an independent copy of the parent's shadow spec
+// when the child opts into InheritSuccess and the parent defines one.
+func (c ChildSpec) InheritedShadow(parent GoalSpec) (*outcome.Spec, error) {
+	if !c.InheritSuccess || parent.Shadow == nil {
+		return nil, nil
+	}
+	spec, err := machineSuccess(parent.Shadow)
+	if err != nil {
+		return nil, invalidf("child %s shadow: %v", c.Key, err)
+	}
+	return spec, nil
+}
+
 // InheritedSuccess returns an independent copy, so normalizing a child cannot
 // mutate its parent's goal. Children opt in explicitly (for example mitigation,
 // but not RCA). Validate both when admitting the parent and when spawning.

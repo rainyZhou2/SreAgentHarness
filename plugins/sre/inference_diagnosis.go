@@ -90,6 +90,7 @@ func (s InferenceService) clone() InferenceService {
 		c := *s.Cost
 		s.Cost = &c
 	}
+	s.Ingress = s.Ingress.clone()
 	return s
 }
 

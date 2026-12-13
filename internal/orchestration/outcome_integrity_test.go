@@ -7,6 +7,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
+	"go-sre-harness/internal/world"
 )
 
 func TestCopiedOutcomePreservesObservationTime(t *testing.T) {
@@ -92,5 +93,52 @@ func TestLastStageCannotBypassMachineGoal(t *testing.T) {
 				t.Fatalf("no final goal evaluation: %+v", outs)
 			}
 		})
+	}
+}
+
+func TestShadowOutcomeRecordsComparisonWithoutAlteringVerdict(t *testing.T) {
+	h := newHarness(t, domain.RiskR1)
+	cat, err := NewCatalog([]work.Template{{ID: "verify-only", Kind: work.KindIncident, Stages: []work.Stage{{ID: "verify", Type: work.StageVerify}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.svc.Catalog = cat
+	subject := "deployment://prod/api"
+	primary := &outcome.Spec{AllOf: []outcome.Objective{{ID: "backend_ready", Kind: outcome.KindState, State: &outcome.StateExpr{Predicate: "backend", Equals: "ok"}}}}
+	shadow := &outcome.Spec{AllOf: []outcome.Objective{{ID: "ingress_ready", Kind: outcome.KindState, State: &outcome.StateExpr{Predicate: "ingress", Equals: "ok"}}}}
+
+	now := h.clock.Now()
+	if _, _, err := h.world.Store.AssertFact(h.ctx, world.Fact{
+		TenantID: "t1", SubjectRef: subject, Predicate: "backend", Value: "ok",
+		Source: "test", TrustTier: world.TrustFirstParty, ValidFrom: now, ObservedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.world.Store.AssertFact(h.ctx, world.Fact{
+		TenantID: "t1", SubjectRef: subject, Predicate: "ingress", Value: "shedding",
+		Source: "test", TrustTier: world.TrustFirstParty, ValidFrom: now, ObservedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	w, _, err := h.svc.Create(h.ctx, CreateRequest{
+		TenantID: "t1", Kind: work.KindIncident, Title: "shadow check", TemplateID: "verify-only",
+		IdempotencyKey: "shadow-1", ActorType: "operator", ActorID: "op",
+		Goal: work.GoalSpec{Intent: "recover", SubjectRefs: []string{subject}, Success: primary, Shadow: shadow},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = h.settle(w.ID, work.StatusSucceeded, work.StatusBlocked, work.StatusFailed)
+	if w.Status != work.StatusSucceeded {
+		t.Fatalf("shadow failure must not block authoritative verdict: status=%s reason=%s", w.Status, w.Reason)
+	}
+	outs, err := h.store.ListOutcomes(h.ctx, "t1", w.ID, 10)
+	if err != nil || len(outs) == 0 {
+		t.Fatalf("outcomes: %v %v", outs, err)
+	}
+	latest := outs[0]
+	if latest.Verdict != outcome.Satisfied || latest.Shadow == nil || latest.Shadow.Verdict != outcome.NotSatisfied {
+		t.Fatalf("expected primary SATISFIED with shadow NOT_SATISFIED, got primary=%s shadow=%+v", latest.Verdict, latest.Shadow)
 	}
 }

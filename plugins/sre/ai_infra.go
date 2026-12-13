@@ -75,8 +75,9 @@ type InferenceService struct {
 	Prefill *ServingPool `json:"prefill,omitempty"`
 	Decode  *ServingPool `json:"decode,omitempty"`
 	// GPUsPerReplica and Cost feed the cost guard and the cost queries.
-	GPUsPerReplica int        `json:"gpus_per_replica,omitempty"`
-	Cost           *CostModel `json:"cost,omitempty"`
+	GPUsPerReplica int            `json:"gpus_per_replica,omitempty"`
+	Cost           *CostModel     `json:"cost,omitempty"`
+	Ingress        *IngressConfig `json:"ingress,omitempty"`
 }
 
 // TrainingConfig configures training-job collection.
@@ -106,9 +107,12 @@ var engines = map[string]engineMetrics{
 // inferenceQueries are the named queries of the "inference" metric source.
 var inferenceQueries = []string{"ttft_p95", "ttft_p99", "ttft_request_rate", "queue_depth", "running", "kv_cache_usage", "gen_tokens_per_s",
 	"tpot_p95", "e2e_p95", "prompt_tokens_per_s", "cache_hit_rate", "prefill_queue", "decode_queue", "gpu_count",
-	"tokens_per_gpu_second", "hourly_cost_usd"}
+	"tokens_per_gpu_second", "hourly_cost_usd", "ingress_effective_rps", "ingress_satisfied_rps", "ingress_satisfied_ratio"}
 
 func (s InferenceService) expr(query string) (string, error) {
+	if e, ok, err := s.exprIngress(query); ok || err != nil {
+		return e, err
+	}
 	if e, ok, err := s.exprDiagnosis(query); ok || err != nil {
 		return e, err
 	}
@@ -272,6 +276,9 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 				s.QueueLimit = 16
 			}
 			if err := s.validateDiagnosis(); err != nil {
+				return nil, fmt.Errorf("ai_infra: %s: %w", ref, err)
+			}
+			if err := s.validateIngress(); err != nil {
 				return nil, fmt.Errorf("ai_infra: %s: %w", ref, err)
 			}
 			if _, dup := inf.byRef[ref]; dup {

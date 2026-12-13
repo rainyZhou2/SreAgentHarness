@@ -103,10 +103,15 @@ const (
 
 // GoalSpec is the immutable goal of a Work generation.
 type GoalSpec struct {
-	Intent      string            `json:"intent"`
-	Description string            `json:"description,omitempty"`
-	SubjectRefs []string          `json:"subject_refs"`
-	Success     *outcome.Spec     `json:"success,omitempty"`
+	Intent      string        `json:"intent"`
+	Description string        `json:"description,omitempty"`
+	SubjectRefs []string      `json:"subject_refs"`
+	Success     *outcome.Spec `json:"success,omitempty"`
+	// Shadow is an optional evaluation evaluated alongside Success during
+	// verify stages for shadow comparison (e.g. comparing ingress-level
+	// request acceptance against legacy backend-only recovery). It does not
+	// alter the authoritative verdict, status transitions or stabilization.
+	Shadow      *outcome.Spec     `json:"shadow,omitempty"`
 	SuccessRef  string            `json:"success_ref,omitempty"`
 	Constraints Constraints       `json:"constraints"`
 	Deadline    *time.Time        `json:"deadline,omitempty"`
@@ -148,6 +153,11 @@ func (g *GoalSpec) Normalize() error {
 	if g.Success != nil {
 		if err := g.Success.Normalize(); err != nil {
 			return invalidf("goal.success: %v", err)
+		}
+	}
+	if g.Shadow != nil {
+		if err := g.Shadow.Normalize(); err != nil {
+			return invalidf("goal.shadow: %v", err)
 		}
 	}
 	switch g.Constraints.ProductionWrites {
