@@ -1140,9 +1140,13 @@ func (rt *Runtime) inspectEffect(ctx context.Context, rec *Record, now time.Time
 		case ierr == nil && ir.Applied != nil && ir.Ready != nil && !*ir.Ready:
 			verdict, reason = outcome.Inconclusive, "provider has not confirmed convergence"
 			rec.Inspect = &ir
+			rec.ReadySince = nil
 		case ierr == nil && ir.Applied != nil:
 			verdict, reason = outcome.Satisfied, "inspect confirmed the effect"
 			rec.Inspect = &ir
+			if ir.Ready != nil && *ir.Ready && rec.ReadySince == nil {
+				rec.ReadySince = &now
+			}
 		}
 	}
 	return &outcome.Evaluation{Verdict: verdict, RawVerdict: verdict, EvaluatedAt: now, Reasons: []string{reason}}

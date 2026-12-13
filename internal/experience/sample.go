@@ -99,6 +99,7 @@ type Detail struct {
 	Sample
 	references          *evidence.ReferenceResolver
 	Effects             []Effect      `json:"effects,omitempty"`
+	Attribution         *Attribution  `json:"attribution,omitempty"`
 	Observations        []Observation `json:"observations,omitempty"`
 	ObservationsPartial bool          `json:"observations_partial"`
 }
@@ -173,6 +174,11 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 		}
 		parts = append(parts, child)
 	}
+	meta := attributionMeta{
+		readySince:    map[string]time.Time{},
+		dispatchClass: map[string]string{},
+		objectiveOps:  map[string]string{},
+	}
 	var runIDs []string
 	for _, part := range parts {
 		d.Scope = append(d.Scope, part.Goal.SubjectRefs...)
@@ -180,7 +186,7 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 			d.Incomplete = true
 		}
 		d.CostMicros += part.CostMicros
-		if err := src.collect(ctx, &d, part, at); err != nil {
+		if err := src.collect(ctx, &d, part, at, &meta); err != nil {
 			return d, err
 		}
 		if details {
@@ -228,6 +234,10 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 			d.ReviewStale = true
 		}
 	}
+	if details {
+		attr := d.buildAttribution(w, meta)
+		d.Attribution = &attr
+	}
 	for j, id := range runIDs {
 		if src.Observations == nil || j >= 16 || len(d.Observations) >= 64 {
 			d.ObservationsPartial = true
@@ -260,7 +270,7 @@ func compareAction(a, b Change) int {
 	return strings.Compare(a.ID, b.ID)
 }
 
-func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.Time) error {
+func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.Time, meta *attributionMeta) error {
 	l, t, id := src.Ledger, w.TenantID, w.ID
 	evals, err := l.ListOutcomes(ctx, t, id, 500)
 	if err != nil {
@@ -279,11 +289,29 @@ func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.T
 		d.RecoverySeconds = recovery(w, evals)
 	}
 	if w.Goal.Success != nil {
+		for _, o := range append(slices.Clone(w.Goal.Success.AllOf), w.Goal.Success.AnyOf...) {
+			if o.Metric != nil && meta.objectiveOps[o.ID] == "" {
+				meta.objectiveOps[o.ID] = o.Metric.Operator
+			}
+		}
 		hash := w.Goal.Success.Hash()
 		for i := len(evals) - 1; i >= 0; i-- {
 			v := evals[i]
 			if v.Generation != w.Generation || v.SpecHash != hash || v.WorkID != id || v.TenantID != t || v.ValidateSpec(*w.Goal.Success) != nil {
 				continue
+			}
+			if id == d.WorkID {
+				cp := v
+				meta.latestOutcome = &cp
+				if v.RawVerdict == outcome.Satisfied {
+					since := v.EvaluatedAt
+					if v.SatisfiedSince != nil && !v.SatisfiedSince.IsZero() {
+						since = *v.SatisfiedSince
+					}
+					if meta.rawSatisfiedAt == nil || since.Before(*meta.rawSatisfiedAt) {
+						meta.rawSatisfiedAt = &since
+					}
+				}
 			}
 			for _, o := range v.Objectives {
 				if o.Value != nil {
@@ -312,6 +340,10 @@ func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.T
 			}
 		}
 		d.Actions = append(d.Actions, c)
+		meta.dispatchClass[a.ID] = a.DispatchClass
+		if a.ReadySince != nil && !a.ReadySince.IsZero() {
+			meta.readySince[a.ID] = *a.ReadySince
+		}
 		if a.State == action.StateManualRecovery || a.State == action.StateEffectUnknown || a.State == action.StateDispatched || a.State == action.StateApplied || a.State == action.StateVerifying || a.State == action.StateCompensationPending {
 			d.Unresolved = true
 		}
