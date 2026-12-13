@@ -303,7 +303,15 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 		}
 		if k != nil {
 			inf.k = k.k
-			k.managedScaleTargets = inf.pools
+			if k.managedScaleTargets == nil {
+				k.managedScaleTargets = map[string]string{}
+			}
+			for poolRef, owner := range inf.pools {
+				if prev, exists := k.managedScaleTargets[poolRef]; exists {
+					return nil, fmt.Errorf("ai_infra: pool %s conflicts with scale owner %s", poolRef, prev)
+				}
+				k.managedScaleTargets[poolRef] = owner
+			}
 		}
 		caps = append(caps, inf)
 	}
