@@ -10,9 +10,15 @@
 <p align="center">
   <a href="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml"><img alt="CI · main" src="https://github.com/rainyZhou2/SreAgentHarness/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="go.mod"><img alt="Go 1.26.12" src="https://img.shields.io/badge/Go-1.26.12-007D9C?logo=go&amp;logoColor=white"></a>
+  <a href="docs/distribution.md"><img alt="Docker and Helm" src="https://img.shields.io/badge/Docker-Helm-2368b6?logo=docker&amp;logoColor=white"></a>
   <a href="desktop/README.zh-CN.md"><img alt="Desktop · Wails v2" src="https://img.shields.io/badge/Desktop-Wails%20v2-C53D4E?logo=wails&amp;logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/License-Apache%202.0-166652"></a>
+  <a href="bench/benchmark.md"><img alt="WorkBench" src="bench/workbench.svg"></a>
   <a href="#部署方式"><img alt="Storage · SQLite / PostgreSQL" src="https://img.shields.io/badge/Storage-SQLite%20%2F%20PostgreSQL-4169A1?logo=postgresql&amp;logoColor=white"></a>
-  <a href="deploy/k8s/harness.yaml"><img alt="Deploy · Kubernetes" src="https://img.shields.io/badge/Deploy-Kubernetes-326CE5?logo=kubernetes&amp;logoColor=white"></a>
+  <a href="deploy/helm/sre-agent-harness/"><img alt="Deploy · Kubernetes" src="https://img.shields.io/badge/Deploy-Kubernetes-326CE5?logo=kubernetes&amp;logoColor=white"></a>
   <a href="#事故回放"><img alt="Inference · vLLM / SGLang" src="https://img.shields.io/badge/Inference-vLLM%20%2F%20SGLang-6554C0"></a>
 </p>
 
@@ -46,6 +52,8 @@ BASE_URL= scripts/work/demo.sh
 
 ## 处置流程
 
+![从告警到恢复验证的架构，包含 Work 引擎、审批、下发与共享存储](docs/images/architecture.zh-CN.svg)
+
 **Work** 记录“恢复 checkout 服务可用性”这样的长期目标，等待审批或进程重启后仍可继续。**Run** 记录 Agent 的一次调查或规划。同一个 Work 可以经历多次 Run。
 
 | 阶段 | 系统如何判断 |
@@ -59,6 +67,8 @@ BASE_URL= scripts/work/demo.sh
 [Work 引擎](internal/workengine/)负责协调任务，[SRE 插件](plugins/sre/)对接可观测平台和基础设施。客户端可通过 [HTTP API](docs/reference.zh-CN.md#api) 或 [Go SDK](pkg/workclient/) 接入。
 
 ## 事故回放
+
+[基准报告](bench/benchmark.md) · [多轮模型对比与 GPU 评测](plugins/sre/OPERATIONS.zh-CN.md#多轮模型与-gpu-采样)
 
 **首 Token 延迟升高，就该扩容 Prefill 吗？** 在[用例 008](bench/cases/008_inference_ttft_queue_saturation.json) 中，首 Token 延迟（TTFT）升高，后续每个 Token 的输出耗时（TPOT）仍然达标。WorkBench 在同一段队列积压场景中，分别改变可用 GPU 数量和动作执行结果。
 
@@ -92,6 +102,8 @@ go run ./cmd/harness work-bench compare bench/cases/008_inference_ttft_queue_sat
 
 ## 部署方式
 
+[安装 CLI 与部署 Docker、Helm](docs/distribution.md) · [发布检查](docs/distribution.md#release-checks--发布检查)
+
 | 模式 | 启动命令 | 适用场景 |
 | --- | --- | --- |
 | [桌面端](desktop/README.zh-CN.md) | `desktop/build.sh run` | 桌面应用内置 SQLite，也可连接团队服务端 |
@@ -114,3 +126,5 @@ scripts/inference-acceptance.sh
 ```
 
 另见[自定义运行时](examples/custom-harness/)、[CI 检查](.github/workflows/ci.yml)和[推理服务运维指南](plugins/sre/OPERATIONS.zh-CN.md)。
+
+[贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [路线图](ROADMAP.md) · [变更记录](CHANGELOG.md) · [Apache-2.0](LICENSE)

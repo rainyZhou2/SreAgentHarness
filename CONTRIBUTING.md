@@ -26,6 +26,18 @@ scripts/inference-acceptance.sh
 - Remove credentials, customer identifiers and production payloads from fixtures, logs and screenshots. Keep machine-verifiable expectations in [bench/cases](bench/cases/).
 - 用例、日志和截图须移除密钥、客户标识和生产载荷。回放用例应有可自动验证的预期。
 
+## Documentation and reports / 文档与报告
+
+Run the following checks after staging new documentation. Use a full clone with version tags. To regenerate changed diagrams or results, run `python3 scripts/quality/architecture.py --write` or `scripts/quality/release-gate.sh --update`, then inspect the diff. Do not use updated output to hide a failed compatibility test.
+
+新文件暂存后运行下面的命令。使用含完整历史和版本标签的仓库。更新架构图或报告后检查差异，确认新结果与预期一致。门禁失败时先调查原因。
+
+```sh
+python3 scripts/quality/docs.py
+python3 scripts/quality/architecture.py
+scripts/quality/release-gate.sh
+```
+
 ## Pull requests / 提交评审
 
 Use a short branch and focused commits. Describe the observable change, commands actually run, skipped environments and rollback. Keep both READMEs in sync. Explain any benchmark movement in the PR. Report harassment or unsafe behavior privately to the maintainers. Be specific, constructive and respectful.
