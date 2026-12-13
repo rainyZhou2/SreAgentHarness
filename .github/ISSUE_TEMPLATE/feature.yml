@@ -1,0 +1,24 @@
+name: "Feature request / 功能建议"
+description: "Describe an operational need / 描述运维需求"
+body:
+  - type: markdown
+    attributes:
+      value: "Remove sensitive data. For vulnerabilities use SECURITY.md. 请先脱敏，漏洞请按 SECURITY.md 私下报告。"
+  - type: textarea
+    id: field0
+    attributes:
+      label: "Problem and use case / 问题与场景"
+    validations:
+      required: true
+  - type: textarea
+    id: field1
+    attributes:
+      label: "Proposed behavior and alternatives / 方案与替代做法"
+    validations:
+      required: true
+  - type: textarea
+    id: field2
+    attributes:
+      label: "Acceptance criteria and risks / 验收条件与风险"
+    validations:
+      required: true
