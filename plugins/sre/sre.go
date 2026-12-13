@@ -37,6 +37,7 @@ import (
 // Config selects and configures the adapters. A nil section is disabled.
 type Config struct {
 	ETrace       *ETraceConfig       `json:"etrace,omitempty"`
+	KubeSentinel *KubeSentinelConfig `json:"kubesentinel,omitempty"`
 	Tenant       string              `json:"tenant"`
 	Prometheus   *PrometheusConfig   `json:"prometheus,omitempty"`
 	Alertmanager *AlertmanagerConfig `json:"alertmanager,omitempty"`
@@ -198,6 +199,13 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 		if err := bindTrace(*cfg.ETrace, serving, cfg.Tenant); err != nil {
 			return nil, err
 		}
+	}
+	if cfg.KubeSentinel != nil {
+		ks, err := newKubeSentinel(*cfg.KubeSentinel, k, cfg.Tenant)
+		if err != nil {
+			return nil, err
+		}
+		caps = append(caps, ks)
 	}
 	if routes != nil && len(routes.cfg.Failover) > 0 {
 		if err := routes.bindFailover(serving); err != nil {
