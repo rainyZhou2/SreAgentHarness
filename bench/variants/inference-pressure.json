@@ -1,0 +1,5 @@
+[
+  {"name":"baseline"},
+  {"name":"insufficient-capacity","faults":{"serving.scale_prefill":{"gpu":{"need":8,"free":4}}}},
+  {"name":"uncertain-dispatch","faults":{"serving.scale_prefill":{"outcome":"unknown","inspect":"unknown"}}}
+]

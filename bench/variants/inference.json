@@ -1,0 +1,13 @@
+[
+  {"name":"baseline","model":"recorded","strategy":"prefill"},
+  {
+    "name":"capacity-checked","model":"candidate","strategy":"prefill",
+    "runs":[{"stage":"investigate","duration":"2m","tool_calls":5,"result":{
+      "answer":"High queue depth and normal TPOT support prefill mitigation. Keep the cause unconfirmed while checking the outcome.",
+      "hypotheses":[{"id":"h1","statement":"the prefill pool of llama is saturated","status":"SUSPECTED","supports":["inference://llama/prefill_queue"]}],
+      "loop":{"cost_usd":0.16},
+      "proposed_action":{"action":"serving.scale_prefill","target":"deployment://prod/llama","args":{"replicas":6}}
+    }}],
+    "faults":{"serving.scale_prefill":{"gpu":{"need":4,"free":8}}}
+  }
+]
