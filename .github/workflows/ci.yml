@@ -6,12 +6,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -167,16 +168,25 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: go build -o harness ./cmd/harness
-      - name: benchmark cases
-        run: ./harness work-bench run bench/cases -out bench-results.json
-      - name: release gate (attestation of this build against itself)
+      - name: Regression tests for evidence and negative controls
+        run: python3 -B -m unittest discover -s scripts/quality
+      - name: Compare against stable code, then verify the published scorecard
+        run: scripts/quality/release-gate.sh
+      - name: Publish benchmark summary
+        if: always()
         run: |
-          ./harness validate-config -config deploy/harness.example.yaml -tier local -format json > attestation.json
-          ./harness release-gate -baseline attestation.json -candidate attestation.json
+          if test -f .tmp/release-proof/benchmark.md; then
+            cat .tmp/release-proof/benchmark.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Offline approval and recovery contract
+        run: BASE_URL= scripts/work/demo.sh
       - name: load (SQLite)
         run: ./harness work-bench load -budget bench/load-budget.json -out load-sqlite.json
       - name: load (PostgreSQL)
@@ -190,9 +200,9 @@ jobs:
         with:
           name: bench-results
           path: |
-            bench-results.json
+            .tmp/release-proof/
             load-*.json
-            attestation.json
+          include-hidden-files: true
 
   desktop:
     name: desktop app

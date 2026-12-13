@@ -13,3 +13,23 @@ func TestAttestationReportsWholeReleaseVersion(t *testing.T) {
 		t.Fatalf("empty release_version = %q, want dev", got)
 	}
 }
+
+func TestReleaseGateRejectsMissingProof(t *testing.T) {
+	base := Evaluate(prodInput())
+	for _, modify := range []func(*Attestation){
+		func(a *Attestation) { delete(a.Gates, "audit.sink") },
+		func(a *Attestation) { a.Gates["audit.sink"] = Skip },
+		func(a *Attestation) { a.Tier = "local" },
+		func(a *Attestation) { a.Stage = G2 },
+		func(a *Attestation) { a.Mode = "" },
+	} {
+		cand := Evaluate(prodInput())
+		modify(&cand)
+		if ReleaseGate(base, cand).OK {
+			t.Fatalf("accepted invalid candidate %+v", cand)
+		}
+	}
+	if ReleaseGate(Attestation{}, base).OK {
+		t.Fatal("accepted empty baseline")
+	}
+}
