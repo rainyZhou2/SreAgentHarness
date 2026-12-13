@@ -1306,6 +1306,12 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 		res, err := rt.Execute(ctx, w.TenantID, rec.ID)
 		release()
 		switch {
+		case errors.Is(err, quota.ErrExhausted):
+			wake := now.Add(15 * time.Second)
+			if rec.ExpiresAt.Before(wake) {
+				wake = rec.ExpiresAt
+			}
+			return d.waitFor(st, cpkit.Truncate(err.Error(), 300), &wake), nil
 		case errors.Is(err, action.ErrTargetBusy):
 			wake := now.Add(30 * time.Second)
 			return d.waitFor(st, "target "+rec.TargetRef+" is busy with another action", &wake), nil

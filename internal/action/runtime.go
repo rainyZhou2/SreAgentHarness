@@ -18,6 +18,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/world"
@@ -370,6 +371,15 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 			}
 		default:
 			pf.EvidenceRefs = xp.EvidenceRefs
+			if len(xp.Resources) > 0 {
+				p.Resources, err = quota.Demands(xp.Resources)
+				if err != nil {
+					reasons = append(reasons, err.Error())
+				} else {
+					pf.Resources = xp.Resources
+					p.Seal()
+				}
+			}
 			if xp.TargetVersion != "" {
 				switch {
 				case p.TargetVersion == "":
@@ -814,6 +824,19 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		}
 		return out, fmt.Errorf("%w: %s", ErrPrecondition, out.Reason)
 	}
+	var resources []quota.Quote
+	if len(rec.Resources) > 0 {
+		if !atomicDispatch {
+			return rt.reject(ctx, rec, "resource reservations require an atomic dispatch store")
+		}
+		resources, err = refreshResources(ctx, exec, rec.Plan)
+		if errors.Is(err, ErrPrecondition) {
+			return rt.reject(ctx, rec, err.Error())
+		}
+		if err != nil {
+			return rec, err
+		}
+	}
 	if !atomicDispatch {
 		got, holder, err := rt.Store.LockTarget(ctx, tenantID, lockKey, rec.ID, now.Add(lockTTL), now)
 		if err != nil {
@@ -840,7 +863,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	rec.DispatchedAt, rec.DispatchDeadline, rec.UpdatedAt = &dispatchedAt, &dispatchDeadline, dispatchedAt
 	if atomicDispatch {
 		rec, err = dispatchStore.ClaimDispatch(ctx, rec, prev, DispatchClaim{
-			TargetRefs: refs, KernelTargets: effectTargets, LockUntil: now.Add(lockTTL),
+			Resources: resources, TargetRefs: refs, KernelTargets: effectTargets, LockUntil: now.Add(lockTTL),
 			DecisionID: decisionID, RequiredApprovals: required,
 			Preauthorized: preauthorized, DistinctApprover: distinct,
 		})
@@ -848,6 +871,10 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		rec, err = rt.Store.UpdateAction(ctx, rec, prev)
 	}
 	if err != nil {
+		if errors.Is(err, quota.ErrExhausted) {
+			rt.obs().Denied("resource_budget")
+			return ready, err
+		}
 		if errors.Is(err, ErrPrecondition) {
 			// The Work authority check rolled back before dispatch. Persist a
 			// refusal so an old generation cannot spin forever as READY.
@@ -1060,6 +1087,30 @@ func (rt *Runtime) Resolve(ctx context.Context, tenantID, actionID, actor string
 	return out, err
 }
 
+func (rt *Runtime) inspectEffect(ctx context.Context, rec *Record, now time.Time) *outcome.Evaluation {
+	verdict := outcome.Satisfied
+	reason := "executor result (no effect check configured)"
+	if rt.RequireEffectVerification || len(rec.Resources) > 0 {
+		verdict, reason = outcome.Inconclusive, "no independent inspection confirmed the effect"
+	}
+	if exec, ok := rt.Registry.Lookup(rec.ActionName); ok && matchesExecutor(*rec, exec) {
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		ir, ierr := exec.Inspect(cctx, rec.Plan)
+		cancel()
+		switch {
+		case ierr == nil && ir.Applied != nil && !*ir.Applied:
+			verdict, reason = outcome.NotSatisfied, "inspect: effect not present"
+		case ierr == nil && ir.Applied != nil && ir.Ready != nil && !*ir.Ready:
+			verdict, reason = outcome.Inconclusive, "provider has not confirmed convergence"
+			rec.Inspect = &ir
+		case ierr == nil && ir.Applied != nil:
+			verdict, reason = outcome.Satisfied, "inspect confirmed the effect"
+			rec.Inspect = &ir
+		}
+	}
+	return &outcome.Evaluation{Verdict: verdict, RawVerdict: verdict, EvaluatedAt: now, Reasons: []string{reason}}
+}
+
 // VerifyEffect evaluates the effect spec or inspects the result independently.
 // An inconclusive result remains VERIFYING up to the deadline. Compatibility
 // mode can accept an executor result when no effect spec or inspection is available.
@@ -1081,27 +1132,7 @@ func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, 
 		rec.EffectEval = &outcome.Evaluation{Verdict: outcome.NotSatisfied, RawVerdict: outcome.NotSatisfied,
 			EvaluatedAt: now, Reasons: []string{ErrSimulated.Error()}}
 	case rec.Effect == nil:
-		verdict := outcome.Satisfied
-		reason := "executor result (no effect check configured)"
-		if rt.RequireEffectVerification {
-			verdict, reason = outcome.Inconclusive, "no independent inspection confirmed the effect"
-		}
-		if exec, ok := rt.Registry.Lookup(rec.ActionName); ok && matchesExecutor(rec, exec) {
-			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			ir, ierr := exec.Inspect(cctx, rec.Plan)
-			cancel()
-			switch {
-			case ierr == nil && ir.Applied != nil && !*ir.Applied:
-				verdict, reason = outcome.NotSatisfied, "inspect: effect not present"
-			case ierr == nil && ir.Applied != nil && ir.Ready != nil && !*ir.Ready:
-				verdict, reason = outcome.Inconclusive, "provider has not confirmed convergence"
-				rec.Inspect = &ir
-			case ierr == nil && ir.Applied != nil:
-				verdict, reason = outcome.Satisfied, "inspect confirmed the effect"
-				rec.Inspect = &ir
-			}
-		}
-		rec.EffectEval = &outcome.Evaluation{Verdict: verdict, RawVerdict: verdict, EvaluatedAt: now, Reasons: []string{reason}}
+		rec.EffectEval = rt.inspectEffect(ctx, &rec, now)
 	case rt.Outcomes == nil:
 		rec.EffectEval = &outcome.Evaluation{Verdict: outcome.Inconclusive, RawVerdict: outcome.Inconclusive,
 			EvaluatedAt: now, Reasons: []string{"effect evaluator is unavailable"}}
@@ -1117,11 +1148,19 @@ func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, 
 			ev.Verdict = outcome.Inconclusive
 			ev.Reasons = append(ev.Reasons, "effect requires an observation after dispatch")
 		}
+		if ev.Verdict == outcome.Satisfied && len(rec.Resources) > 0 {
+			inspection := rt.inspectEffect(ctx, &rec, now)
+			ev.Verdict = inspection.Verdict
+			ev.Reasons = append(ev.Reasons, inspection.Reasons...)
+		}
 		rec.EffectEval = &ev
 	}
 	switch v := rec.EffectEval.Verdict; {
 	case v == outcome.Satisfied:
 		rec.State = StateVerified
+	case len(rec.Resources) > 0 && (v == outcome.NotSatisfied || !now.Before(deadline)):
+		rec.State = StateManualRecovery
+		rec.Reason = "resource consumption requires reconciliation: " + strings.Join(rec.EffectEval.Reasons, "; ")
 	case v == outcome.NotSatisfied || !now.Before(deadline):
 		rec.State = StateDegraded
 		rec.Reason = "effect not verified: " + strings.Join(rec.EffectEval.Reasons, "; ")

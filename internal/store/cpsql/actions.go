@@ -234,6 +234,10 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		if claim != nil && stored.State != action.StateReady {
 			return action.ErrInvalidState
 		}
+		if len(stored.Resources) > 0 && stored.State != r.State &&
+			(!action.CanTransition(stored.State, r.State) || r.State == action.StateDegraded) {
+			return action.ErrInvalidState
+		}
 		w, err := s.lockWork(ctx, tx, stored.TenantID, stored.WorkID)
 		if err != nil {
 			return err
@@ -270,6 +274,16 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return action.ErrVersionConflict
+		}
+		if r.State == action.StateDispatched && stored.State != r.State {
+			if err := s.reserveActionBudget(ctx, tx, stored, claim); err != nil {
+				return err
+			}
+		}
+		if len(stored.Resources) > 0 && stored.State != r.State && (r.State == action.StateVerified || r.State == action.StateFailed) {
+			if err := s.releaseActionBudget(ctx, tx, r); err != nil {
+				return err
+			}
 		}
 		if err := s.appendActionAudit(ctx, tx, &w, r, stored.State); err != nil {
 			return err
