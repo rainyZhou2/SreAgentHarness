@@ -183,8 +183,8 @@ func (in *Ingestor) Process(ctx context.Context, rec eventing.Record) error {
 
 func metricDecision(d string) string {
 	switch {
-	case d == cpsql.CorrCreated, d == cpsql.CorrAttached, d == cpsql.CorrThrottled, d == "watch", d == "no_rule", d == "ignored", d == "expired",
-		d == "related", d == "type_not_allowed":
+	case d == cpsql.CorrCreated, d == cpsql.CorrAttached, d == cpsql.CorrThrottled, d == cpsql.CorrSuppressedRetry,
+		d == "watch", d == "no_rule", d == "ignored", d == "expired", d == "related", d == "type_not_allowed":
 		return d
 	case len(d) >= 6 && d[:6] == "shadow":
 		return "shadow"
@@ -232,7 +232,8 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		}
 		alertProjection = &projection
 		dec.Alert = &eventing.AlertReference{InstanceID: projection.Instance.ID, SymptomID: projection.Symptom.ID,
-			Resolution: projection.Instance.Resolution, NotificationSuppressed: projection.Instance.NotificationSuppressed}
+			Resolution: projection.Instance.Resolution, Occurrence: projection.Instance.Occurrence,
+			NotificationSuppressed: projection.Instance.NotificationSuppressed}
 		if projection.Episode != nil {
 			dec.Alert.EpisodeID = projection.Episode.ID
 		}
@@ -279,16 +280,26 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		payload["alert_episode_id"] = alertProjection.Instance.EpisodeID
 		payload["alert_symptom_id"] = alertProjection.Symptom.ID
 		payload["alert_resolution"] = alertProjection.Instance.Resolution
+		payload["alert_occurrence"] = alertProjection.Instance.Occurrence
 		payload["notification_suppressed"] = alertProjection.Instance.NotificationSuppressed
 	}
+	var sameEpisodeOpened *time.Time
+	if alertProjection != nil && alertProjection.Instance.Occurrence == alerting.OccurrenceRetry && alertProjection.Episode != nil {
+		opened := alertProjection.Episode.OpenedAt
+		if alertProjection.Episode.LastReopenAt != nil && alertProjection.Episode.LastReopenAt.After(opened) {
+			opened = *alertProjection.Episode.LastReopenAt
+		}
+		sameEpisodeOpened = &opened
+	}
 	req := cpsql.CorrelateRequest{TenantID: env.TenantID, GroupKey: group, Rule: rule.Name, Window: window, Now: now,
-		EventID: rec.InboxID, CorrelationID: env.CorrelationID, CorrelationKey: env.CorrelationKey, Payload: payload}
+		SameEpisodeOpenedAt: sameEpisodeOpened,
+		EventID:             rec.InboxID, CorrelationID: env.CorrelationID, CorrelationKey: env.CorrelationKey, Payload: payload}
 	if dec.Late {
 		// A late event joins the Work that is open for its group; it never
 		// opens a new one and never restarts a closed generation.
 		dec.Reason = "late event: attach only"
 	}
-	if rule.Action != "attach" && !dec.Late {
+	if rule.Action != "attach" && !dec.Late && env.Type != alerting.EventResolved {
 		n, err := in.newWork(rule, rec)
 		if err != nil {
 			return "", "", "", err

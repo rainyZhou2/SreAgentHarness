@@ -2,11 +2,13 @@ package orchestration
 
 import (
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/alerting"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
 )
 
@@ -111,5 +113,58 @@ func TestAlertLayeringRetriesCorrelationWithoutReprojecting(t *testing.T) {
 	if after.Instance.ID != before.Instance.ID || after.Episode.ID != before.Episode.ID ||
 		after.Episode.Version != before.Episode.Version || after.Symptom.Version != before.Symptom.Version || after.Symptom.ActiveEpisodes != 1 {
 		t.Fatalf("retry repeated alert transition: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestAlertDistinguishesSameEpisodeRetryFromTrueRecurrence(t *testing.T) {
+	h := newHarness(t, domain.RiskR1, symptomAlertRule(eventing.ActionCreate))
+	const subject = "service://prod/search-api"
+
+	// 1. Initial firing opens Work #1 with occurrence="initial".
+	initial := ingestAlert(t, h, "fp-search-p99", alerting.EventFiring, subject, "latency", nil)
+	if initial.WorkID == "" || initial.Decision != cpsql.CorrCreated {
+		t.Fatalf("initial firing: %+v", initial)
+	}
+	dec1, ok, err := h.store.GetDecision(h.ctx, "t1", initial.InboxID)
+	if err != nil || !ok || dec1.Alert == nil || dec1.Alert.Occurrence != alerting.OccurrenceInitial {
+		t.Fatalf("expected initial occurrence, got %+v %v", dec1, err)
+	}
+
+	// 2. Same-episode repeat notification while Work #1 is open attaches with occurrence="retry".
+	h.clock.Add(2 * time.Minute)
+	openRetry := ingestAlert(t, h, "fp-search-p99", alerting.EventFiring, subject, "latency", nil)
+	if openRetry.WorkID != initial.WorkID || openRetry.Decision != cpsql.CorrAttached {
+		t.Fatalf("expected same-episode retry to attach to open Work #1: %+v", openRetry)
+	}
+	dec2, ok, err := h.store.GetDecision(h.ctx, "t1", openRetry.InboxID)
+	if err != nil || !ok || dec2.Alert == nil || dec2.Alert.Occurrence != alerting.OccurrenceRetry {
+		t.Fatalf("expected retry occurrence, got %+v %v", dec2, err)
+	}
+
+	// 3. Close Work #1 while Alertmanager has not yet sent alert.resolved.
+	//    A late repeat notification of the SAME firing episode must be suppressed (not spawn Work #2).
+	h.clock.Add(2 * time.Minute)
+	if _, err := h.command(initial.WorkID, "cancel", map[string]any{"reason": "operator closed"}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.Add(time.Minute)
+	lateRetry := ingestAlert(t, h, "fp-search-p99", alerting.EventFiring, subject, "latency", nil)
+	if lateRetry.Decision != cpsql.CorrSuppressedRetry || lateRetry.WorkID != initial.WorkID {
+		t.Fatalf("same-episode repeat after Work closure must not open a duplicate Work: %+v", lateRetry)
+	}
+
+	// 4. Alert resolves, and then fires again -> true recurrence ("recurrence") MUST open a fresh Work #2!
+	h.clock.Add(2 * time.Minute)
+	_ = ingestAlert(t, h, "fp-search-p99", alerting.EventResolved, subject, "latency", nil)
+
+	h.clock.Add(3 * time.Minute)
+	recurrence := ingestAlert(t, h, "fp-search-p99", alerting.EventFiring, subject, "latency", nil)
+	if recurrence.Decision != cpsql.CorrCreated || recurrence.WorkID == "" || recurrence.WorkID == initial.WorkID {
+		t.Fatalf("true post-resolution recurrence must open a new Work: %+v (old=%s)", recurrence, initial.WorkID)
+	}
+	decRec, ok, err := h.store.GetDecision(h.ctx, "t1", recurrence.InboxID)
+	if err != nil || !ok || decRec.Alert == nil || decRec.Alert.Occurrence != alerting.OccurrenceRecurrence {
+		t.Fatalf("expected recurrence occurrence on new Work decision, got %+v %v", decRec, err)
 	}
 }

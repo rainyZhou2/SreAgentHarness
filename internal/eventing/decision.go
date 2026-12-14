@@ -16,6 +16,7 @@ type AlertReference struct {
 	EpisodeID              string `json:"episode_id,omitempty"`
 	SymptomID              string `json:"symptom_id"`
 	Resolution             string `json:"resolution,omitempty"`
+	Occurrence             string `json:"occurrence,omitempty"`
 	NotificationSuppressed bool   `json:"notification_suppressed"`
 }
 

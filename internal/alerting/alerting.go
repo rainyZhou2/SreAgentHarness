@@ -23,6 +23,10 @@ const (
 	ResolutionMatched    = "matched"
 	ResolutionAmbiguous  = "ambiguous"
 	ResolutionOutOfOrder = "out_of_order"
+
+	OccurrenceInitial    = "initial"
+	OccurrenceRetry      = "retry"
+	OccurrenceRecurrence = "recurrence"
 )
 
 var ErrInvalid = errors.New("invalid alert projection")
@@ -93,6 +97,7 @@ type Instance struct {
 	NotificationSuppressed bool              `json:"notification_suppressed"`
 	SuppressionReasons     []string          `json:"suppression_reasons,omitempty"`
 	Resolution             string            `json:"resolution"`
+	Occurrence             string            `json:"occurrence,omitempty"`
 }
 
 type Episode struct {
