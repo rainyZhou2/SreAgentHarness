@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,18 +29,26 @@ const (
 	Active  = "ACTIVE"
 	Expired = "EXPIRED"
 	Retired = "RETIRED"
+	Revoked = "REVOKED"
 )
 
 // Spec is the operator-authored runbook.
 type Spec struct {
-	ID        string    `json:"id"`
-	Version   int       `json:"version"`
-	Owner     string    `json:"owner"`
-	AppliesTo AppliesTo `json:"applies_to"`
-	Checks    Checks    `json:"checks,omitempty"`
-	Safety    Safety    `json:"safety"`
-	Lifecycle Lifecycle `json:"lifecycle"`
-	Summary   string    `json:"summary,omitempty"`
+	ID                 string     `json:"id"`
+	Version            int        `json:"version"`
+	Owner              string     `json:"owner"`
+	AppliesTo          AppliesTo  `json:"applies_to"`
+	Checks             Checks     `json:"checks,omitempty"`
+	Safety             Safety     `json:"safety"`
+	Lifecycle          Lifecycle  `json:"lifecycle"`
+	Summary            string     `json:"summary,omitempty"`
+	Redacted           bool       `json:"redacted,omitempty"`
+	FaultFingerprints  []string   `json:"fault_fingerprints,omitempty"`
+	EffectiveQueries   []string   `json:"effective_queries,omitempty"`
+	Counterexamples    []string   `json:"counterexamples,omitempty"`
+	VersionConstraints []string   `json:"version_constraints,omitempty"`
+	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
+	RevokedReason      string     `json:"revoked_reason,omitempty"`
 }
 
 // AppliesTo scopes a runbook.
@@ -114,7 +123,11 @@ var (
 	ErrVersionConflict = errors.New("runbook version conflict")
 )
 
-var idRe = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+var (
+	idRe             = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,63}$`)
+	versionRuleRe    = regexp.MustCompile(`^([a-z0-9][a-z0-9_.-]{0,63})(>=|<=|!=|=|>|<|~)([A-Za-z0-9_.+-]{1,64})$`)
+	unredactedSecret = regexp.MustCompile(`(?i)(\bbearer\s+[A-Za-z0-9._~+/-]{8,}|\bsk-[A-Za-z0-9]{12,}|\bghp_[A-Za-z0-9]{12,}|\bAKIA[0-9A-Z]{12,}|(token|password|secret|api_key)\s*[:=]\s*[^\s"']{6,})`)
+)
 
 // Normalize validates a spec.
 func (s *Spec) Normalize() error {
@@ -145,12 +158,36 @@ func (s *Spec) Normalize() error {
 		}
 	}
 	for _, l := range [][]string{s.AppliesTo.SubjectKinds, s.AppliesTo.AlertTypes, s.AppliesTo.Environments,
-		s.AppliesTo.RequiredCapabilities, s.AppliesTo.CompatibleActions, s.AppliesTo.Services} {
+		s.AppliesTo.RequiredCapabilities, s.AppliesTo.CompatibleActions, s.AppliesTo.Services,
+		s.FaultFingerprints, s.EffectiveQueries, s.Counterexamples, s.VersionConstraints} {
 		if len(l) > 64 {
-			return bad("too many applies_to entries")
+			return bad("too many entries in runbook list")
+		}
+	}
+	for _, vc := range s.VersionConstraints {
+		if !versionRuleRe.MatchString(vc) {
+			return bad("version_constraints %q (want <component><op><version>)", vc)
+		}
+	}
+	hasIndexed := len(s.FaultFingerprints) > 0 || len(s.EffectiveQueries) > 0 || len(s.Counterexamples) > 0
+	if hasIndexed && !s.Redacted {
+		return bad("indexed fault_fingerprints, effective_queries and counterexamples require redacted=true")
+	}
+	if unredactedSecret.MatchString(s.Summary) {
+		return bad("summary contains unredacted secret material")
+	}
+	for _, list := range [][]string{s.FaultFingerprints, s.EffectiveQueries, s.Counterexamples} {
+		for _, item := range list {
+			if strings.TrimSpace(item) == "" || len(item) > 1000 {
+				return bad("indexed knowledge entry must be 1..1000 chars")
+			}
+			if unredactedSecret.MatchString(item) {
+				return bad("indexed knowledge entry contains unredacted secret material")
+			}
 		}
 	}
 	s.Summary = cpkit.Truncate(s.Summary, 2000)
+	s.RevokedReason = cpkit.Truncate(strings.TrimSpace(s.RevokedReason), 500)
 	return nil
 }
 
@@ -189,7 +226,18 @@ func (s Spec) Applies(subject, alertType, environment string) bool {
 func (r Runbook) Problems(actionName string, now time.Time) []string {
 	var out []string
 	if r.Status != Active {
-		out = append(out, fmt.Sprintf("runbook %s@%d is %s", r.ID, r.Version, r.Status))
+		msg := fmt.Sprintf("runbook %s@%d is %s", r.ID, r.Version, r.Status)
+		if r.Status == Revoked && r.RevokedReason != "" {
+			msg += ": " + r.RevokedReason
+		}
+		out = append(out, msg)
+	}
+	if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+		out = append(out, fmt.Sprintf("runbook %s@%d expired at %s", r.ID, r.Version, r.ExpiresAt.UTC().Format(time.RFC3339)))
+	}
+	if (len(r.FaultFingerprints) > 0 || len(r.EffectiveQueries) > 0 || len(r.Counterexamples) > 0) &&
+		(!r.Redacted || len(r.Approvals) == 0) {
+		out = append(out, fmt.Sprintf("runbook %s@%d indexed knowledge requires review approval and redaction", r.ID, r.Version))
 	}
 	exp := r.Safety.ExpireAfter.D()
 	if exp > 0 {
@@ -248,13 +296,159 @@ type Store interface {
 	RecordExecution(ctx context.Context, tenantID, id string, version int, r Result) error
 }
 
-// Match returns the active runbooks that apply, best track record first.
-func Match(all []Runbook, subject, alertType, environment string, now time.Time) []Runbook {
+// RecallQuery filters runbook retrieval by tenant, resource permission,
+// review/redaction governance, version applicability and validity window.
+type RecallQuery struct {
+	TenantID        string
+	Subject         string
+	AlertType       string
+	Environment     string
+	Action          string
+	Fingerprint     string
+	Versions        map[string]string
+	StrictVersions  bool
+	RequireReviewed bool
+	AllowsResource  func(string) bool
+	Now             time.Time
+}
+
+// Permitted reports whether the caller's resource scope covers the runbook.
+func (r Runbook) Permitted(querySubject string, allows func(string) bool) bool {
+	if allows == nil {
+		return true
+	}
+	if querySubject != "" && !allows(querySubject) {
+		return false
+	}
+	for _, svc := range r.AppliesTo.Services {
+		check := strings.TrimSuffix(svc, "/*")
+		if !allows(svc) && !allows(check) {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchesVersions checks every version constraint against known versions.
+func (s Spec) MatchesVersions(versions map[string]string, strict bool) bool {
+	for _, rule := range s.VersionConstraints {
+		m := versionRuleRe.FindStringSubmatch(rule)
+		if m == nil {
+			return false
+		}
+		cur, known := versions[m[1]]
+		if !known || cur == "" {
+			if strict {
+				return false
+			}
+			continue
+		}
+		if !satisfiesVersion(cur, m[2], m[3]) {
+			return false
+		}
+	}
+	return true
+}
+
+func satisfiesVersion(cur, op, want string) bool {
+	cur = strings.TrimPrefix(cur, "v")
+	want = strings.TrimPrefix(want, "v")
+	if op == "~" {
+		return strings.HasPrefix(cur, want)
+	}
+	cmp := compareDottedVersions(cur, want)
+	switch op {
+	case "=":
+		return cmp == 0
+	case "!=":
+		return cmp != 0
+	case ">=":
+		return cmp >= 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case "<":
+		return cmp < 0
+	default:
+		return false
+	}
+}
+
+func compareDottedVersions(a, b string) int {
+	split := func(r rune) bool { return r == '.' || r == '-' || r == '+' }
+	as, bs := strings.FieldsFunc(a, split), strings.FieldsFunc(b, split)
+	for i := 0; i < max(len(as), len(bs)); i++ {
+		var x, y string
+		if i < len(as) {
+			x = as[i]
+		}
+		if i < len(bs) {
+			y = bs[i]
+		}
+		xi, ex := strconv.Atoi(x)
+		yi, ey := strconv.Atoi(y)
+		switch {
+		case ex == nil && ey == nil:
+			if xi != yi {
+				if xi < yi {
+					return -1
+				}
+				return 1
+			}
+		case x != y:
+			if x == "" {
+				return -1
+			}
+			if y == "" {
+				return 1
+			}
+			return strings.Compare(x, y)
+		}
+	}
+	return 0
+}
+
+// Recall returns only active, non-expired, non-revoked, tenant-isolated and
+// authorized runbooks matching the query, ranked by verified success rate.
+func Recall(all []Runbook, q RecallQuery) []Runbook {
+	now := q.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	var out []Runbook
 	for _, r := range all {
-		if r.Status == Active && r.Applies(subject, alertType, environment) && len(r.Problems("", now)) == 0 {
-			out = append(out, r)
+		if q.TenantID != "" && r.TenantID != q.TenantID {
+			continue
 		}
+		if r.Status != Active || len(r.Problems(q.Action, now)) > 0 {
+			continue
+		}
+		if q.RequireReviewed && len(r.Approvals) == 0 {
+			continue
+		}
+		if !r.Permitted(q.Subject, q.AllowsResource) {
+			continue
+		}
+		if !r.Applies(q.Subject, q.AlertType, q.Environment) {
+			continue
+		}
+		if !r.MatchesVersions(q.Versions, q.StrictVersions) {
+			continue
+		}
+		if q.Fingerprint != "" && len(r.FaultFingerprints) > 0 {
+			matched := false
+			for _, fp := range r.FaultFingerprints {
+				if fp == q.Fingerprint {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, r)
 	}
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && out[j].SuccessRate() > out[j-1].SuccessRate(); j-- {
@@ -262,4 +456,9 @@ func Match(all []Runbook, subject, alertType, environment string, now time.Time)
 		}
 	}
 	return out
+}
+
+// Match returns the active runbooks that apply, best track record first.
+func Match(all []Runbook, subject, alertType, environment string, now time.Time) []Runbook {
+	return Recall(all, RecallQuery{Subject: subject, AlertType: alertType, Environment: environment, Now: now})
 }

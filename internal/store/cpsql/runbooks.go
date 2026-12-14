@@ -44,7 +44,7 @@ func (s *Store) PutRunbook(ctx context.Context, tenantID string, spec runbook.Sp
 	switch status {
 	case "":
 		status = runbook.Draft
-	case runbook.Draft, runbook.Active, runbook.Expired, runbook.Retired:
+	case runbook.Draft, runbook.Active, runbook.Expired, runbook.Retired, runbook.Revoked:
 	default:
 		return runbook.Runbook{}, fmt.Errorf("%w: unknown status %q", runbook.ErrInvalid, status)
 	}
