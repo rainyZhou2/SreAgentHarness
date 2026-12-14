@@ -98,9 +98,10 @@ func detectInner(b []byte) (string, []byte) {
 	return TypeText, b
 }
 
-// bound drops the largest optional fields until the summary fits.
+// bound drops the largest optional fields until the summary fits, keeping
+// key_frames and time_series ahead of head/tail/sample noise.
 func bound(sum map[string]any) map[string]any {
-	for _, k := range []string{"sample", "frequent", "head", "tail", "fields", "nested", "keys"} {
+	for _, k := range []string{"sample", "head", "tail", "fields", "nested", "keys", "frequent", "time_series", "key_frames"} {
 		if b, _ := json.Marshal(sum); len(b) <= MaxSummaryBytes {
 			return sum
 		}
@@ -171,23 +172,24 @@ func summarizeText(s string) map[string]any {
 	lines := Lines(s)
 	sum := map[string]any{"bytes": len(s), "lines": len(lines)}
 	levels := map[string]int{}
-	patterns := map[string]int{}
+	tree := newDrainTree()
 	var first, last time.Time
-	for _, l := range lines {
+	for idx, l := range lines {
+		lvl := ""
 		if m := levelRE.FindString(l); m != "" {
-			levels[levelNames[strings.ToLower(m)]]++
+			lvl = levelNames[strings.ToLower(m)]
+			levels[lvl]++
 		}
-		if t, ok := ParseStamp(l); ok {
-			if first.IsZero() || t.Before(first) {
-				first = t
+		ts, hasTS := ParseStamp(l)
+		if hasTS {
+			if first.IsZero() || ts.Before(first) {
+				first = ts
 			}
-			if t.After(last) {
-				last = t
+			if ts.After(last) {
+				last = ts
 			}
 		}
-		if p := strings.TrimSpace(variableRE.ReplaceAllString(stampRE.ReplaceAllString(l, ""), "#")); p != "" {
-			patterns[clip(p, 200)]++
-		}
+		tree.add(idx+1, l, ts, hasTS, lvl)
 	}
 	if len(levels) > 0 {
 		sum["levels"] = levels
@@ -202,21 +204,24 @@ func summarizeText(s string) map[string]any {
 		sum["head"] = clipAll(lines[:head], 300)
 		sum["tail"] = clipAll(lines[len(lines)-tail:], 300)
 	}
-	type pc struct {
-		p string
-		n int
-	}
-	var freq []pc
-	for p, n := range patterns {
-		if n > 1 {
-			freq = append(freq, pc{p, n})
+
+	var freq []*drainCluster
+	var keyFrames []*drainCluster
+	for _, cl := range tree.clusters {
+		if cl.count > 1 {
+			freq = append(freq, cl)
+		}
+		// Preserve single-occurrence or rare root-cause / error signals (§9.1 #1)
+		// with their raw line numbers so artifact_query(op="lines") can retrieve them.
+		if cl.count == 1 || (cl.maxLevel >= 2 && cl.count <= 3) {
+			keyFrames = append(keyFrames, cl)
 		}
 	}
 	sort.Slice(freq, func(i, j int) bool {
-		if freq[i].n != freq[j].n {
-			return freq[i].n > freq[j].n
+		if freq[i].count != freq[j].count {
+			return freq[i].count > freq[j].count
 		}
-		return freq[i].p < freq[j].p
+		return freq[i].firstLine < freq[j].firstLine
 	})
 	if len(freq) > 5 {
 		freq = freq[:5]
@@ -224,9 +229,30 @@ func summarizeText(s string) map[string]any {
 	if len(freq) > 0 {
 		out := make([]map[string]any, 0, len(freq))
 		for _, f := range freq {
-			out = append(out, map[string]any{"template": f.p, "count": f.n})
+			out = append(out, f.entry(false))
 		}
 		sum["frequent"] = out
+	}
+
+	// Rank key frames: fatal/error first, then warn, then rare singletons, earliest first.
+	sort.Slice(keyFrames, func(i, j int) bool {
+		if keyFrames[i].maxLevel != keyFrames[j].maxLevel {
+			return keyFrames[i].maxLevel > keyFrames[j].maxLevel
+		}
+		if keyFrames[i].count != keyFrames[j].count {
+			return keyFrames[i].count < keyFrames[j].count
+		}
+		return keyFrames[i].firstLine < keyFrames[j].firstLine
+	})
+	if len(keyFrames) > 6 {
+		keyFrames = keyFrames[:6]
+	}
+	if len(keyFrames) > 0 {
+		out := make([]map[string]any, 0, len(keyFrames))
+		for _, kf := range keyFrames {
+			out = append(out, kf.entry(true))
+		}
+		sum["key_frames"] = out
 	}
 	return sum
 }
@@ -256,7 +282,11 @@ func (JSON) Summarize(b []byte) map[string]any {
 		return summarizeText(string(b))
 	}
 	sum := map[string]any{"bytes": len(b)}
-	describe(sum, normalizeNumbers(v), 0)
+	normed := normalizeNumbers(v)
+	describe(sum, normed, 0)
+	if ts := summarizeMetricSeries(normed); ts != nil {
+		sum["time_series"] = ts
+	}
 	return sum
 }
 

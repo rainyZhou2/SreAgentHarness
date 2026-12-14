@@ -101,3 +101,98 @@ func TestParseStamp(t *testing.T) {
 		t.Error("false positive")
 	}
 }
+
+func TestDrainPreservesSingleRootCauseSignalAmidNoise(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 200; i++ {
+		if i == 103 {
+			// Single fatal root-cause signal buried deep in the middle (outside head 8 / tail 8).
+			fmt.Fprintf(&b, "2026-12-13T10:01:43Z FATAL cudaMemAlloc failed: XID 79 GPU-9988aabb fallen off the bus\n")
+			continue
+		}
+		fmt.Fprintf(&b, "2026-12-13T10:00:%02dZ INFO healthcheck ok conn=%d latency_ms=%d\n", i%60, i, 2+(i%3))
+	}
+	// Wrap inside an MCP tool envelope to verify native & MCP share the Drain path.
+	mcpPayload, _ := json.Marshal(map[string]any{
+		"content": []map[string]string{{"type": "text", "text": b.String()}},
+	})
+	ct, sum := Default().Summarize(mcpPayload)
+	if ct != TypeText || sum["lines"] != 200 {
+		t.Fatalf("unexpected summary: ct=%s sum=%v", ct, sum)
+	}
+	frames, ok := sum["key_frames"].([]map[string]any)
+	if !ok || len(frames) == 0 {
+		t.Fatalf("expected key_frames with buried root-cause signal, got %v", sum["key_frames"])
+	}
+	top := frames[0]
+	if top["first_line"] != 103 || !strings.Contains(top["sample"].(string), "XID 79") {
+		t.Fatalf("expected line 103 XID 79 root-cause signal at top of key_frames, got %+v", top)
+	}
+}
+
+func TestTimeSeriesAnomalyWindowGapsAndZeroVarianceGuard(t *testing.T) {
+	// 1. Zero baseline variance -> must mark insufficient_baseline=zero_baseline_variance and NEVER output peak_z.
+	var zeroVarValues [][]any
+	t0 := 1700000000.0
+	for i := 0; i < 12; i++ {
+		val := "0.20"
+		if i >= 8 {
+			val = "1.85"
+		}
+		zeroVarValues = append(zeroVarValues, []any{t0 + float64(i*60), val})
+	}
+	promZeroVar, _ := json.Marshal(map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"resultType": "matrix",
+			"result": []any{
+				map[string]any{"metric": map[string]string{"service": "chat-east"}, "values": zeroVarValues},
+			},
+		},
+	})
+	_, sumZero := Default().Summarize(promZeroVar)
+	tsZero := sumZero["time_series"].(map[string]any)["series"].([]map[string]any)[0]
+	if tsZero["insufficient_baseline"] != "zero_baseline_variance" {
+		t.Fatalf("expected zero_baseline_variance guard, got %+v", tsZero)
+	}
+	cwZero := tsZero["change_window"].(map[string]any)
+	if _, hasFakeZ := cwZero["peak_z"]; hasFakeZ {
+		t.Fatalf("zero baseline variance must never fabricate peak_z: %+v", cwZero)
+	}
+
+	// 2. Non-zero variance with a sampling gap and a clear anomaly spike.
+	var normalAndSpike [][]any
+	baseVals := []float64{0.20, 0.22, 0.19, 0.21, 0.23, 0.18, 0.20, 0.22}
+	ts := t0
+	for idx, v := range baseVals {
+		if idx == 4 {
+			ts += 600 // 10-minute telemetry outage (median step is 60s)
+		} else if idx > 0 {
+			ts += 60
+		}
+		normalAndSpike = append(normalAndSpike, []any{ts, fmt.Sprintf("%.2f", v)})
+	}
+	for _, v := range []float64{1.40, 1.65, 1.55, 0.21} {
+		ts += 60
+		normalAndSpike = append(normalAndSpike, []any{ts, fmt.Sprintf("%.2f", v)})
+	}
+	promSpike, _ := json.Marshal(map[string]any{
+		"status": "success",
+		"data": map[string]any{
+			"resultType": "matrix",
+			"result": []any{
+				map[string]any{"metric": map[string]string{"service": "search-bj"}, "values": normalAndSpike},
+			},
+		},
+	})
+	_, sumSpike := Default().Summarize(promSpike)
+	tsSpike := sumSpike["time_series"].(map[string]any)["series"].([]map[string]any)[0]
+	gaps, ok := tsSpike["missing_gaps"].([]map[string]any)
+	if !ok || len(gaps) != 1 || gaps[0]["seconds"].(float64) != 600 {
+		t.Fatalf("expected 600s missing gap marker, got %+v", tsSpike["missing_gaps"])
+	}
+	cw, ok := tsSpike["change_window"].(map[string]any)
+	if !ok || cw["points"].(int) != 3 || cw["peak_value"].(float64) != 1.65 {
+		t.Fatalf("expected 3-point anomaly change window peaking at 1.65, got %+v", cw)
+	}
+}
