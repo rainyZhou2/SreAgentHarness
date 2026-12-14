@@ -31,6 +31,8 @@ type Decision struct {
 	Environment string `json:"environment,omitempty"`
 	// MatchedRules lists the policy rules that matched the call.
 	MatchedRules []string `json:"matched_rules,omitempty"`
+	// Shadow holds an optional side-by-side expression policy comparison.
+	Shadow *ShadowPolicyComparison `json:"shadow,omitempty"`
 }
 
 type Engine struct {

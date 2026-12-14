@@ -30,10 +30,12 @@ type HTTPConfig struct {
 	// TokenScheme is the Authorization scheme (default "Bearer").
 	TokenScheme string `json:"token_scheme,omitempty"`
 	// Headers are static extra headers (no secrets: use the token fields).
-	Headers  map[string]string `json:"headers,omitempty"`
-	CAFile   string            `json:"ca_file,omitempty"`
-	Timeout  Duration          `json:"timeout,omitempty"`
-	MaxBytes int64             `json:"max_bytes,omitempty"`
+	Headers     map[string]string    `json:"headers,omitempty"`
+	CAFile      string               `json:"ca_file,omitempty"`
+	Timeout     Duration             `json:"timeout,omitempty"`
+	MaxBytes    int64                `json:"max_bytes,omitempty"`
+	Impersonate *ImpersonationConfig `json:"impersonation,omitempty"`
+	BoundTenant string               `json:"-"`
 
 	// HTTP replaces the client (tests, or a netguard-restricted client).
 	HTTP *http.Client `json:"-"`
@@ -86,6 +88,9 @@ func NewClient(cfg HTTPConfig) (*Client, error) {
 	}
 	if cfg.TokenScheme == "" {
 		cfg.TokenScheme = "Bearer"
+	}
+	if err := validateImpersonation(cfg.Impersonate); err != nil {
+		return nil, err
 	}
 	if cfg.HTTP == nil {
 		tc := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -211,6 +216,13 @@ func (c *Client) Do(ctx context.Context, r Request, out any) error {
 	}
 	if tok != "" {
 		req.Header.Set("Authorization", c.cfg.TokenScheme+" "+tok)
+	}
+	impHeaders, err := c.impersonationHeaders(ctx, r.Method)
+	if err != nil {
+		return err
+	}
+	for k, v := range impHeaders {
+		req.Header.Set(k, v)
 	}
 	resp, err := c.cfg.HTTP.Do(req)
 	if err != nil {
