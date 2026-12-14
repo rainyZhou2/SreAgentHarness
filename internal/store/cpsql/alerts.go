@@ -77,7 +77,7 @@ func (s *Store) projectAlertTx(ctx context.Context, tx *sql.Tx, in alerting.Inpu
 	var episode *alerting.Episode
 	changed := false
 	if in.EventType == alerting.EventFiring {
-		episode, instance.Resolution, changed, err = s.applyFiring(ctx, tx, in, &symptom)
+		episode, instance.Resolution, instance.Occurrence, changed, err = s.applyFiring(ctx, tx, in, &symptom)
 	} else {
 		episode, instance.Resolution, changed, err = s.applyResolved(ctx, tx, in, &symptom)
 	}
@@ -127,30 +127,31 @@ func (s *Store) lockSymptom(ctx context.Context, tx *sql.Tx, in alerting.Input) 
 	return symptom, err
 }
 
-func (s *Store) applyFiring(ctx context.Context, tx *sql.Tx, in alerting.Input, symptom *alerting.Symptom) (*alerting.Episode, string, bool, error) {
+func (s *Store) applyFiring(ctx context.Context, tx *sql.Tx, in alerting.Input, symptom *alerting.Symptom) (*alerting.Episode, string, string, bool, error) {
 	episode, err := scanAlertEpisode(tx.QueryRowContext(ctx, s.q(`SELECT record FROM alert_episodes
 		WHERE tenant_id=? AND fingerprint=? AND state='FIRING'`+s.forUpdate()), in.TenantID, in.Fingerprint))
 	if err == nil {
 		if in.OccurredAt.Before(episode.LastEventAt) {
-			return &episode, alerting.ResolutionOutOfOrder, false, nil
+			return &episode, alerting.ResolutionOutOfOrder, alerting.OccurrenceRetry, false, nil
 		}
 		episode.LastEventAt = in.OccurredAt
-		return &episode, "", true, s.updateEpisode(ctx, tx, &episode)
+		return &episode, "", alerting.OccurrenceRetry, true, s.updateEpisode(ctx, tx, &episode)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, "", false, err
+		return nil, "", "", false, err
 	}
 
 	latest, err := scanAlertEpisode(tx.QueryRowContext(ctx, s.q(`SELECT record FROM alert_episodes
 		WHERE tenant_id=? AND fingerprint=? AND state='RESOLVED' ORDER BY last_event_at DESC LIMIT 1`+s.forUpdate()),
 		in.TenantID, in.Fingerprint))
+	hadPriorResolved := err == nil
 	reopen := err == nil && !in.OccurredAt.Before(latest.LastEventAt) && latest.ResolvedAt != nil &&
 		in.OccurredAt.Sub(*latest.ResolvedAt) <= in.Policy.ReopenWindow.D()
 	if err == nil && in.OccurredAt.Before(latest.LastEventAt) {
-		return &latest, alerting.ResolutionOutOfOrder, false, nil
+		return &latest, alerting.ResolutionOutOfOrder, alerting.OccurrenceRetry, false, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, "", false, err
+		return nil, "", "", false, err
 	}
 	if reopen {
 		latest.State = alerting.StateFiring
@@ -166,20 +167,24 @@ func (s *Store) applyFiring(ctx context.Context, tx *sql.Tx, in alerting.Input, 
 		latest.LastReopenAt = &lastReopenAt
 		latest.Flapping = latest.FlappingCount >= in.Policy.FlappingThreshold
 		if err := s.updateEpisode(ctx, tx, &latest); err != nil {
-			return nil, "", false, err
+			return nil, "", "", false, err
 		}
 		activateSymptom(symptom, in.OccurredAt)
-		return &latest, "", true, nil
+		return &latest, "", alerting.OccurrenceRecurrence, true, nil
 	}
 
+	occ := alerting.OccurrenceInitial
+	if hadPriorResolved {
+		occ = alerting.OccurrenceRecurrence
+	}
 	episode = alerting.Episode{ID: cpkit.NewID(), TenantID: in.TenantID, Fingerprint: in.Fingerprint,
 		AlertName: in.AlertName, SubjectRef: in.SubjectRef, State: alerting.StateFiring, SymptomID: symptom.ID,
 		OpenedAt: in.OccurredAt, LastEventAt: in.OccurredAt, Version: 1}
 	if err := s.insertEpisode(ctx, tx, episode); err != nil {
-		return nil, "", false, err
+		return nil, "", "", false, err
 	}
 	activateSymptom(symptom, in.OccurredAt)
-	return &episode, "", true, nil
+	return &episode, "", occ, true, nil
 }
 
 func (s *Store) applyResolved(ctx context.Context, tx *sql.Tx, in alerting.Input, symptom *alerting.Symptom) (*alerting.Episode, string, bool, error) {

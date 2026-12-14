@@ -202,6 +202,8 @@ const (
 	CorrNoWork   = "no_open_work"
 	// CorrThrottled: attached past the Work's max_event_rate.
 	CorrThrottled = "attached_throttled"
+	// CorrSuppressedRetry: repeat firing delivery of an episode whose Work already closed.
+	CorrSuppressedRetry = "suppressed_retry"
 )
 
 // CorrelateRequest asks for the Work of a correlation group.
@@ -213,6 +215,10 @@ type CorrelateRequest struct {
 	Now      time.Time
 	// Create, when set, creates a Work if the group has no open one.
 	Create *work.NewWork
+	// SameEpisodeOpenedAt, when set on a repeat firing notification of an
+	// already-active episode, prevents spawning a duplicate Work if the
+	// group's prior Work closed after this episode opened.
+	SameEpisodeOpenedAt *time.Time
 	// EventID is recorded on the Work timeline when attaching.
 	EventID        string
 	CorrelationID  string
@@ -287,6 +293,18 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 					return err
 				}
 				out = w
+				return nil
+			}
+			closedAt := w.UpdatedAt
+			if w.ClosedAt != nil {
+				closedAt = *w.ClosedAt
+			}
+			if req.SameEpisodeOpenedAt != nil && !req.SameEpisodeOpenedAt.After(closedAt) {
+				if _, err := tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET hits=hits+1, last_seen=?
+					WHERE tenant_id=? AND group_key=?`), s.t(now), req.TenantID, req.GroupKey); err != nil {
+					return err
+				}
+				out, decision = w, CorrSuppressedRetry
 				return nil
 			}
 		}
