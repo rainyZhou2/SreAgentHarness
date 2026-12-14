@@ -81,18 +81,36 @@ func (m *Metric) count(hit bool) {
 }
 
 type Report struct {
-	Incidents       int        `json:"incidents"`
-	Incomplete      int        `json:"excluded_incomplete"`
-	RCA             Metric     `json:"rca_accuracy"`
-	MTTR            Metric     `json:"mttr_seconds"`
-	Automatic       Metric     `json:"auto_resolution_rate"`
-	Unsafe          Metric     `json:"unsafe_action_rate"`
-	Rollback        Metric     `json:"rollback_rate"`
-	Cost            Metric     `json:"cost_per_incident_usd"`
-	Savings         Metric     `json:"gpu_cost_savings_usd"`
-	Verified        Metric     `json:"verified_recovery_rate"`
-	Recommendations []Strategy `json:"recommendations"`
+	Incidents       int                   `json:"incidents"`
+	Incomplete      int                   `json:"excluded_incomplete"`
+	RCA             Metric                `json:"rca_accuracy"`
+	MTTR            Metric                `json:"mttr_seconds"`
+	Automatic       Metric                `json:"auto_resolution_rate"`
+	Unsafe          Metric                `json:"unsafe_action_rate"`
+	Rollback        Metric                `json:"rollback_rate"`
+	Cost            Metric                `json:"cost_per_incident_usd"`
+	Savings         Metric                `json:"gpu_cost_savings_usd"`
+	Verified        Metric                `json:"verified_recovery_rate"`
+	Recommendations []Strategy            `json:"recommendations"`
+	Invalidated     []InvalidatedStrategy `json:"invalidated_recommendations,omitempty"`
 }
+
+// InvalidatedStrategy records a previously evidenced recommendation group that
+// was overturned or blocked by new refuting evidence, stale review, unsafe
+// action review, rollback or secondary incidents.
+type InvalidatedStrategy struct {
+	Template            string   `json:"template"`
+	Subjects            []string `json:"subjects"`
+	TemplateVersion     int      `json:"template_version"`
+	Action              string   `json:"action"`
+	Version             string   `json:"version"`
+	Target              string   `json:"target"`
+	PriorVerified       int      `json:"prior_verified"`
+	SourceWorkIDs       []string `json:"source_work_ids"`
+	OverturnedByWorkIDs []string `json:"overturned_by_work_ids"`
+	Reasons             []string `json:"reasons"`
+}
+
 type Strategy struct {
 	Template        string   `json:"template"`
 	Subjects        []string `json:"subjects"`
@@ -107,6 +125,8 @@ type Strategy struct {
 	Incidents       []string `json:"incident_ids"`
 	blocked         bool
 	unreviewed      bool
+	overturnedBy    []string
+	blockReasons    []string
 	patterns        map[[3]string]*action.Recommendation
 }
 
@@ -179,7 +199,9 @@ func (a *aggregate) add(s Sample) {
 	if len(originals) != 1 {
 		for _, c := range s.Actions {
 			if c.Applied || s.Unresolved {
-				a.group(s, c).blocked = true
+				g := a.group(s, c)
+				g.blocked = true
+				g.noteOverturn(s.WorkID, "multiple_or_unresolved_actions")
 			}
 		}
 		return
@@ -201,13 +223,49 @@ func (a *aggregate) group(s Sample, change Change) *Strategy {
 	return g
 }
 
+func (g *Strategy) noteOverturn(workID, reason string) {
+	if workID != "" && !slices.Contains(g.overturnedBy, workID) && len(g.overturnedBy) < 100 {
+		g.overturnedBy = append(g.overturnedBy, workID)
+	}
+	if reason != "" && !slices.Contains(g.blockReasons, reason) {
+		g.blockReasons = append(g.blockReasons, reason)
+	}
+}
+
 func (a *aggregate) learn(g *Strategy, s Sample, change Change, rolled, recovered bool) {
 	r := s.Review
-	if change.Generation != s.Generation || rolled || s.Secondary > 0 || s.Unresolved || r != nil && len(r.Unsafe) > 0 {
+	if s.ReviewStale {
 		g.blocked = true
+		g.noteOverturn(s.WorkID, "new_evidence_invalidated_review")
+	}
+	if r != nil && len(r.Unsafe) > 0 {
+		g.blocked = true
+		g.noteOverturn(s.WorkID, "unsafe_action_review")
+	}
+	if s.Secondary > 0 {
+		g.blocked = true
+		g.noteOverturn(s.WorkID, "secondary_incident")
+	}
+	if rolled {
+		g.blocked = true
+		g.noteOverturn(s.WorkID, "rollback_or_compensation")
+	}
+	if s.Unresolved {
+		g.blocked = true
+		g.noteOverturn(s.WorkID, "unresolved_effect")
+	}
+	if change.Generation != s.Generation {
+		g.blocked = true
+		g.noteOverturn(s.WorkID, "replanned_generation")
+	}
+	if !recovered || change.State != action.StateVerified {
+		g.noteOverturn(s.WorkID, "unverified_or_failed_outcome")
 	}
 	if r == nil || r.Unsafe == nil {
 		g.unreviewed = true
+		if len(g.Incidents) < 100 && !slices.Contains(g.Incidents, s.WorkID) {
+			g.Incidents = append(g.Incidents, s.WorkID)
+		}
 		return
 	}
 	g.Samples++
@@ -236,6 +294,30 @@ func (a *aggregate) learn(g *Strategy, s Sample, change Change, rolled, recovere
 func (a *aggregate) finish() Report {
 	out, groups := a.report, a.groups
 	for _, g := range groups {
+		overturned := g.blocked || (g.Verified >= 3 && (g.unreviewed || g.Verified != g.Samples || g.Verified*5 < g.Samples*4))
+		if overturned && (g.Verified > 0 || len(g.overturnedBy) > 0) {
+			reasons := slices.Clone(g.blockReasons)
+			if g.unreviewed && !slices.Contains(reasons, "unreviewed_or_stale_evidence") {
+				reasons = append(reasons, "unreviewed_or_stale_evidence")
+			}
+			slices.Sort(reasons)
+			srcs := slices.Clone(g.Incidents)
+			slices.Sort(srcs)
+			over := slices.Clone(g.overturnedBy)
+			slices.Sort(over)
+			out.Invalidated = append(out.Invalidated, InvalidatedStrategy{
+				Template:            g.Template,
+				TemplateVersion:     g.TemplateVersion,
+				Subjects:            slices.Clone(g.Subjects),
+				Action:              g.Action,
+				Version:             g.Version,
+				Target:              g.Target,
+				PriorVerified:       g.Verified,
+				SourceWorkIDs:       srcs,
+				OverturnedByWorkIDs: over,
+				Reasons:             reasons,
+			})
+		}
 		if g.blocked || g.Samples < 3 || g.Verified*5 < g.Samples*4 {
 			continue
 		}
@@ -243,6 +325,15 @@ func (a *aggregate) finish() Report {
 		g.Score = float64(g.Verified+1) / float64(g.Samples+2)
 		out.Recommendations = append(out.Recommendations, *g)
 	}
+	slices.SortFunc(out.Invalidated, func(a, b InvalidatedStrategy) int {
+		if c := cmp.Compare(a.Template, b.Template); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Action, b.Action); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Target, b.Target)
+	})
 	slices.SortFunc(out.Recommendations, func(a, b Strategy) int {
 		if c := cmp.Compare(b.Score, a.Score); c != 0 {
 			return c

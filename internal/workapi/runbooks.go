@@ -21,8 +21,34 @@ func (a *API) listRunbooks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if q.Get("subject") != "" || q.Get("alert_type") != "" {
-		all = runbook.Match(all, q.Get("subject"), q.Get("alert_type"), q.Get("environment"), a.Clock.Now())
+	now := a.Clock.Now()
+	versions := map[string]string{}
+	for _, kv := range q["version"] {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			versions[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	if q.Get("subject") != "" || q.Get("alert_type") != "" || q.Get("environment") != "" ||
+		q.Get("fingerprint") != "" || len(versions) > 0 || q.Get("recall") == "true" {
+		all = runbook.Recall(all, runbook.RecallQuery{
+			TenantID:        p.Tenant,
+			Subject:         q.Get("subject"),
+			AlertType:       q.Get("alert_type"),
+			Environment:     q.Get("environment"),
+			Fingerprint:     q.Get("fingerprint"),
+			Versions:        versions,
+			RequireReviewed: q.Get("recall") == "true",
+			AllowsResource:  p.AllowsResource,
+			Now:             now,
+		})
+	} else {
+		filtered := all[:0]
+		for _, rb := range all {
+			if rb.TenantID == p.Tenant && rb.Permitted("", p.AllowsResource) {
+				filtered = append(filtered, rb)
+			}
+		}
+		all = filtered
 	}
 	type row struct {
 		runbook.Runbook
@@ -30,7 +56,7 @@ func (a *API) listRunbooks(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]row, len(all))
 	for i, rb := range all {
-		out[i] = row{Runbook: rb, Problems: rb.Problems("", a.Clock.Now())}
+		out[i] = row{Runbook: rb, Problems: rb.Problems("", now)}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
 }
