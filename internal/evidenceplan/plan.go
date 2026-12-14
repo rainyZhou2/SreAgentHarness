@@ -165,6 +165,9 @@ type Check struct {
 	Penalty        float64 `json:"penalty"`
 	// Bears lists the keys of the hypotheses the check bears on.
 	Bears []string `json:"bears_on"`
+	// TargetObservations lists concrete domain signals this check inspects
+	// to distinguish the matched hypotheses (§6.4).
+	TargetObservations []string `json:"target_observations,omitempty"`
 	// Rationale is framework-generated text (no model output).
 	Rationale string `json:"rationale"`
 }
@@ -175,12 +178,18 @@ type Plan struct {
 	At      time.Time `json:"at"`
 	// Digest identifies the hypothesis state the plan was made for: a
 	// repeated check against an unchanged state brings no new information.
-	Digest     string   `json:"hypotheses_digest"`
-	Live       int      `json:"live_hypotheses"`
-	Checks     []Check  `json:"checks"`
-	Candidates int      `json:"candidates"`
-	Reason     string   `json:"reason,omitempty"` // why the plan is empty
-	Tools      []string `json:"-"`
+	Digest     string  `json:"hypotheses_digest"`
+	Live       int     `json:"live_hypotheses"`
+	Checks     []Check `json:"checks"`
+	Candidates int     `json:"candidates"`
+	// EliminatedSincePrevious counts competing hypotheses that were live in
+	// Input.Previous and have since been refuted by collected evidence (§6.4:
+	// evaluate diagnostic value by eliminated wrong hypotheses rather than
+	// raw tool call count).
+	EliminatedSincePrevious int      `json:"eliminated_since_previous,omitempty"`
+	EliminatedKeys          []string `json:"eliminated_hypotheses,omitempty"`
+	Reason                  string   `json:"reason,omitempty"` // why the plan is empty
+	Tools                   []string `json:"-"`
 }
 
 // Live reports whether a hypothesis still competes (not refuted).
@@ -213,10 +222,28 @@ func Score(in Input) Plan {
 	k = min(k, MaxChecks*MaxChecks) // agents stages plan K per agent
 	p := Plan{Version: Version, At: in.Now, Digest: Digest(in.Hypotheses), Candidates: len(in.Candidates)}
 	var live []evidence.Hypothesis
+	refutedKeys := map[string]bool{}
 	for _, h := range in.Hypotheses {
 		if Live(h) {
 			live = append(live, h)
+		} else if h.Status == evidence.HypRefuted && h.Key != "" {
+			refutedKeys[h.Key] = true
 		}
+	}
+	if in.Previous != nil {
+		prevBears := map[string]bool{}
+		for _, pc := range in.Previous.Checks {
+			for _, k := range pc.Bears {
+				prevBears[k] = true
+			}
+		}
+		for k := range refutedKeys {
+			if len(prevBears) == 0 || prevBears[k] {
+				p.EliminatedKeys = append(p.EliminatedKeys, k)
+			}
+		}
+		sort.Strings(p.EliminatedKeys)
+		p.EliminatedSincePrevious = len(p.EliminatedKeys)
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].Key < live[j].Key })
 	p.Live = len(live)
@@ -229,9 +256,11 @@ func Score(in Input) Plan {
 		return p
 	}
 	hypTokens := make([]map[string]bool, len(live))
+	hypArchs := make([][]Archetype, len(live))
 	weights := make([]float64, len(live))
 	for i, h := range live {
 		hypTokens[i] = tokens(h.Statement)
+		hypArchs[i] = matchArchetypes(h.Statement)
 		weights[i] = weight(h.Status)
 	}
 	var scored []Check
@@ -239,10 +268,20 @@ func Score(in Input) Plan {
 		ct := checkTokens(d)
 		rel := make([]float64, len(live))
 		var bears []string
+		var targetObs []string
+		seenObs := map[string]bool{}
 		for i := range live {
-			rel[i] = relevance(ct, hypTokens[i])
+			lex := relevance(ct, hypTokens[i])
+			dom, obs := archetypeRelevance(d.Name, ct, hypArchs[i])
+			rel[i] = math.Max(lex, dom)
 			if rel[i] > 0 {
 				bears = append(bears, live[i].Key)
+				for _, o := range obs {
+					if !seenObs[o] {
+						seenObs[o] = true
+						targetObs = append(targetObs, o)
+					}
+				}
 			}
 		}
 		disc := discrimination(rel, weights)
@@ -250,7 +289,7 @@ func Score(in Input) Plan {
 			disc = 0.7*disc + 0.3*math.Min(s, 1)
 		}
 		c := Check{Tool: d.Name, Discrimination: round(disc), Reliability: reliability(d.Trust),
-			Freshness: freshness(d.Name, p.Digest, in.Previous, in.Now), Bears: bears}
+			Freshness: freshness(d.Name, p.Digest, in.Previous, in.Now), Bears: bears, TargetObservations: targetObs}
 		c.Penalty = round(penalty(d.Labels[LabelLatency], "medium", 0, 0.05, 0.15) +
 			penalty(d.Labels[LabelCost], "low", 0, 0.05, 0.15) + penalty(d.Labels[LabelLoad], "low", 0, 0.05, 0.1))
 		c.Score = round(c.Discrimination*c.Reliability*c.Freshness - c.Penalty)
