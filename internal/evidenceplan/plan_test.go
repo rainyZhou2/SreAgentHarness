@@ -186,3 +186,51 @@ func (denyAll) Evaluate(d *tools.Descriptor, _ string) policy.Decision {
 func (denyAll) BuildIntent(tools.Descriptor, domain.ToolCall, string, policy.Decision) domain.ActionIntent {
 	return domain.ActionIntent{}
 }
+
+func TestDomainArchetypeMappingAndEliminatedHypothesisTracking(t *testing.T) {
+	sreCatalog := []tools.Descriptor{
+		desc("inference.diagnose", "Serving state of an inference service", domain.RiskR0, nil),
+		desc("inference.trace", "Correlate spans with eTrace off-CPU waits", domain.RiskR0, nil),
+		desc("gpu.status", "DCGM GPU health and XID errors", domain.RiskR0, nil),
+		desc("gitops.history", "ArgoCD deployment sync history", domain.RiskR0, nil),
+	}
+
+	// Competing Chinese & English domain hypotheses without literal tool-name words (§6.4):
+	// h1: 未缓存输入增加 (uncached prompt spike)
+	// h2: 调度等待 / 主机等待 (host scheduling wait)
+	// h3: 版本回归 (version regression)
+	hs := []evidence.Hypothesis{
+		hyp("h1", "未缓存输入增加导致 Prefill 计算饱和", evidence.HypOpen),
+		hyp("h2", "主机调度等待与跨节点等待", evidence.HypOpen),
+		hyp("h3", "发布后新版本回归", evidence.HypOpen),
+	}
+	first := Score(Input{Hypotheses: hs, Candidates: sreCatalog, Now: now, K: 3})
+	if len(first.Checks) != 3 {
+		t.Fatalf("expected 3 discriminating domain checks, got %+v", first.Checks)
+	}
+	planned := map[string]Check{}
+	for _, c := range first.Checks {
+		planned[c.Tool] = c
+	}
+	if _, ok := planned["inference.diagnose"]; !ok {
+		t.Fatalf("expected inference.diagnose for uncached prompt spike, got %+v", first.Checks)
+	}
+	if _, ok := planned["inference.trace"]; !ok {
+		t.Fatalf("expected inference.trace for host scheduling wait, got %+v", first.Checks)
+	}
+	if _, ok := planned["gitops.history"]; !ok {
+		t.Fatalf("expected gitops.history for version regression, got %+v", first.Checks)
+	}
+	if len(planned["inference.diagnose"].TargetObservations) == 0 {
+		t.Fatalf("expected target observations on inference.diagnose: %+v", planned["inference.diagnose"])
+	}
+
+	// Suppose inference.trace and gitops.history refuted h2 and h3; next planning pass
+	// must record EliminatedSincePrevious = 2 ([h2, h3]).
+	hs[1].Status = evidence.HypRefuted
+	hs[2].Status = evidence.HypRefuted
+	second := Score(Input{Hypotheses: hs, Candidates: sreCatalog, Previous: &first, Now: now.Add(2 * time.Minute), K: 2})
+	if second.EliminatedSincePrevious != 2 || len(second.EliminatedKeys) != 2 || second.EliminatedKeys[0] != "h2" || second.EliminatedKeys[1] != "h3" {
+		t.Fatalf("expected 2 eliminated competing hypotheses tracked, got count=%d keys=%v", second.EliminatedSincePrevious, second.EliminatedKeys)
+	}
+}
