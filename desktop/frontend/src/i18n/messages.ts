@@ -656,6 +656,9 @@ export const en = {
   "governance.reason": "Reason",
   "governance.version": "Version",
   "governance.adminOnly": "Governance data requires the admin role.",
+  "governance.localModeTitle": "Local single-user runtime",
+  "governance.localModeBody":
+    "Multi-tenant RBAC audit and token revocation streams run on Remote Harness servers. In local mode, run traces and action approvals are recorded in your local SQLite workspace.",
 
   "lock.title": "Session locked",
   "lock.body": "Your session was locked after inactivity. Unlock to refresh your sign-in.",
@@ -1344,6 +1347,9 @@ export const zh: Record<MessageKey, string> = {
   "governance.reason": "原因",
   "governance.version": "版本",
   "governance.adminOnly": "治理数据需要 admin 角色。",
+  "governance.localModeTitle": "当前为本机单用户运行模式",
+  "governance.localModeBody":
+    "多租户 RBAC 审计与令牌吊销流在连接远程 Harness 服务端时启用；本机运行模式下，执行轨迹与动作审批直接记录在本机 SQLite 工作区中。",
 
   "lock.title": "会话已锁定",
   "lock.body": "会话因长时间无操作而锁定。解锁后刷新登录状态。",

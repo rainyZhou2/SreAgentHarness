@@ -2,15 +2,17 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { toDesktopError } from "../../bridge/errors";
-import { Icon } from "../../components/ui/Icon";
 import { ErrorMessage } from "../../components/ui/ErrorState";
+import { Icon } from "../../components/ui/Icon";
+import { StatePanel } from "../../components/ui/StatePanel";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useModelCatalog } from "../../hooks/useModelCatalog";
 import { useI18n } from "../../i18n/I18nProvider";
+import { modelDisplayName, presetFor, type ModelRecord } from "../../lib/modelCatalog";
 import { qk } from "../../lib/queryKeys";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
 import { ModelEditorDialog } from "./ModelEditorDialog";
-import { modelDisplayName, presetFor, type ModelRecord } from "../../lib/modelCatalog";
 import "./ModelSettings.css";
 
 export function ModelSettings({ canEdit }: { canEdit: boolean }) {
@@ -26,12 +28,13 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
   const currentModel = current?.model ?? "";
   const configured = current?.tenant_configured ?? false;
   const currentRecord = catalog.models.find((model) => model.spec.model === currentModel);
-  const currentLabel =
-    !configured && (currentModel === "" || currentModel === "rule-based-sre")
-      ? t("models.notConfigured")
-      : currentRecord
-        ? modelDisplayName(currentRecord.spec, presetFor(currentRecord.spec))
-        : currentModel;
+  const isUnconfigured =
+    !configured && (currentModel === "" || currentModel === "rule-based-sre");
+  const currentLabel = isUnconfigured
+    ? t("models.notConfigured")
+    : currentRecord
+      ? modelDisplayName(currentRecord.spec, presetFor(currentRecord.spec))
+      : currentModel;
 
   function refresh() {
     void queryClient.invalidateQueries({ queryKey: qk.extensions(scope) });
@@ -45,50 +48,53 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
   }
 
   return (
-    <section className="settings-card" aria-labelledby="settings-models-heading">
-      <header className="settings-card__head">
-        <span className="settings-card__icon" aria-hidden="true">
-          <Icon name="cpu" />
-        </span>
-        <div>
-          <h3 id="settings-models-heading">{t("models.title")}</h3>
-          <p>{t("models.hint")}</p>
-        </div>
-      </header>
-
+    <div className="settings-models-stack">
       <div className="settings-model-current">
-        <div>
-          <span className="field-label">{t("models.current")}</span>
+        <span className="settings-model-current__icon" aria-hidden="true">
+          <Icon name="cpu" size={18} />
+        </span>
+        <div className="settings-model-current__body">
+          <div className="settings-model-current__top">
+            <span className="field-label">{t("models.current")}</span>
+            <StatusBadge
+              tone={configured ? "positive" : isUnconfigured ? "warning" : "info"}
+              label={
+                configured
+                  ? t("models.configured")
+                  : isUnconfigured
+                    ? t("models.noModels")
+                    : t("models.workspaceDefault")
+              }
+            />
+          </div>
           <strong className="mono">{currentLabel}</strong>
-          <p className="note">
-            {configured
-              ? t("models.configured")
-              : currentModel === "rule-based-sre" || currentModel === ""
-                ? t("models.notConfigured")
-                : t("models.workspaceDefault")}
-          </p>
         </div>
         <button
           type="button"
-          className="btn btn-sm"
+          className="btn btn-primary btn-sm"
           onClick={() => {
             setEditing(null);
             setEditorOpen(true);
           }}
           disabled={!canEdit}
         >
-          <Icon name="plus" />
+          <Icon name="plus" size={14} />
           {t("models.add")}
         </button>
       </div>
 
-      {!canEdit ? <p className="note">{t("models.adminOnly")}</p> : null}
+      {!canEdit ? <p className="note note--warning">{t("models.adminOnly")}</p> : null}
       {query.isError ? <ErrorMessage error={toDesktopError(query.error)} /> : null}
 
       {query.isPending ? (
-        <p className="note">{t("common.loading")}</p>
+        <StatePanel tone="loading" title={t("common.loading")} compact />
       ) : catalog.models.length === 0 ? (
-        <p className="note">{t("models.none")}</p>
+        <StatePanel
+          tone="empty"
+          icon="cpu"
+          title={t("models.none")}
+          body={t("models.defaultHint")}
+        />
       ) : (
         <div className="settings-model-list">
           {catalog.models.map((model) => {
@@ -109,15 +115,21 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
                   {preset.mark}
                 </span>
                 <span className="settings-model-row__main">
-                  <span>{modelDisplayName(model.spec, preset)}</span>
+                  <span className="settings-model-row__title">
+                    {modelDisplayName(model.spec, preset)}
+                  </span>
                   <span className="note">
                     {preset.name} · {model.spec.model} · {model.name}
                     {model.spec.base_url ? ` · ${model.spec.base_url}` : ""}
                   </span>
                 </span>
                 <span className="settings-model-row__meta">
-                  {model.spec.default ? <span className="chip chip--accent">{t("models.default")}</span> : null}
-                  <span className="note">{model.enabled ? t("models.enabled") : t("models.disabled")}</span>
+                  {model.spec.default ? (
+                    <span className="chip chip--accent">{t("models.default")}</span>
+                  ) : null}
+                  <span className="chip">
+                    {model.enabled ? t("models.enabled") : t("models.disabled")}
+                  </span>
                 </span>
               </button>
             );
@@ -125,8 +137,12 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
         </div>
       )}
 
-      <p className="note">{t("models.keyStored")}</p>
-      <p className="note">{t("models.defaultHint")}</p>
+      <div className="settings-model-footnote">
+        <Icon name="lock" size={13} />
+        <span>
+          {t("models.keyStored")} {t("models.defaultHint")}
+        </span>
+      </div>
 
       {editorOpen ? (
         <ModelEditorDialog
@@ -136,6 +152,6 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
           onSaved={saved}
         />
       ) : null}
-    </section>
+    </div>
   );
 }

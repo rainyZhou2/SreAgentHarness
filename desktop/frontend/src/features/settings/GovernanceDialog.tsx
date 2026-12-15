@@ -14,33 +14,34 @@ import "./GovernanceDialog.css";
 
 type Tab = "audit" | "roles" | "revocations";
 
-function useGovernanceQueries(scope: string, tab: Tab) {
+function useGovernanceQueries(scope: string, tab: Tab, enabled: boolean) {
   const audit = useQuery({
     queryKey: ["governance", "audit", scope],
     queryFn: () => bridge.listAudit(100),
-    enabled: tab === "audit",
+    enabled: enabled && tab === "audit",
     staleTime: 10_000,
   });
   const roles = useQuery({
     queryKey: ["governance", "roles", scope],
     queryFn: () => bridge.listRoleBindings(),
-    enabled: tab === "roles",
+    enabled: enabled && tab === "roles",
     staleTime: 30_000,
   });
   const revocations = useQuery({
     queryKey: ["governance", "revocations", scope],
     queryFn: () => bridge.listRevocations(100),
-    enabled: tab === "revocations",
+    enabled: enabled && tab === "revocations",
     staleTime: 30_000,
   });
   return { audit, roles, revocations };
 }
 
-export function GovernanceDialog({ onClose }: { onClose: () => void }) {
+export function GovernancePanel() {
   const { t, locale } = useI18n();
-  const { scope, whoami } = useConnection();
+  const { scope, whoami, mode } = useConnection();
   const [tab, setTab] = useState<Tab>("audit");
-  const queries = useGovernanceQueries(scope, tab);
+  const isRemote = mode === "remote";
+  const queries = useGovernanceQueries(scope, tab, isRemote);
   const admin = whoami?.roles?.includes("admin") ?? false;
 
   const active =
@@ -51,52 +52,103 @@ export function GovernanceDialog({ onClose }: { onClose: () => void }) {
       : tab === "roles"
         ? queries.roles.data?.skipped
         : queries.revocations.data?.skipped;
+  const localBindings: RoleBinding[] = (whoami?.roles ?? []).map((role) => ({
+    principal_id: whoami?.subject || "desktop",
+    role,
+    created_by: "local-runtime",
+    created_at: "",
+  }));
 
   return (
-    <Dialog title={t("governance.title")} onClose={onClose} wide>
-      <div className="governance-tabs" role="tablist">
-        {(["audit", "roles", "revocations"] as Tab[]).map((value) => (
+    <div className="governance-panel">
+      <div className="governance-toolbar">
+        <div className="governance-tabs" role="tablist">
+          {(["audit", "roles", "revocations"] as Tab[]).map((value) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={tab === value}
+              className="governance-tab"
+              onClick={() => setTab(value)}
+            >
+              {value === "audit"
+                ? t("governance.audit")
+                : value === "roles"
+                  ? t("governance.roles")
+                  : t("governance.revocations")}
+            </button>
+          ))}
+        </div>
+        {isRemote ? (
           <button
-            key={value}
             type="button"
-            role="tab"
-            aria-selected={tab === value}
-            className="governance-tab"
-            onClick={() => setTab(value)}
+            className="btn btn-sm"
+            onClick={() => void active.refetch()}
+            disabled={active.isFetching}
           >
-            {value === "audit"
-              ? t("governance.audit")
-              : value === "roles"
-                ? t("governance.roles")
-                : t("governance.revocations")}
+            {t("common.refresh")}
           </button>
-        ))}
+        ) : null}
       </div>
 
-      {!admin ? <p className="note note--warning">{t("governance.adminOnly")}</p> : null}
-      {active.isPending ? (
-        <StatePanel tone="loading" title={t("governance.loading")} compact />
-      ) : null}
-      {active.isError ? (
-        <div role="alert">
-          <p className="note note--danger">{t("governance.error")}</p>
-          <ErrorMessage error={toDesktopError(active.error)} />
-          <button type="button" className="btn btn-sm" onClick={() => void active.refetch()}>
-            {t("common.retry")}
-          </button>
-        </div>
-      ) : null}
-      {skipped ? <p className="note note--warning">{t("governance.partial")}</p> : null}
+      {!isRemote ? (
+        tab === "roles" && localBindings.length > 0 ? (
+          <>
+            <StatePanel
+              tone="info"
+              icon="shield"
+              title={t("governance.localModeTitle")}
+              body={t("governance.localModeBody")}
+              compact
+            />
+            <RolesTable bindings={localBindings} locale={locale} />
+          </>
+        ) : (
+          <StatePanel
+            tone="info"
+            icon="shield"
+            title={t("governance.localModeTitle")}
+            body={t("governance.localModeBody")}
+          />
+        )
+      ) : (
+        <>
+          {!admin ? <p className="note note--warning">{t("governance.adminOnly")}</p> : null}
+          {active.isPending ? (
+            <StatePanel tone="loading" title={t("governance.loading")} compact />
+          ) : null}
+          {active.isError ? (
+            <div className="governance-alert" role="alert">
+              <p className="note note--danger">{t("governance.error")}</p>
+              <ErrorMessage error={toDesktopError(active.error)} />
+              <button type="button" className="btn btn-sm" onClick={() => void active.refetch()}>
+                {t("common.retry")}
+              </button>
+            </div>
+          ) : null}
+          {skipped ? <p className="note note--warning">{t("governance.partial")}</p> : null}
 
-      {tab === "audit" && queries.audit.data ? (
-        <AuditTable entries={queries.audit.data.entries} locale={locale} />
-      ) : null}
-      {tab === "roles" && queries.roles.data ? (
-        <RolesTable bindings={queries.roles.data.bindings} locale={locale} />
-      ) : null}
-      {tab === "revocations" && queries.revocations.data ? (
-        <RevocationsTable revocations={queries.revocations.data.revocations} locale={locale} />
-      ) : null}
+          {tab === "audit" && queries.audit.data ? (
+            <AuditTable entries={queries.audit.data.entries} locale={locale} />
+          ) : null}
+          {tab === "roles" && queries.roles.data ? (
+            <RolesTable bindings={queries.roles.data.bindings} locale={locale} />
+          ) : null}
+          {tab === "revocations" && queries.revocations.data ? (
+            <RevocationsTable revocations={queries.revocations.data.revocations} locale={locale} />
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function GovernanceDialog({ onClose }: { onClose: () => void }) {
+  const { t } = useI18n();
+  return (
+    <Dialog title={t("governance.title")} onClose={onClose} wide>
+      <GovernancePanel />
     </Dialog>
   );
 }
@@ -104,7 +156,14 @@ export function GovernanceDialog({ onClose }: { onClose: () => void }) {
 function AuditTable({ entries, locale }: { entries: AuditEntry[]; locale: "en" | "zh" }) {
   const { t } = useI18n();
   if (entries.length === 0) {
-    return <StatePanel tone="empty" title={t("governance.empty")} compact />;
+    return (
+      <StatePanel
+        tone="empty"
+        icon="shield"
+        title={t("governance.empty")}
+        body={t("settings.governanceHint")}
+      />
+    );
   }
   return (
     <div className="governance-table-wrap">
@@ -144,7 +203,14 @@ function AuditTable({ entries, locale }: { entries: AuditEntry[]; locale: "en" |
 function RolesTable({ bindings, locale }: { bindings: RoleBinding[]; locale: "en" | "zh" }) {
   const { t } = useI18n();
   if (bindings.length === 0) {
-    return <StatePanel tone="empty" title={t("governance.empty")} compact />;
+    return (
+      <StatePanel
+        tone="empty"
+        icon="shield"
+        title={t("governance.empty")}
+        body={t("settings.governanceHint")}
+      />
+    );
   }
   return (
     <div className="governance-table-wrap">
@@ -161,9 +227,11 @@ function RolesTable({ bindings, locale }: { bindings: RoleBinding[]; locale: "en
           {bindings.map((binding) => (
             <tr key={`${binding.principal_id}-${binding.role}`}>
               <td className="mono">{binding.principal_id}</td>
-              <td>{binding.role}</td>
+              <td>
+                <span className="chip">{binding.role}</span>
+              </td>
               <td className="mono">{binding.created_by}</td>
-              <td>{formatDateTime(binding.created_at, locale)}</td>
+              <td>{binding.created_at ? formatDateTime(binding.created_at, locale) : "—"}</td>
             </tr>
           ))}
         </tbody>
@@ -181,7 +249,14 @@ function RevocationsTable({
 }) {
   const { t } = useI18n();
   if (revocations.length === 0) {
-    return <StatePanel tone="empty" title={t("governance.empty")} compact />;
+    return (
+      <StatePanel
+        tone="empty"
+        icon="shield"
+        title={t("governance.empty")}
+        body={t("settings.governanceHint")}
+      />
+    );
   }
   return (
     <div className="governance-table-wrap">
