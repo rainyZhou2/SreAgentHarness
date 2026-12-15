@@ -97,9 +97,18 @@ export function MemoryDialog() {
   return (
     <Dialog title={t("memory.title")} onClose={close} wide className="dialog--memory">
       <div className="memory-head">
-        <p className="note">{t("memory.hint")}</p>
-        <button type="button" className="btn btn-sm" onClick={openAdd}>
-          <Icon name="plus" />
+        <span className="memory-head__icon" aria-hidden="true">
+          <Icon name="book" size={17} />
+        </span>
+        <div className="memory-head__body">
+          <div className="memory-head__title-row">
+            <strong>{t("memory.title")}</strong>
+            <span className="chip mono">{memories.length}</span>
+          </div>
+          <p className="note">{t("memory.hint")}</p>
+        </div>
+        <button type="button" className="btn btn-primary btn-sm" onClick={openAdd}>
+          <Icon name="plus" size={14} />
           {t("memory.add")}
         </button>
       </div>
@@ -120,10 +129,11 @@ export function MemoryDialog() {
             <label className="field">
               <span className="field-label">{t("memory.key")}</span>
               <input
-                className="input"
+                className="input mono"
                 value={key}
                 onChange={(event) => setKey(event.target.value)}
                 disabled={editing !== null || save.isPending}
+                placeholder="timezone / cluster / language"
                 maxLength={64}
               />
             </label>
@@ -158,7 +168,9 @@ export function MemoryDialog() {
           <ErrorMessage error={toDesktopError(query.error)} />
         </div>
       ) : memories.length === 0 ? (
-        <StatePanel tone="empty" title={t("memory.empty")} compact />
+        <div className="memory-empty">
+          <StatePanel tone="empty" icon="book" title={t("memory.empty")} />
+        </div>
       ) : (
         <div className="memory-list">
           {memories.map((memory) => (
@@ -168,10 +180,20 @@ export function MemoryDialog() {
                 <span className="memory-row__value">{memory.content}</span>
               </div>
               <div className="memory-row__actions">
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(memory)}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => openEdit(memory)}
+                >
+                  <Icon name="pencil" size={13} />
                   {t("memory.edit")}
                 </button>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDeleting(memory)}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setDeleting(memory)}
+                >
+                  <Icon name="trash" size={13} />
                   {t("memory.delete")}
                 </button>
               </div>
@@ -188,7 +210,12 @@ export function MemoryDialog() {
             <button type="button" className="btn btn-sm" onClick={() => setDeleting(null)}>
               {t("common.cancel")}
             </button>
-            <button type="button" className="btn btn-danger btn-sm" onClick={() => remove.mutate(deleting)} disabled={remove.isPending}>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              onClick={() => remove.mutate(deleting)}
+              disabled={remove.isPending}
+            >
               {remove.isPending ? t("common.submitting") : t("memory.delete")}
             </button>
           </div>
