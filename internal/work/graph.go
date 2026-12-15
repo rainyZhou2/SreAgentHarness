@@ -369,6 +369,21 @@ func Narrow(parent, child Constraints) (Constraints, error) {
 	case parent.MaxCostUSD > 0 && out.MaxCostUSD > parent.MaxCostUSD:
 		return out, invalidf("a child Work cannot have a larger cost budget than its parent")
 	}
+	if len(parent.AllowedTools) > 0 {
+		if len(out.AllowedTools) == 0 {
+			out.AllowedTools = append([]string(nil), parent.AllowedTools...)
+		} else {
+			allow := make(map[string]bool, len(parent.AllowedTools))
+			for _, t := range parent.AllowedTools {
+				allow[t] = true
+			}
+			for _, t := range out.AllowedTools {
+				if !allow[t] {
+					return out, invalidf("a child Work cannot allow tool %q outside its parent's allowed_tools", t)
+				}
+			}
+		}
+	}
 	return out, nil
 }
 

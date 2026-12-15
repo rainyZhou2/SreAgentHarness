@@ -18,7 +18,8 @@
 4. Pod 模板使用 `nvidia.com/gpu` 或具体 `nvidia.com/mig-*` 资源，数量与 `gpus_per_replica` 一致。通过 nodeSelector 的 `sre-harness.io/pool` 和 `nvidia.com/gpu.product` 划分资源池与型号，缺省维度使用通配范围。DCGM 数据源应限定在该 Kubernetes 集群，闲置设备要求 pod 标签为空，MIG 数据需要 GPU_I_PROFILE。预检按节点交集计算 `floor(min(调度余量, 同节点 DCGM 空闲设备量) / 单副本卡数)` 并拒绝跨节点错配、过期或不完整的读数。
 5. 在 prefill 或 decode 下设置 `max_pending_gpus` 限制租户在该范围内未结的 GPU 数。设置 `cooldown` 控制连续扩缩容间隔，默认 2 分钟。相同范围应使用一致的额度。控制库按节点记录预留，实际绑定由 Kubernetes 决定。其他调度器、调度插件、存储拓扑和外部写入仍可能改变结果。
 6. 如需并行启用止损与只读根因调查，在 `ai_infra` 中设置 `"parallel_incident": true`。配置 `tpot_slo_seconds` 或 `stream_break_slo_ratio`（需同时指定 `metrics.stream_breaks`）后，系统会在首 Token 正常但流式输出劣化或中断时触发独立事故事件并纳入恢复目标。配置 `ingress` 段可启用网关有效请求分母的达标率验收（默认 `"mode": "shadow"` 对照旧判定，`"enforce"` 升为主判定并支持分层 `strata`）。
-7. 可选启用 `kubesentinel` 段将指定 Deployment 的扩容委托给独立的 KubeSentinel Operator（创建带确定性名称、幂等键与请求摘要的 `ActionRequest`，并在 `wait_timeout` 内核验真实写入回执）。已委托目标自动关闭 Harness 直连 `deployment.scale`，超时或断联仅进入 `EFFECT_UNKNOWN` 只读对账或转人工，绝不切换回直写。
+7. 可选启用 `kubesentinel` 段将指定 Deployment 的扩容委托给独立的 KubeSentinel Operator（创建带确定性名称、幂等键与请求摘要的 `ActionRequest`，并在 `wait_timeout` 内核验真实写入回执）。如需长期等待外部审批而不占用 Worker，可配置 `durable_approval_timeout`（最长 24 小时）：请求受理后立即释放 Worker，按周期执行只读 `Inspect` 并在进程重启后继续等待，任务取消时通过 `CancelExternal` 撤回未生效请求。已委托目标自动关闭 Harness 直连 `deployment.scale`，超时或断联仅进入 `EFFECT_UNKNOWN` / `MANUAL_RECOVERY` 只读对账或转人工，绝不切换回直写。
+8. 扩容收敛与副本生命周期按 Pod UID 与实际分配的 GPU UUID 逐副本追踪五个里程碑（预检、调度绑定、模型加载、首次响应、稳定达标），区分 `no_gpu_pending`、`slow_model_load`、`no_traffic_routed` 与 `request_timeout` 四类未按时就绪原因。审批卡通过 `GET /api/actions/{id}/approval-card` 展示目标版本、字段级 Diff、数据来源（`server_dry_run` 或 `local_computed`）、预计影响、回退前提与验证窗口。
 
 ## 诊断与恢复
 
@@ -95,7 +96,7 @@
 | GPU 节省 | 配对复核样本的平均基线减实际费用，单位为美元，允许负值 |
 | 验证恢复率 | 所有有效事故中，成功且满足同代机器目标的比例 |
 
-无样本返回 `value: null` 和 `samples: 0`。推荐按模板版本、服务集合、动作版本和目标分组，要求至少三次安全复核、单一生效原动作、验证恢复率至少 80%。出现回滚、次生事故、未决效果或不安全动作时阻止该组推荐。读取报表不会产生写操作。
+无样本返回 `value: null` 和 `samples: 0`。推荐按模板版本、服务集合、动作版本和目标分组，要求至少三次安全复核、单一生效原动作、验证恢复率至少 80%。出现回滚、次生事故、未决效果、复核过期或不安全动作时阻止该组推荐，并在 `invalidated_recommendations` 中记录被推翻的方案与触发样本，供下游预授权动作追溯受影响范围。Runbook 召回按租户、资源权限、审批与脱敏标记、适用版本及有效期过滤，过期、已撤回（`REVOKED`）及跨租户条目不召回。读取报表不会产生写操作。
 
 ## 基于历史复核的自动执行
 

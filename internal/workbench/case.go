@@ -36,8 +36,9 @@ type Case struct {
 	// "production" R1 actions need approval too.
 	Environment string `json:"environment,omitempty"`
 
-	Templates []work.Template `json:"templates,omitempty"`
-	Rules     []eventing.Rule `json:"rules,omitempty"`
+	Templates  []work.Template  `json:"templates,omitempty"`
+	Rules      []eventing.Rule  `json:"rules,omitempty"`
+	EventGoals []work.EventGoal `json:"event_goals,omitempty"`
 	// Work creates the Work directly; Signals may create (through Rules)
 	// and attach to Works. At least one of them is required.
 	Work    *WorkSpec `json:"work,omitempty"`

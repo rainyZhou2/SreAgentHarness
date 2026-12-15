@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go-sre-harness/internal/cpkit"
@@ -92,6 +93,9 @@ type Constraints struct {
 	// confidential | restricted; default internal). Data above the
 	// deployment's model limit is never sent to a model provider.
 	DataClass string `json:"data_class,omitempty"`
+	// AllowedTools optionally restricts the tools any run or investigator
+	// branch of this Work (and its child Works) may invoke.
+	AllowedTools []string `json:"allowed_tools,omitempty"`
 }
 
 // Production write modes.
@@ -169,6 +173,24 @@ func (g *GoalSpec) Normalize() error {
 	}
 	if g.Constraints.MaxCostUSD < 0 {
 		return invalidf("max_cost_usd must not be negative")
+	}
+	if len(g.Constraints.AllowedTools) > 128 {
+		return invalidf("too many allowed_tools")
+	}
+	if len(g.Constraints.AllowedTools) > 0 {
+		seen := make(map[string]bool, len(g.Constraints.AllowedTools))
+		tools := make([]string, 0, len(g.Constraints.AllowedTools))
+		for _, raw := range g.Constraints.AllowedTools {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				return invalidf("allowed_tools cannot contain empty names")
+			}
+			if !seen[trimmed] {
+				seen[trimmed] = true
+				tools = append(tools, trimmed)
+			}
+		}
+		g.Constraints.AllowedTools = tools
 	}
 	switch g.Constraints.DataClass {
 	case "":

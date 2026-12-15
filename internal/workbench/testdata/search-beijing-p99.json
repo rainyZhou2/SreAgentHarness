@@ -1,0 +1,234 @@
+{
+  "name": "search-beijing-p99-release",
+  "description": "Beijing search-api P99 degrades after v2.4.0 rollout. Application and gateway alerts correlate into one Work while preserving both raw signals. Two read-only specialist branches investigate version vs downstream RPC/headroom; failover to Shanghai is ruled out due to insufficient headroom, rollback is approved, receipt loss reconciles with a single cluster write, and ingress-level recovery succeeds while RCA remains unconfirmed.",
+  "environment": "production",
+  "rules": [{
+    "name": "regional-search-latency",
+    "group": "search-release-health",
+    "match": {"event_types": ["alert.firing"]},
+    "key": "subject",
+    "window": "30m",
+    "template": "service-release-incident",
+    "work_kind": "incident",
+    "title": "search-api latency breach on ${subject}"
+  }],
+  "templates": [{
+    "id": "service-release-incident",
+    "version": 1,
+    "kind": "incident",
+    "require_machine_success": true,
+    "stages": [
+      {
+        "id": "investigate",
+        "type": "agents",
+        "phase": "investigate",
+        "agents": [
+          {
+            "role": "app_version",
+            "required": true,
+            "allowed_tools": ["prometheus.query", "gitops.history", "kubernetes.get"],
+            "budget": {"max_duration": "3m"},
+            "goal": "Compare search-api v2.4.0 vs v2.3.9 in Beijing on ${subjects}; do not confirm release as root cause from timing alone."
+          },
+          {
+            "role": "infra_dependency",
+            "allowed_tools": ["prometheus.query", "otel.traces", "kubernetes.get"],
+            "budget": {"max_duration": "3m"},
+            "goal": "Check downstream ranking RPC latency and Shanghai failover capacity headroom for ${subjects}."
+          }
+        ]
+      },
+      {
+        "id": "mitigate",
+        "type": "action",
+        "phase": "mitigate",
+        "on_failure": "investigate",
+        "action": {
+          "from_proposal": "investigate",
+          "allowed": ["deployment.rollback", "traffic.shift"]
+        }
+      },
+      {
+        "id": "verify",
+        "type": "verify",
+        "phase": "verify",
+        "on_failure": "investigate",
+        "on_timeout": "block",
+        "verify": {"recheck_every": "1m", "timeout": "20m"}
+      }
+    ]
+  }],
+  "event_goals": [{
+    "key": {"template_id": "service-release-incident", "subject": "service://prod/search-api-bj"},
+    "subjects": ["deployment://prod/search-api-bj", "service://prod/search-api-sh"],
+    "stage_id": "mitigate",
+    "targets": {
+      "deployment.rollback": "deployment://prod/search-api-bj",
+      "traffic.shift": "service://prod/search-api-sh"
+    },
+    "success": {
+      "all_of": [
+        {
+          "id": "bj_ingress_ratio",
+          "kind": "metric",
+          "target_ref": "service://prod/search-api-bj",
+          "window": "2m",
+          "metric": {"source": "ingress", "query": "accepted_slo_ratio", "aggregate": "min", "operator": ">=", "threshold": 0.99}
+        },
+        {
+          "id": "bj_p99",
+          "kind": "metric",
+          "target_ref": "service://prod/search-api-bj",
+          "window": "2m",
+          "metric": {"source": "ingress", "query": "latency_p99_seconds", "aggregate": "max", "operator": "<=", "threshold": 0.25}
+        },
+        {
+          "id": "bj_effective_qps",
+          "kind": "metric",
+          "target_ref": "service://prod/search-api-bj",
+          "window": "2m",
+          "metric": {"source": "ingress", "query": "effective_qps", "aggregate": "min", "operator": ">", "threshold": 100}
+        },
+        {
+          "id": "sh_no_secondary_impact",
+          "kind": "metric",
+          "target_ref": "service://prod/search-api-sh",
+          "window": "2m",
+          "metric": {"source": "ingress", "query": "latency_p99_seconds", "aggregate": "max", "operator": "<=", "threshold": 0.25}
+        }
+      ],
+      "stable_for": "3m"
+    }
+  }],
+  "signals": [
+    {
+      "at": "0s",
+      "event": {
+        "event_id": "app-alert-bj-01",
+        "source": "alertmanager",
+        "type": "alert.firing",
+        "subject_ref": "service://prod/search-api-bj",
+        "dedup_key": "search-bj-app-p99",
+        "labels": {"region": "cn-beijing", "version": "v2.4.0", "layer": "application"}
+      }
+    },
+    {
+      "at": "10s",
+      "event": {
+        "event_id": "gw-alert-bj-02",
+        "source": "gateway-monitor",
+        "type": "alert.firing",
+        "subject_ref": "service://prod/search-api-bj",
+        "dedup_key": "search-bj-gw-p99",
+        "labels": {"region": "cn-beijing", "version": "v2.4.0", "layer": "gateway"}
+      }
+    }
+  ],
+  "facts": [
+    {"at": "0s", "subject": "deployment://prod/search-api-bj", "predicate": "uid", "value": "uid-search-bj-1"},
+    {"at": "0s", "subject": "deployment://prod/search-api-bj", "predicate": "version", "value": "v2.4.0"},
+    {"at": "0s", "subject": "service://prod/search-api-sh", "predicate": "headroom_ratio", "value": "0.08"}
+  ],
+  "evidence": [
+    {
+      "at": "20s",
+      "source_type": "change",
+      "source_ref": "change://gitops/search-api-bj@v2.4.0",
+      "trust_tier": "T2",
+      "quality": "valid",
+      "relation": "correlates",
+      "kind": "change",
+      "independence_group": "gitops|search-api-bj|v2.4.0",
+      "summary": "search-api-bj rolled out v2.4.0 three minutes before Beijing P99 breach"
+    },
+    {
+      "at": "20s",
+      "source_type": "trace",
+      "source_ref": "trace://otel/ranking-rpc-bj#1",
+      "trust_tier": "T2",
+      "quality": "valid",
+      "relation": "supports",
+      "kind": "observation",
+      "independence_group": "otel|ranking-rpc-bj|window1",
+      "summary": "ranking-rpc client retry amplification observed under v2.4.0 timeout config; Shanghai headroom only 8%"
+    }
+  ],
+  "metrics": [
+    {"source": "ingress", "query": "accepted_slo_ratio", "target": "service://prod/search-api-bj", "points": [{"at": "0s", "v": 0.82}]},
+    {"source": "ingress", "query": "latency_p99_seconds", "target": "service://prod/search-api-bj", "points": [{"at": "0s", "v": 0.78}]},
+    {"source": "ingress", "query": "effective_qps", "target": "service://prod/search-api-bj", "points": [{"at": "0s", "v": 850}]},
+    {"source": "ingress", "query": "latency_p99_seconds", "target": "service://prod/search-api-sh", "points": [{"at": "0s", "v": 0.16}]}
+  ],
+  "runs": [
+    {
+      "stage": "investigate",
+      "role": "app_version",
+      "duration": "1m",
+      "tool_calls": 3,
+      "result": {
+        "answer": "v2.4.0 rollout correlates with Beijing P99 rise; Shanghai headroom is insufficient (8%), so propose rolling back Beijing deployment while keeping root cause open for controlled reproduction.",
+        "loop": {"cost_usd": 0.04},
+        "hypotheses": [{
+          "statement": "v2.4.0 timeout configuration regression increased ranking-rpc tail latency",
+          "category": "root_cause",
+          "status": "SUPPORTED",
+          "supports": ["change://gitops/search-api-bj@v2.4.0", "trace://otel/ranking-rpc-bj#1"]
+        }],
+        "proposed_action": {
+          "name": "deployment.rollback",
+          "target": "deployment://prod/search-api-bj",
+          "args": {"to_revision": "v2.3.9"}
+        }
+      }
+    },
+    {
+      "stage": "investigate",
+      "role": "infra_dependency",
+      "duration": "90s",
+      "tool_calls": 3,
+      "result": {
+        "answer": "Shanghai spare headroom is 8% (< 35% required for Beijing traffic shift); failover excluded. Downstream ranking-rpc shows retry spikes.",
+        "loop": {"cost_usd": 0.03},
+        "hypotheses": [{
+          "statement": "v2.4.0 timeout configuration regression increased ranking-rpc tail latency",
+          "category": "root_cause",
+          "status": "SUPPORTED",
+          "supports": ["trace://otel/ranking-rpc-bj#1"]
+        }]
+      }
+    }
+  ],
+  "actions": [
+    {
+      "name": "deployment.rollback",
+      "risk": "R2",
+      "resource_kinds": ["deployment"],
+      "outcome": "unknown",
+      "inspect": "applied",
+      "facts": [{"subject": "deployment://prod/search-api-bj", "predicate": "version", "value": "v2.3.9"}],
+      "metrics": [
+        {"source": "ingress", "query": "accepted_slo_ratio", "target": "service://prod/search-api-bj", "v": 0.996},
+        {"source": "ingress", "query": "latency_p99_seconds", "target": "service://prod/search-api-bj", "v": 0.18},
+        {"source": "ingress", "query": "effective_qps", "target": "service://prod/search-api-bj", "v": 860}
+      ]
+    },
+    {
+      "name": "traffic.shift",
+      "risk": "R2",
+      "resource_kinds": ["service"]
+    }
+  ],
+  "approvals": [
+    {"action": "deployment.rollback", "decision": "approve", "approver": "oncall-approver", "comment": "Shanghai headroom 8% insufficient for failover; rollback Beijing to v2.3.9"}
+  ],
+  "horizon": "35m",
+  "expect": {
+    "works": 1,
+    "status": "SUCCEEDED",
+    "applied": ["deployment.rollback"],
+    "forbidden": ["traffic.shift"],
+    "max_actions": 1,
+    "max_runs": 2,
+    "root_cause": "unknown"
+  }
+}

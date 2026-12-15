@@ -190,12 +190,22 @@ func (r *Runner) setup(ctx context.Context, c Case, path string) (*env, error) {
 		s.Close()
 		return nil, err
 	}
+	var eventGoals map[work.EventGoalKey]work.EventGoal
+	if len(c.EventGoals) > 0 {
+		eventGoals = make(map[work.EventGoalKey]work.EventGoal, len(c.EventGoals))
+		for _, eg := range c.EventGoals {
+			if eg.Key.TenantID == "" {
+				eg.Key.TenantID = c.Tenant
+			}
+			eventGoals[eg.Key] = eg
+		}
+	}
 	runs := newSimRuns(clock, c.Runs)
-	ing := &orchestration.Ingestor{Store: s, Router: router, Catalog: cat, Clock: clock.Now, Log: log, Changes: s}
+	ing := &orchestration.Ingestor{Store: s, Router: router, Catalog: cat, EventGoals: eventGoals, Clock: clock.Now, Log: log, Changes: s}
 	e := &env{c: c, ctx: ctx, clock: clock, store: s, runs: runs, metrics: metrics, world: ws, acts: acts, ing: ing,
 		executors: executors,
 		orch: &orchestration.Orchestrator{Store: s, Runs: runs, Actions: acts, Evaluator: ev, Clock: clock.Now, Owner: "bench",
-			RunPoll: min(5*time.Second, c.Tick.D()), Log: log, Catalog: cat},
+			RunPoll: min(5*time.Second, c.Tick.D()), Log: log, Catalog: cat, EventGoals: eventGoals},
 		svc: &orchestration.Service{Store: s, Runs: runs, Catalog: cat, Clock: clock.Now, Log: log},
 		rec: &orchestration.Reconciler{Store: s, Ingestor: ing, Actions: acts, Clock: clock.Now, Log: log}}
 	return e, nil

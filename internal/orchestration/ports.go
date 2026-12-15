@@ -22,19 +22,23 @@ import (
 
 // RunRequest reserves one non-executable Run until its Work owner is committed.
 type RunRequest struct {
-	WorkID         string
-	Generation     int
-	StageID        string
-	TenantID       string
-	ActorID        string
-	Goal           string
-	ProfileID      string
-	ProfileVersion int64
-	Mode           string
-	Services       []string
-	Labels         map[string]string
-	Source         string
-	IdempotencyKey string
+	WorkID          string
+	Generation      int
+	StageID         string
+	TenantID        string
+	ActorID         string
+	Goal            string
+	ProfileID       string
+	ProfileVersion  int64
+	Mode            string
+	DataClass       string
+	Services        []string
+	ReadOnly        bool
+	AllowedTools    []string
+	ToolsRestricted bool
+	Labels          map[string]string
+	Source          string
+	IdempotencyKey  string
 }
 
 // RunState is what the orchestrator needs from a run.

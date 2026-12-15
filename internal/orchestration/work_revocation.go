@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"time"
 
+	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
 )
 
-func recoverWorkRevocations(ctx context.Context, store *cpsql.Store, runs Runs, tenantID, workID string, generation, limit int) error {
+func recoverWorkRevocations(ctx context.Context, store *cpsql.Store, runs Runs, actions *action.Runtime, tenantID, workID string, generation, limit int) error {
 	revocations, err := store.PendingWorkRevocations(ctx, tenantID, workID, generation, limit)
 	if err != nil {
 		return err
@@ -20,7 +21,7 @@ func recoverWorkRevocations(ctx context.Context, store *cpsql.Store, runs Runs, 
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
-		if err := recoverWorkRevocation(ctx, store, runs, r); err != nil {
+		if err := recoverWorkRevocation(ctx, store, runs, actions, r); err != nil {
 			failures = append(failures, fmt.Errorf("recover Work %s generation %d: %w", r.WorkID, r.Generation, err))
 			if err := store.DeferWorkRevocation(ctx, r); err != nil {
 				failures = append(failures, err)
@@ -30,7 +31,7 @@ func recoverWorkRevocations(ctx context.Context, store *cpsql.Store, runs Runs, 
 	return errors.Join(failures...)
 }
 
-func recoverWorkRevocation(ctx context.Context, store *cpsql.Store, runs Runs, r cpsql.WorkRevocation) error {
+func recoverWorkRevocation(ctx context.Context, store *cpsql.Store, runs Runs, actions *action.Runtime, r cpsql.WorkRevocation) error {
 	if err := store.CloseRevokedWork(ctx, r); err != nil {
 		return err
 	}
@@ -55,6 +56,23 @@ func recoverWorkRevocation(ctx context.Context, store *cpsql.Store, runs Runs, r
 		cancel()
 		if err != nil {
 			failures = append(failures, fmt.Errorf("cancel Run %s: %w", l.RunID, err))
+		}
+	}
+	if actions != nil {
+		acts, err := store.ListActions(ctx, r.TenantID, r.WorkID)
+		if err != nil {
+			return err
+		}
+		for _, a := range acts {
+			if a.Generation > r.Generation || a.State != action.StateDispatched || a.ExternalWait == nil {
+				continue
+			}
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, cerr := actions.CancelExternal(cctx, r.TenantID, a.ID, "work authority revoked")
+			cancel()
+			if cerr != nil {
+				failures = append(failures, fmt.Errorf("cancel external action %s: %w", a.ID, cerr))
+			}
 		}
 	}
 	if err := errors.Join(failures...); err != nil {

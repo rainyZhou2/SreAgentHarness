@@ -781,6 +781,11 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			return d.terminate(work.StatusFailed, fmt.Sprintf("max_cost_exceeded: spent $%.2f of $%.2f",
 				float64(w.CostMicros)/1e6, lim)), nil
 		}
+		if max := w.Goal.Constraints.MaxCostUSD; max > 0 && float64(w.CostMicros) >= max*1e6 {
+			d.o.Metrics.limit("max_cost_usd")
+			return d.block(fmt.Sprintf("cost budget exceeded (%.2f USD >= %.2f USD)", float64(w.CostMicros)/1e6, max)), nil
+		}
+		remainingUSD := sharedRemainingCostUSD(w)
 		holds, reason, err := d.o.admit(ctx, w, stage, len(specs))
 		if err != nil {
 			return step{}, err
@@ -801,7 +806,18 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			keys[i] = fmt.Sprintf("work:%s:g%d:%s:%s", w.ID, w.Generation, stage.ID, a.Role)
 		}
 		plan := d.planEvidence(ctx, stage, specs, keys)
+		readOnly := stage.Type == work.StageAgents || w.Goal.Constraints.ProductionWrites == work.WritesForbidden
 		for i, a := range specs {
+			scope, err := agentScope(w, summaries, a.Subjects)
+			if err != nil {
+				d.o.releaseHolds(ctx, w.TenantID, holds)
+				return d.fail(stage, work.OnFailBlock, fmt.Sprintf("agent %s scope: %v", a.Role, err)), nil
+			}
+			allowedTools, toolsRestricted := domain.IntersectTools(w.Goal.Constraints.AllowedTools, a.AllowedTools)
+			if len(w.Goal.Constraints.AllowedTools) > 0 && len(a.AllowedTools) > 0 && len(allowedTools) == 0 {
+				d.o.releaseHolds(ctx, w.TenantID, holds)
+				return d.fail(stage, work.OnFailBlock, fmt.Sprintf("agent %s allowed_tools has empty intersection with parent constraints", a.Role)), nil
+			}
 			goal, err := d.o.modelGoal(a.Goal, w, summaries, plan.text[a.Role])
 			if err != nil {
 				d.o.releaseHolds(ctx, w.TenantID, holds)
@@ -813,7 +829,8 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 				labels[SnapshotLabel] = snapID
 			}
 			runID, err := d.o.Runs.ReserveRun(ctx, RunRequest{TenantID: w.TenantID, WorkID: w.ID, Generation: w.Generation, StageID: stage.ID, ActorID: "work:" + w.ID, Goal: goal,
-				ProfileID: a.ProfileID, ProfileVersion: a.ProfileVersion, Mode: a.Mode, Services: w.Goal.SubjectRefs,
+				ProfileID: a.ProfileID, ProfileVersion: a.ProfileVersion, Mode: a.Mode, DataClass: w.Goal.Constraints.DataClass, Services: scope,
+				ReadOnly: readOnly, AllowedTools: allowedTools, ToolsRestricted: toolsRestricted,
 				Labels: labels, Source: "work:" + string(w.Kind), IdempotencyKey: key})
 			if err != nil {
 				var rej *domain.RejectedError
@@ -825,13 +842,16 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			}
 			sr := stageRun{RunID: runID, Role: a.Role, Required: a.Required, Snapshot: snapID}
 			as := Assignment{WorkID: w.ID, StageID: stage.ID, Role: a.Role, Goal: cpkit.Truncate(a.Goal, 300), RunID: runID,
-				SnapshotID: snapID, EvidenceScope: w.Goal.SubjectRefs, Required: a.Required}
+				SnapshotID: snapID, EvidenceScope: scope, AllowedTools: allowedTools, Required: a.Required}
 			if a.Budget != nil {
 				as.Budget = *a.Budget
 				if dl := a.Budget.MaxDuration.D(); dl > 0 {
 					sr.Deadline = now.Add(dl)
 					as.Deadline = sr.Deadline
 				}
+			}
+			if remainingUSD > 0 && (as.Budget.MaxCostUSD <= 0 || as.Budget.MaxCostUSD > remainingUSD) {
+				as.Budget.MaxCostUSD = remainingUSD
 			}
 			assignments = append(assignments, as)
 			st.Runs = append(st.Runs, sr)
@@ -919,6 +939,27 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 		d.o.Metrics.assignment(string(stage.Type), res.Outcome)
 	}
 	if !allDone {
+		if max := sharedCostCeilingUSD(w); max > 0 && float64(w.CostMicros+cost)/1e6 > max {
+			for i := range st.Runs {
+				r := &st.Runs[i]
+				if r.Done {
+					continue
+				}
+				if err := d.o.Runs.CancelRun(ctx, w.TenantID, r.RunID, "work:"+w.ID, "shared work cost budget exceeded",
+					"cost:"+r.RunID); err != nil {
+					return step{}, fmt.Errorf("cancel run %s on cost ceiling: %w", r.RunID, err)
+				}
+				env := evidence.ParseResult(r.RunID, r.Role, "CANCELLED", nil)
+				env.Required = r.Required
+				env.FailureReason = "shared work cost budget exceeded"
+				r.Status, r.Result, r.Done = "CANCELLED", &env, true
+				linkStatus[r.RunID] = "CANCELLED"
+				linkResults[r.RunID] = work.LinkResult{Outcome: "cancelled", FinishedAt: now}
+			}
+			allDone = true
+		}
+	}
+	if !allDone {
 		m := work.Mutation{LinkStatus: linkStatus, LinkResults: linkResults, AddCost: cost}
 		if d.o.renewHolds(ctx, w.TenantID, st.Holds) {
 			changed = true
@@ -982,17 +1023,33 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			"rejected_refs": syn.Rejected, "unavailable": syn.Unavailable, "distinguishing_checks": syn.NextChecks}
 	}
 	if max := w.Goal.Constraints.MaxCostUSD; max > 0 && float64(w.CostMicros+cost)/1e6 > max {
+		d.o.Metrics.limit("max_cost_usd")
 		s := d.block(fmt.Sprintf("cost budget exceeded (%.2f USD > %.2f USD)", float64(w.CostMicros+cost)/1e6, max))
+		s.m.LinkStatus, s.m.LinkResults, s.m.AddCost = linkStatus, linkResults, cost
+		s.m.Findings, s.m.Hypotheses = syn.Findings, hypotheses
+		return s, nil
+	}
+	if lim := w.Template.Limits.MaxCostUSD; lim > 0 && float64(w.CostMicros+cost)/1e6 > lim {
+		d.o.Metrics.limit("max_cost_usd")
+		s := d.terminate(work.StatusFailed, fmt.Sprintf("max_cost_exceeded: spent $%.2f of $%.2f", float64(w.CostMicros+cost)/1e6, lim))
 		s.m.LinkStatus, s.m.LinkResults, s.m.AddCost = linkStatus, linkResults, cost
 		s.m.Findings, s.m.Hypotheses = syn.Findings, hypotheses
 		return s, nil
 	}
 	if rep.Verdict == "FAILED" {
 		reason := "runs failed"
+		policy := stage.OnFailure
 		if len(rep.RequiredFailed) > 0 {
 			reason = "required agents failed: " + strings.Join(rep.RequiredFailed, ", ")
 		}
-		s := d.fail(stage, stage.OnFailure, reason)
+		for _, r := range st.Runs {
+			if r.Result != nil && strings.Contains(r.Result.FailureReason, "DATA_CLASS_DENIED") {
+				policy = work.OnFailBlock
+				reason = r.Result.FailureReason
+				break
+			}
+		}
+		s := d.fail(stage, policy, reason)
 		s.m.LinkStatus, s.m.LinkResults, s.m.AddCost = linkStatus, linkResults, cost
 		s.m.Findings, s.m.Hypotheses = syn.Findings, hypotheses
 		return s, nil
@@ -1001,6 +1058,51 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 	s.m.LinkStatus, s.m.LinkResults, s.m.AddCost = linkStatus, linkResults, cost
 	s.m.Findings, s.m.Hypotheses = syn.Findings, hypotheses
 	return s, nil
+}
+
+func agentScope(w *work.Work, summaries map[string]string, rawSubjects []string) ([]string, error) {
+	if len(rawSubjects) == 0 {
+		return append([]string(nil), w.Goal.SubjectRefs...), nil
+	}
+	rendered := make([]string, 0, len(rawSubjects))
+	for _, tpl := range rawSubjects {
+		v := strings.TrimSpace(work.Render(tpl, w, summaries))
+		if v != "" {
+			rendered = append(rendered, v)
+		}
+	}
+	if len(rendered) == 0 {
+		return nil, errors.New("branch subject template expanded to empty scope")
+	}
+	return work.NarrowSubjects(w.Goal.SubjectRefs, rendered)
+}
+
+func sharedCostCeilingUSD(w *work.Work) float64 {
+	lim := w.Template.Limits.MaxCostUSD
+	goal := w.Goal.Constraints.MaxCostUSD
+	switch {
+	case lim > 0 && goal > 0:
+		if goal < lim {
+			return goal
+		}
+		return lim
+	case goal > 0:
+		return goal
+	default:
+		return lim
+	}
+}
+
+func sharedRemainingCostUSD(w *work.Work) float64 {
+	ceiling := sharedCostCeilingUSD(w)
+	if ceiling <= 0 {
+		return 0
+	}
+	rem := ceiling - float64(w.CostMicros)/1e6
+	if rem < 0 {
+		return 0
+	}
+	return rem
 }
 
 // synthesize prepares the batch; ApplyWork commits it with the stage transition.
@@ -1210,6 +1312,9 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 		runID := ""
 		if spec.FromProposal != "" {
 			p, ok, err := d.proposal(ctx, spec.FromProposal, spec.Allowed)
+			if errors.Is(err, errConflictingProposals) {
+				return d.fail(stage, work.OnFailBlock, "conflicting actions were proposed by parallel branches of stage "+spec.FromProposal), nil
+			}
 			if err != nil {
 				return step{}, err
 			}
@@ -1346,6 +1451,11 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 				return step{}, err
 			}
 			return step{again: true}, nil
+		}
+		if rec.ExternalWait != nil {
+			reason := fmt.Sprintf("awaiting external %s approval of %s (%s)",
+				rec.ExternalWait.Provider, rec.ExternalWait.RequestRef, firstNonEmpty(rec.ExternalWait.Phase, "pending"))
+			return d.waitFor(st, reason, &reconcileAfter), nil
 		}
 		wake := now.Add(15 * time.Second)
 		if reconcileAfter.Before(wake) {

@@ -191,7 +191,7 @@ func newHarness(t *testing.T, risk domain.RiskClass, rules ...eventing.Rule) *ha
 	ing := &Ingestor{Store: s, Router: router, Catalog: cat, Clock: clock.Now, Log: quiet}
 	h := &harness{t: t, ctx: context.Background(), clock: clock, store: s, runs: runs, exec: ex, world: ws, acts: acts, ing: ing,
 		orch: &Orchestrator{Store: s, Runs: runs, Actions: acts, Evaluator: ev, Clock: clock.Now, Owner: "o1", RunPoll: 5 * time.Second, Log: quiet},
-		svc:  &Service{Store: s, Runs: runs, Catalog: cat, Clock: clock.Now},
+		svc:  &Service{Store: s, Runs: runs, Actions: acts, Catalog: cat, Clock: clock.Now},
 		rec:  &Reconciler{Store: s, Ingestor: ing, Actions: acts, Clock: clock.Now}}
 	return h
 }

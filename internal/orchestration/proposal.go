@@ -3,10 +3,14 @@ package orchestration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 )
+
+var errConflictingProposals = errors.New("conflicting action proposals")
 
 type proposal struct {
 	domain.ActionProposal
@@ -15,11 +19,14 @@ type proposal struct {
 
 func (d *driver) proposal(ctx context.Context, stageID string, allowed []string) (proposal, bool, error) {
 	var out proposal
+	var conflict bool
 	err := d.stageEvents(ctx, func(p stageCompletion) {
 		if p.StageID != stageID {
 			return
 		}
 		out = proposal{}
+		conflict = false
+		var firstDigest string
 		for i, raw := range p.Proposed {
 			var item struct {
 				domain.ActionProposal
@@ -36,12 +43,37 @@ func (d *driver) proposal(ctx context.Context, stageID string, allowed []string)
 			if !slices.Contains(allowed, item.Name) {
 				continue
 			}
-			out.ActionProposal = item.ActionProposal
-			if i < len(p.ProposalRuns) {
-				out.RunID = p.ProposalRuns[i]
+			digest := canonicalProposalDigest(item.ActionProposal)
+			if out.Name == "" {
+				out.ActionProposal = item.ActionProposal
+				if i < len(p.ProposalRuns) {
+					out.RunID = p.ProposalRuns[i]
+				}
+				firstDigest = digest
+				continue
 			}
-			return
+			if digest != firstDigest {
+				conflict = true
+			}
 		}
 	})
-	return out, out.Name != "", err
+	if err != nil {
+		return proposal{}, false, err
+	}
+	if conflict {
+		return proposal{}, false, errConflictingProposals
+	}
+	return out, out.Name != "", nil
+}
+
+func canonicalProposalDigest(p domain.ActionProposal) string {
+	var args any
+	if len(p.Args) > 0 {
+		_ = json.Unmarshal(p.Args, &args)
+	}
+	return cpkit.MustHash(struct {
+		Name   string `json:"name"`
+		Target string `json:"target"`
+		Args   any    `json:"args"`
+	}{Name: p.Name, Target: p.Target, Args: args})
 }
