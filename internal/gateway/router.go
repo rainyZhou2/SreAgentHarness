@@ -47,9 +47,12 @@ type Endpoint struct {
 	MaxOutput     int64        `json:"max_output"`
 	Pricing       Pricing      `json:"pricing"`
 	// Tenants restricts entitlement; empty = all tenants.
-	Tenants  []string `json:"tenants,omitempty"`
-	Priority int      `json:"priority"` // lower wins
-	Weight   float64  `json:"weight"`   // tie-break preference (higher wins)
+	Tenants []string `json:"tenants,omitempty"`
+	// MaxDataClass bounds the sensitivity of data this endpoint may receive
+	// (public | internal | confidential | restricted; empty = unrestricted).
+	MaxDataClass string  `json:"max_data_class,omitempty"`
+	Priority     int     `json:"priority"` // lower wins
+	Weight       float64 `json:"weight"`   // tie-break preference (higher wins)
 	// ChatTemplateVersion is recorded in the prompt manifest (§33.2).
 	ChatTemplateVersion string `json:"chat_template_version"`
 }
@@ -97,15 +100,22 @@ type Candidate struct {
 // pluggable (Scorer, the route_policy plugin kind). A nil scorer uses
 // PriorityScorer.
 func (p RoutePolicy) Route(req Request, sc Scope, tokenEstimate int64, br *Breakers, scorer Scorer, now time.Time) ([]Candidate, error) {
+	cands, _, err := p.route(req, sc, tokenEstimate, br, scorer, now)
+	return cands, err
+}
+
+func (p RoutePolicy) route(req Request, sc Scope, tokenEstimate int64, br *Breakers, scorer Scorer, now time.Time) ([]Candidate, []string, error) {
 	if scorer == nil {
 		scorer = PriorityScorer{}
 	}
 	ids, ok := p.Aliases[req.ModelAlias]
 	if !ok {
-		return nil, errf(ErrRejectedByPolicy, false, "unknown model alias %q", req.ModelAlias)
+		return nil, nil, errf(ErrRejectedByPolicy, false, "unknown model alias %q", req.ModelAlias)
 	}
 	var out []Candidate
+	var dataClassBlocked []string
 	rejected := map[string]string{}
+	reqClass := effectiveDataClass(sc.DataClass)
 	for rank, id := range ids {
 		e, ok := p.endpoint(id)
 		if !ok {
@@ -115,6 +125,9 @@ func (p RoutePolicy) Route(req Request, sc Scope, tokenEstimate int64, br *Break
 		switch {
 		case len(e.Tenants) > 0 && !contains(e.Tenants, sc.TenantID):
 			rejected[id] = "tenant not entitled"
+		case e.MaxDataClass != "" && dataClassRank(reqClass) > dataClassRank(e.MaxDataClass):
+			rejected[id] = "data class not permitted"
+			dataClassBlocked = append(dataClassBlocked, e.ID)
 		case sc.Region != "" && e.Region != "" && e.Region != sc.Region:
 			rejected[id] = "region mismatch"
 		case req.NeedTools && !e.Capabilities.Tools:
@@ -137,6 +150,11 @@ func (p RoutePolicy) Route(req Request, sc Scope, tokenEstimate int64, br *Break
 		}
 	}
 	if len(out) == 0 {
+		if len(dataClassBlocked) > 0 {
+			return nil, dataClassBlocked, errf(ErrDataClassDenied, false,
+				"human handoff required: no authorized endpoint for alias %q and data class %q (blocked fallbacks: %v, details: %v)",
+				req.ModelAlias, reqClass, dataClassBlocked, rejected)
+		}
 		code := ErrCapabilityMismatch
 		for _, r := range rejected {
 			if r == "circuit open" {
@@ -146,10 +164,34 @@ func (p RoutePolicy) Route(req Request, sc Scope, tokenEstimate int64, br *Break
 				code = ErrRejectedByPolicy
 			}
 		}
-		return nil, errf(code, false, "no endpoint for alias %q: %v", req.ModelAlias, rejected)
+		return nil, nil, errf(code, false, "no endpoint for alias %q: %v", req.ModelAlias, rejected)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	return out, nil
+	return out, dataClassBlocked, nil
+}
+
+func effectiveDataClass(s string) string {
+	switch s {
+	case "public", "internal", "confidential", "restricted":
+		return s
+	default:
+		return "internal"
+	}
+}
+
+func dataClassRank(s string) int {
+	switch s {
+	case "public":
+		return 0
+	case "internal", "":
+		return 1
+	case "confidential":
+		return 2
+	case "restricted":
+		return 3
+	default:
+		return 4
+	}
 }
 
 func contains(xs []string, x string) bool {

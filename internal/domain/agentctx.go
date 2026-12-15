@@ -33,6 +33,72 @@ type GoalContext struct {
 	Source string `json:"source,omitempty"`
 	// Mode is an optional routing hint for auto runs: "react" or "flow".
 	Mode string `json:"mode,omitempty"`
+	// DataClass records the Work's data sensitivity ceiling for model egress.
+	DataClass string `json:"data_class,omitempty"`
+	// ReadOnly restricts this run to side-effect-free (R0) tools.
+	ReadOnly bool `json:"read_only,omitempty"`
+	// AllowedTools intersects the profile's visible tools when ToolsRestricted
+	// is true. An empty slice with ToolsRestricted=true denies all external tools.
+	AllowedTools    []string `json:"allowed_tools,omitempty"`
+	ToolsRestricted bool     `json:"tools_restricted,omitempty"`
+}
+
+// ToolAllowed reports whether tool name is permitted by the run's assignment
+// allowlist.
+func (c *GoalContext) ToolAllowed(name string) bool {
+	if c == nil || !c.ToolsRestricted {
+		return true
+	}
+	name = strings.TrimSpace(name)
+	for _, allowed := range c.AllowedTools {
+		if allowed == name {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeTools trims, drops empties and de-duplicates tool names in order.
+func NormalizeTools(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// IntersectTools computes the permission intersection of parent and role tool
+// restrictions. If neither restricts tools, restricted is false. If both
+// restrict tools, only tools present in both remain (which may be empty).
+func IntersectTools(parent, role []string) (out []string, restricted bool) {
+	p := NormalizeTools(parent)
+	r := NormalizeTools(role)
+	switch {
+	case len(p) == 0 && len(r) == 0:
+		return nil, false
+	case len(p) == 0:
+		return r, true
+	case len(r) == 0:
+		return p, true
+	default:
+		allow := make(map[string]bool, len(p))
+		for _, t := range p {
+			allow[t] = true
+		}
+		out = make([]string, 0, min(len(p), len(r)))
+		for _, t := range r {
+			if allow[t] {
+				out = append(out, t)
+			}
+		}
+		return out, true
+	}
 }
 
 // TimeWindow is the time range a run is about. A zero End means "up to

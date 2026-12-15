@@ -313,7 +313,7 @@ func (g *Gateway) Generate(ctx context.Context, sc Scope, req Request, sink Sink
 	}
 
 	estimate := EstimateTokens(req)
-	cands, err := policy.Route(req, sc, estimate, br, scorer, g.now())
+	cands, dataClassBlocked, err := policy.route(req, sc, estimate, br, scorer, g.now())
 	if err != nil {
 		ge, _ := AsError(err)
 		finish(RequestResult{Status: "FAILED", ErrorCode: string(ge.Code)})
@@ -338,7 +338,20 @@ func (g *Gateway) Generate(ctx context.Context, sc Scope, req Request, sink Sink
 		if i >= policy.MaxAttempts {
 			break
 		}
-		resp, err := g.attempt(ctx, sc, rec, i+1, cand, req, estimate, sink, unreserve, modelSecurity)
+		attemptUnreserve := unreserve
+		if i > 0 {
+			extraUnreserve, berr := g.admit(ctx, sc, cand.Endpoint, estimate, req.MaxOutputTokens)
+			if berr != nil {
+				lastErr = berr
+				break
+			}
+			defer extraUnreserve()
+			attemptUnreserve = func() {
+				unreserve()
+				extraUnreserve()
+			}
+		}
+		resp, err := g.attempt(ctx, sc, rec, i+1, cand, req, estimate, sink, attemptUnreserve, modelSecurity)
 		if err == nil {
 			resp.ModelRequestID = rec.ID
 			finish(RequestResult{Status: "SUCCEEDED", ResponseRef: resp.respRef, Endpoint: cand.Endpoint.ID,
@@ -351,6 +364,11 @@ func (g *Gateway) Generate(ctx context.Context, sc Scope, req Request, sink Sink
 			break
 		}
 		g.log.Info("model fallback", "request", rec.ID, "from", cand.Endpoint.ID, "code", ge.Code)
+	}
+	if ge, ok := AsError(lastErr); ok && ge.Fallbackable() && len(dataClassBlocked) > 0 {
+		lastErr = errf(ErrDataClassDenied, false,
+			"human handoff required: primary model failed (%s) and fallback endpoint(s) %v are unauthorized for data class %q",
+			ge.Code, dataClassBlocked, effectiveDataClass(sc.DataClass))
 	}
 	ge, ok := AsError(lastErr)
 	status, code := "FAILED", string(ErrProviderUnavailable)
