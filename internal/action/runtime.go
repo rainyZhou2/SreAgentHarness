@@ -382,6 +382,7 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 			}
 		default:
 			pf.EvidenceRefs = xp.EvidenceRefs
+			pf.Preview = xp.Preview
 			if len(xp.Resources) > 0 {
 				p.Resources, err = quota.Demands(xp.Resources)
 				if err != nil {
@@ -949,12 +950,44 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	done := rt.now()
 	prev = rec.Version
 	rec.UpdatedAt = done
+	var extPending *ExternalApprovalPendingError
 	switch {
 	case errors.Is(xerr, ErrSimulated) || xerr == nil && reportsDryRun(result):
 		rec.State, rec.Result, rec.DispatchClass = StateFailed, boundJSON(result), Simulated
 		rec.DryRun, rec.MayHaveDispatched = true, false
 		rec.Reason, rec.LastError = ErrSimulated.Error(), ErrSimulated.Error()
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "dry_run")
+	case errors.As(xerr, &extPending):
+		pollEvery := extPending.PollEvery
+		if pollEvery <= 0 {
+			pollEvery = 15 * time.Second
+		}
+		waitTimeout := extPending.WaitTimeout
+		if waitTimeout <= 0 {
+			waitTimeout = 30 * time.Minute
+		}
+		nextCheck := done.Add(pollEvery)
+		waitDeadline := done.Add(waitTimeout)
+		if waitDeadline.Before(nextCheck) {
+			nextCheck = waitDeadline
+		}
+		rec.State = StateDispatched
+		rec.DispatchClass = AcceptedPendingApproval
+		rec.Result = boundJSON(extPending.Receipt)
+		rec.DispatchDeadline = &nextCheck
+		rec.Reason = cpkit.Truncate(extPending.Error(), 500)
+		rec.ExternalWait = &ExternalApprovalWait{
+			Provider:      extPending.Provider,
+			RequestRef:    extPending.RequestRef,
+			RequestUID:    extPending.RequestUID,
+			Phase:         extPending.Phase,
+			AcceptedAt:    done,
+			PollEvery:     cpkit.Duration(pollEvery),
+			WaitDeadline:  waitDeadline,
+			LastCheckedAt: done,
+		}
+		_, _, _ = rt.Store.LockTarget(context.WithoutCancel(ctx), tenantID, rec.LockKey(), rec.ID, waitDeadline.Add(actionResultTimeout), done)
+		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "external_approval_pending")
 	case xerr == nil:
 		rec.State, rec.Result, rec.DispatchClass = StateApplied, boundJSON(result), ConfirmedApplied
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "applied")
@@ -1043,6 +1076,9 @@ func (rt *Runtime) Reconcile(ctx context.Context, tenantID, actionID string) (Re
 		if next := rec.ReconcileAfter(); now.Before(next) {
 			return rec, fmt.Errorf("%w: dispatch is in flight until %s", ErrInvalidState, next.Format(time.RFC3339))
 		}
+		if rec.ExternalWait != nil {
+			return rt.reconcileExternalWait(ctx, rec, now)
+		}
 		prev := rec.Version
 		rt.obs().EffectUnknown("lost_result")
 		rec.State, rec.UpdatedAt, rec.DispatchClass = StateEffectUnknown, now, PossiblyDispatched
@@ -1094,6 +1130,131 @@ func (rt *Runtime) Reconcile(ctx context.Context, tenantID, actionID string) (Re
 func matchesExecutor(rec Record, exec Executor) bool {
 	d := exec.Descriptor()
 	return d.Version == rec.ActionVersion && (rec.DescriptorHash == "" || d.ContractHash() == rec.DescriptorHash)
+}
+
+func (rt *Runtime) reconcileExternalWait(ctx context.Context, rec Record, now time.Time) (Record, error) {
+	exec, ok := rt.Registry.Lookup(rec.ActionName)
+	var ir InspectResult
+	var ierr error = ErrUnsupported
+	if ok && matchesExecutor(rec, exec) && exec.Descriptor().IdempotencyMode != IdemNone {
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		ir, ierr = exec.Inspect(cctx, rec.Plan)
+		cancel()
+	}
+	prev := rec.Version
+	rec.UpdatedAt = now
+	if ir.ExternalPhase != "" && rec.ExternalWait != nil {
+		rec.ExternalWait.Phase = ir.ExternalPhase
+	}
+	if rec.ExternalWait != nil {
+		rec.ExternalWait.LastCheckedAt = now
+	}
+	switch {
+	case ierr == nil && ir.Applied != nil && *ir.Applied:
+		rec.State, rec.Inspect, rec.DispatchClass = StateApplied, &ir, ConfirmedApplied
+		rec.Reason = "external operator approved and applied action"
+		return rt.Store.UpdateAction(ctx, rec, prev)
+	case ierr == nil && ir.Applied != nil && !*ir.Applied:
+		rec.State, rec.Inspect, rec.DispatchClass = StateFailed, &ir, DefinitelyNotSent
+		rec.Reason = "rejected or cancelled by external operator before mutation"
+		rec.LastError = rec.Reason
+		out, err := rt.Store.UpdateAction(ctx, rec, prev)
+		if err == nil {
+			_ = rt.Store.UnlockTarget(ctx, rec.TenantID, out.LockKey(), out.ID)
+		}
+		return out, err
+	case ierr == nil && ir.ExternalPending && rec.ExternalWait != nil && now.Before(rec.ExternalWait.WaitDeadline):
+		poll := rec.ExternalWait.PollEvery.D()
+		if poll <= 0 {
+			poll = 15 * time.Second
+		}
+		next := now.Add(poll)
+		if rec.ExternalWait.WaitDeadline.Before(next) {
+			next = rec.ExternalWait.WaitDeadline
+		}
+		rec.DispatchDeadline = &next
+		rec.Inspect = &ir
+		_, _, _ = rt.Store.LockTarget(ctx, rec.TenantID, rec.LockKey(), rec.ID, rec.ExternalWait.WaitDeadline.Add(actionResultTimeout), now)
+		return rt.Store.UpdateAction(ctx, rec, prev)
+	default:
+		// Deadline elapsed or inspection became ambiguous: transition through
+		// EFFECT_UNKNOWN to MANUAL_RECOVERY without retrying external writes.
+		rt.obs().EffectUnknown("external_wait_timeout")
+		rec.State, rec.DispatchClass = StateEffectUnknown, PossiblyDispatched
+		rec.LastError = "external approval wait timed out or returned ambiguous state"
+		if ierr != nil {
+			rec.LastError += ": " + cpkit.Truncate(ierr.Error(), 300)
+		}
+		mid, err := rt.Store.UpdateAction(ctx, rec, prev)
+		if err != nil {
+			return rec, err
+		}
+		midPrev := mid.Version
+		mid.State = StateManualRecovery
+		mid.Inspect = &ir
+		mid.Reason = mid.LastError
+		mid.UpdatedAt = now
+		return rt.Store.UpdateAction(ctx, mid, midPrev)
+	}
+}
+
+// CancelExternal withdraws a pending external approval request when its owning
+// Work is cancelled. It never claims cancellation succeeded unless the executor
+// proves no target mutation occurred.
+func (rt *Runtime) CancelExternal(ctx context.Context, tenantID, actionID, reason string) (Record, error) {
+	rec, err := rt.Store.GetAction(ctx, tenantID, actionID)
+	if err != nil {
+		return Record{}, err
+	}
+	if rec.State != StateDispatched || rec.ExternalWait == nil {
+		return rec, nil
+	}
+	now := rt.now()
+	exec, ok := rt.Registry.Lookup(rec.ActionName)
+	var ir InspectResult
+	var cerr error = ErrUnsupported
+	if ok && matchesExecutor(rec, exec) {
+		if canceller, ok := exec.(ExternalCanceller); ok {
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			ir, cerr = canceller.CancelExternal(cctx, rec.Plan, *rec.ExternalWait, reason)
+			cancel()
+		}
+	}
+	prev := rec.Version
+	rec.UpdatedAt = now
+	rec.ExternalWait.LastCheckedAt = now
+	switch {
+	case cerr == nil && ir.Applied != nil && !*ir.Applied:
+		rec.ExternalWait.CancelStatus = "cancelled_before_apply"
+		rec.State, rec.Inspect, rec.DispatchClass = StateFailed, &ir, DefinitelyNotSent
+		rec.Reason = "cancelled while awaiting external approval: " + cpkit.Truncate(reason, 300)
+		rec.LastError = rec.Reason
+		out, err := rt.Store.UpdateAction(ctx, rec, prev)
+		if err == nil {
+			_ = rt.Store.UnlockTarget(ctx, tenantID, out.LockKey(), out.ID)
+		}
+		return out, err
+	case cerr == nil && ir.Applied != nil && *ir.Applied:
+		rec.ExternalWait.CancelStatus = "already_applied"
+		rec.State, rec.Inspect, rec.DispatchClass = StateApplied, &ir, ConfirmedApplied
+		rec.Reason = "external operator applied action before cancellation arrived"
+		return rt.Store.UpdateAction(ctx, rec, prev)
+	default:
+		rec.ExternalWait.CancelStatus = "cancel_uncertain"
+		rt.obs().EffectUnknown("external_cancel_uncertain")
+		rec.State, rec.DispatchClass = StateEffectUnknown, PossiblyDispatched
+		rec.LastError = "external cancellation outcome uncertain"
+		if cerr != nil {
+			rec.LastError += ": " + cpkit.Truncate(cerr.Error(), 300)
+		}
+		mid, err := rt.Store.UpdateAction(ctx, rec, prev)
+		if err != nil {
+			return rec, err
+		}
+		midPrev := mid.Version
+		mid.State, mid.Inspect, mid.Reason, mid.UpdatedAt = StateManualRecovery, &ir, mid.LastError, now
+		return rt.Store.UpdateAction(ctx, mid, midPrev)
+	}
 }
 
 // Resolve is the human reconciliation of an uncertain action: applied=true

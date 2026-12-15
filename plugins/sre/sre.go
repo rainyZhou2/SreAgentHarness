@@ -131,8 +131,12 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 	}
 	var k *kubernetes
 	if cfg.Kubernetes != nil {
+		kcfg := *cfg.Kubernetes
+		if kcfg.BoundTenant == "" {
+			kcfg.BoundTenant = cfg.Tenant
+		}
 		var err error
-		if k, err = newKubernetes(*cfg.Kubernetes); err != nil {
+		if k, err = newKubernetes(kcfg); err != nil {
 			return nil, err
 		}
 		caps = append(caps, k)

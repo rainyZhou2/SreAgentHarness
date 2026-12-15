@@ -135,7 +135,24 @@ func (a *servingScale) Preflight(ctx context.Context, p action.Plan) (action.Pre
 		}
 		return refused(err.Error()), nil
 	}
-	return action.PreflightResult{Allowed: true, Resources: sp.resources, TargetVersion: strconv.FormatInt(sp.d.Metadata.Generation, 10), EvidenceRefs: []string{fmt.Sprintf("%s#replicas=%d->%d", sp.pool.Ref, sp.cur, sp.to)}}, nil
+	prov := action.PreviewLocalComputed
+	if a.i.k.dryRun {
+		prov = action.PreviewServerDryRun
+	}
+	return action.PreflightResult{
+		Allowed:       true,
+		Resources:     sp.resources,
+		TargetVersion: strconv.FormatInt(sp.d.Metadata.Generation, 10),
+		EvidenceRefs:  []string{fmt.Sprintf("%s#replicas=%d->%d", sp.pool.Ref, sp.cur, sp.to)},
+		Preview: &action.ChangePreview{
+			Provenance: prov,
+			Diffs: []action.FieldDiff{
+				{Field: "spec.replicas", Before: strconv.Itoa(sp.cur), After: strconv.Itoa(sp.to)},
+			},
+			EstimatedImpact:      fmt.Sprintf("scale %s pool replicas %d -> %d within GPU and hourly cost guard", a.pool, sp.cur, sp.to),
+			RollbackPrerequisite: "separate approved serving.scale_" + a.pool + " compensation intent after queue safety recheck",
+		},
+	}, nil
 }
 
 func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
@@ -174,8 +191,15 @@ func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 	}
 	if receipt, ok := liveScaleReceipt(d); !ok || receipt.EffectKey != p.EffectKey {
 		return action.InspectResult{}, nil
+	} else {
+		res, err := inspectScaleReceipt(p, d)
+		if err == nil && res.Applied != nil && *res.Applied {
+			if rollout := a.collectReplicaRollout(ctx, ns, name, receipt); rollout != nil {
+				res.Detail, _ = json.Marshal(scaleEvidence{Receipt: receipt, Rollout: rollout})
+			}
+		}
+		return res, err
 	}
-	return inspectScaleReceipt(p, d)
 }
 
 func (a *servingScale) PlanCompensation(ctx context.Context, rec action.Record) (action.CompensationPlan, error) {
