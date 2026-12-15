@@ -1,49 +1,68 @@
 .session-sidebar {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: 11px;
   width: var(--sidebar-width);
   min-width: var(--sidebar-width);
   height: 100%;
-  padding: var(--space-3);
+  padding: 14px 12px 12px;
   border-right: 1px solid var(--glass-line);
   background: var(--glass-side);
   box-shadow: inset -1px 0 0 var(--glass-edge);
   -webkit-backdrop-filter: var(--blur-lg);
   backdrop-filter: var(--blur-lg);
+  transition:
+    width 180ms var(--ease-out),
+    min-width 180ms var(--ease-out),
+    padding 180ms var(--ease-out);
 }
 
 .session-sidebar[data-collapsed="true"] {
   width: var(--sidebar-collapsed-width);
   min-width: var(--sidebar-collapsed-width);
   align-items: center;
-  padding-inline: var(--space-2);
+  padding-inline: 8px;
+}
+
+/* Native macOS traffic lights clearance & window drag region */
+html.native .session-sidebar {
+  padding-top: 44px;
+}
+
+html.native .session-sidebar__brand {
+  --wails-draggable: drag;
+}
+
+html.native .session-sidebar__brand button {
+  --wails-draggable: no-drag;
 }
 
 .session-sidebar__brand {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  min-height: 32px;
+  gap: 9px;
+  min-height: 36px;
+  padding-inline: 2px;
 }
 
 .session-sidebar[data-collapsed="true"] .session-sidebar__brand {
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 6px;
 }
 
 .session-sidebar__logo {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   object-fit: cover;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
 }
 
 .session-sidebar__name {
   flex: 1;
-  font-weight: 650;
-  font-size: 14px;
-  letter-spacing: -0.01em;
+  font-size: 14.5px;
+  font-weight: 660;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -51,7 +70,9 @@
 
 .session-sidebar__collapse {
   min-width: 28px;
+  height: 28px;
   padding-inline: 6px;
+  border-radius: var(--radius-sm);
 }
 
 .session-sidebar__actions,
@@ -61,15 +82,123 @@
 
 .session-sidebar__new {
   width: 100%;
+  min-height: 38px;
   justify-content: flex-start;
-  gap: var(--space-2);
+  gap: 9px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border-color: color-mix(in srgb, var(--color-accent) 20%, var(--glass-line));
+  background: linear-gradient(
+    180deg,
+    var(--glass-strong),
+    color-mix(in srgb, var(--glass) 88%, var(--color-accent-soft))
+  );
   color: var(--color-text);
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.session-sidebar__new svg {
+  color: var(--color-accent);
+}
+
+.session-sidebar__new:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-accent) 42%, var(--glass-line));
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    0 4px 14px -6px var(--color-accent-glow);
 }
 
 .session-sidebar[data-collapsed="true"] .session-sidebar__new {
   justify-content: center;
   padding-inline: 0;
+}
+
+.session-sidebar__search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.session-sidebar[data-collapsed="true"] .session-sidebar__search {
+  display: none;
+}
+
+.session-sidebar__search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--color-text-subtle);
+  pointer-events: none;
+}
+
+.session-sidebar .session-sidebar__search-input {
+  height: 35px;
+  padding-left: 34px;
+  padding-right: 28px;
+  border-color: var(--color-border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--color-surface) 72%, transparent);
+  font-size: 12.5px;
+}
+
+.session-sidebar .session-sidebar__search-input:focus {
+  background: var(--color-surface);
+  border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-border));
+}
+
+.session-sidebar__search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.session-sidebar__search-clear {
+  position: absolute;
+  right: 5px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+}
+
+.session-sidebar__search-clear:hover {
+  background: var(--color-surface-muted);
+  color: var(--color-text);
+}
+
+.session-sidebar__filters {
+  display: flex;
+  gap: 2px;
+  min-height: 31px;
+  padding: 2px;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--color-surface-muted) 80%, transparent);
+}
+
+.session-sidebar__filter {
+  flex: 1;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 530;
+  padding: 4px 6px;
+  cursor: pointer;
+  transition:
+    background-color var(--fast) ease,
+    color var(--fast) ease;
+}
+
+.session-sidebar__filter[aria-selected="true"] {
+  background: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-1);
 }
 
 .session-sidebar__list {
@@ -78,8 +207,9 @@
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 4px;
   width: 100%;
+  padding-right: 2px;
 }
 
 .session-sidebar__skeletons {
@@ -113,11 +243,11 @@
   flex-direction: column;
   gap: var(--space-2);
   padding: var(--space-3);
-  border: 1px solid var(--color-danger);
+  border: 1px solid color-mix(in srgb, var(--color-danger) 35%, var(--color-border));
   border-radius: var(--radius-md);
   background: var(--color-danger-soft);
   color: var(--color-danger);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .session-sidebar__error-detail {
@@ -126,9 +256,30 @@
 }
 
 .session-sidebar__empty {
-  padding: var(--space-3) var(--space-1);
+  padding: var(--space-4) var(--space-2);
   color: var(--color-text-muted);
-  font-size: 13px;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.session-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-group + .session-group {
+  margin-top: 6px;
+  padding-top: 4px;
+}
+
+.session-group__label {
+  padding: 3px 9px 2px;
+  color: var(--color-text-subtle);
+  font-size: 10.5px;
+  font-weight: 640;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .session-list {
@@ -137,148 +288,8 @@
   gap: 2px;
 }
 
-.session-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text);
-  text-align: left;
-  cursor: pointer;
-}
-
-.session-item:hover {
-  background: var(--color-surface-muted);
-}
-
-.session-item[data-active="true"] {
-  border-color: var(--color-border);
-  background: var(--color-accent-soft);
-}
-
 .session-sidebar[data-collapsed="true"] .session-list {
   width: 100%;
-}
-
-.session-sidebar[data-collapsed="true"] .session-item {
-  align-items: center;
-  padding: var(--space-2) 0;
-}
-
-.session-item__title {
-  width: 100%;
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.session-item__initial {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--color-surface-muted);
-  color: var(--color-text-muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.session-item[data-active="true"] .session-item__initial {
-  background: var(--color-accent);
-  color: var(--color-accent-contrast);
-}
-
-.session-item__meta {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--color-text-subtle);
-  font-size: 11px;
-}
-
-.session-item__active {
-  color: var(--color-info);
-  font-weight: 600;
-}
-
-.session-sidebar__footer {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--color-border);
-  width: 100%;
-}
-
-.session-sidebar__connection {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--color-text-muted);
-  font-size: 12px;
-}
-
-.session-sidebar__status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--color-danger);
-}
-
-.session-sidebar__status-dot[data-online="true"] {
-  background: var(--color-success);
-}
-
-.session-sidebar__account {
-  overflow: hidden;
-  color: var(--color-text-subtle);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.session-sidebar__footer .session-sidebar__settings {
-  justify-content: flex-start;
-  width: 100%;
-  text-align: left;
-}
-
-.session-sidebar[data-collapsed="true"] .session-sidebar__settings {
-  justify-content: center;
-  width: 100%;
-}
-
-.session-sidebar__filters {
-  display: flex;
-  gap: var(--space-1);
-  padding: 2px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-muted);
-}
-
-.session-sidebar__filter {
-  flex: 1;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: 12px;
-  padding: 5px 6px;
-  cursor: pointer;
-}
-
-.session-sidebar__filter[aria-selected="true"] {
-  background: var(--color-surface);
-  color: var(--color-text);
-  box-shadow: var(--shadow-1);
 }
 
 .session-row {
@@ -293,150 +304,100 @@
   min-width: 0;
 }
 
-.session-sidebar__approvals {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  width: 100%;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: 12px;
-  padding: 6px 8px;
-  cursor: pointer;
-}
-
-.session-sidebar[data-collapsed="true"] .session-sidebar__approvals {
-  justify-content: center;
-  width: auto;
-}
-
-.session-sidebar__approvals:hover,
-.session-sidebar__approvals:focus-visible {
-  background: var(--color-surface-muted);
-  color: var(--color-text);
-}
-
-.session-sidebar__badge {
-  margin-left: auto;
-  min-width: 18px;
-  height: 18px;
-  padding-inline: 5px;
-  border-radius: var(--radius-pill);
-  background: var(--color-danger);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 700;
-  display: grid;
-  place-items: center;
-}
-
-/* Native macOS windows draw the traffic lights over the sidebar's top-left
-   corner. Reserve their height and make the brand row the drag surface. */
-html.native .session-sidebar {
-  padding-top: 44px;
-}
-
-html.native .session-sidebar__brand {
-  --wails-draggable: drag;
-}
-
-html.native .session-sidebar__brand button {
-  --wails-draggable: no-drag;
-}
-
-/* Sidebar refinement: search affordance, date groups and a compact account card. */
-.session-sidebar__search {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.session-sidebar__search-icon {
-  position: absolute;
-  left: 10px;
-  color: var(--color-text-subtle);
-  pointer-events: none;
-}
-
-.session-sidebar .session-sidebar__search-input {
-  height: 34px;
-  padding-left: 36px;
-  padding-right: 28px;
-  font-size: 12.5px;
-}
-
-.session-sidebar__search-input::-webkit-search-cancel-button {
-  display: none;
-}
-
-.session-sidebar__search-clear {
-  position: absolute;
-  right: 4px;
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-subtle);
-  cursor: pointer;
-}
-
-.session-sidebar__search-clear:hover {
-  background: var(--color-surface-muted);
-  color: var(--color-text);
-}
-
-.session-group {
+.session-item {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-}
-
-.session-group + .session-group {
-  margin-top: var(--space-2);
-  padding-top: var(--space-1);
-}
-
-.session-group__label {
-  padding: 3px 8px 2px;
-  color: var(--color-text-subtle);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.035em;
-  text-transform: uppercase;
-}
-
-.session-list {
-  gap: 1px;
-}
-
-.session-item {
+  gap: 2px;
+  width: 100%;
   padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--fast) ease,
+    border-color var(--fast) ease,
+    box-shadow var(--fast) ease;
+}
+
+.session-item:hover {
+  background: color-mix(in srgb, var(--color-surface-muted) 85%, transparent);
 }
 
 .session-item[data-active="true"] {
-  border-color: transparent;
+  position: relative;
+  padding-left: 14px;
+  border-color: color-mix(in srgb, var(--color-accent) 20%, transparent);
   background: var(--color-accent-soft);
-  box-shadow: inset 2px 0 0 var(--color-accent);
+}
+
+.session-item[data-active="true"]::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+}
+
+.session-sidebar[data-collapsed="true"] .session-item {
+  align-items: center;
+  padding: 7px 0;
+}
+
+.session-sidebar[data-collapsed="true"] .session-item[data-active="true"]::before {
+  display: none;
 }
 
 .session-item__title {
-  font-size: 12.5px;
+  width: 100%;
+  overflow: hidden;
+  font-size: 12.8px;
+  font-weight: 520;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-item[data-active="true"] .session-item__title {
+  font-weight: 600;
+}
+
+.session-item__initial {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--color-surface-muted);
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.session-item[data-active="true"] .session-item__initial {
+  background: var(--color-accent);
+  color: var(--color-accent-contrast);
+  box-shadow: 0 3px 10px -2px var(--color-accent-glow);
 }
 
 .session-item__meta {
-  font-size: 10.5px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--color-text-subtle);
+  font-size: 11px;
 }
 
 .session-item__active {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  color: var(--color-info);
+  font-weight: 600;
 }
 
 .session-item__live {
@@ -448,38 +409,165 @@ html.native .session-sidebar__brand button {
 }
 
 .session-sidebar__footer {
-  gap: var(--space-2);
-  padding-top: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border);
+  width: 100%;
+}
+
+.session-sidebar__nav-label {
+  padding: 0 9px 2px;
+  color: var(--color-text-subtle);
+  font-size: 10.5px;
+  font-weight: 640;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .session-sidebar__nav {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 3px;
 }
 
 .session-sidebar__approvals {
-  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 35px;
   padding: 4px 8px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: 12.8px;
+  font-weight: 520;
+  cursor: pointer;
+  transition:
+    background-color var(--fast) ease,
+    border-color var(--fast) ease,
+    color var(--fast) ease,
+    box-shadow var(--fast) ease;
+}
+
+.session-sidebar__nav-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--color-border) 80%, transparent);
+  background: color-mix(in srgb, var(--color-surface) 72%, transparent);
+  color: var(--color-text-muted);
+  transition:
+    background-color var(--fast) ease,
+    border-color var(--fast) ease,
+    color var(--fast) ease;
+}
+
+.session-sidebar__approvals:hover,
+.session-sidebar__approvals:focus-visible {
+  background: color-mix(in srgb, var(--color-surface) 84%, var(--color-surface-muted));
+  border-color: var(--color-border);
+  color: var(--color-text);
+}
+
+.session-sidebar__approvals:hover .session-sidebar__nav-icon {
+  border-color: color-mix(in srgb, var(--color-accent) 24%, var(--color-border));
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.session-sidebar__approvals[data-active="true"] {
+  background: var(--color-surface);
+  border-color: color-mix(in srgb, var(--color-accent) 28%, var(--color-border));
+  color: var(--color-text);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.session-sidebar__approvals[data-active="true"] .session-sidebar__nav-icon {
+  border-color: color-mix(in srgb, var(--color-accent) 30%, transparent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.session-sidebar[data-collapsed="true"] .session-sidebar__approvals {
+  justify-content: center;
+  min-height: 36px;
+  padding: 5px 0;
+}
+
+.session-sidebar__badge {
+  margin-left: auto;
+  min-width: 20px;
+  height: 19px;
+  padding-inline: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-danger);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 6px rgb(220 38 38 / 28%);
 }
 
 .session-sidebar__badge--muted {
-  background: var(--color-surface-muted);
-  color: var(--color-text-muted);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  box-shadow: none;
 }
 
 .session-sidebar__account-card {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 10px;
+  width: 100%;
   min-width: 0;
-  padding: 7px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--glass);
-  box-shadow: inset 0 1px 0 var(--glass-edge);
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--glass-line);
+  border-radius: 11px;
+  background: var(--glass-strong);
+  box-shadow: inset 0 1px 0 var(--glass-edge), var(--shadow-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--fast) ease,
+    background-color var(--fast) ease,
+    box-shadow var(--fast) ease;
+}
+
+.session-sidebar__account-card:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 26%, var(--glass-line));
+  background: var(--color-surface);
+  box-shadow: var(--shadow-1);
+}
+
+.session-sidebar__avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(
+    135deg,
+    var(--color-accent-soft),
+    color-mix(in srgb, var(--color-accent) 22%, transparent)
+  );
+  border: 1px solid color-mix(in srgb, var(--color-accent) 24%, transparent);
+  color: var(--color-accent);
+  font-size: 13px;
+  font-weight: 700;
 }
 
 .session-sidebar__account-main {
@@ -490,219 +578,18 @@ html.native .session-sidebar__brand button {
   flex: 1;
 }
 
-.session-sidebar__account-mode {
-  color: var(--color-text-subtle);
-  font-size: 10.5px;
-}
-
 .session-sidebar__account-name {
   overflow: hidden;
   color: var(--color-text);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 12.8px;
+  font-weight: 620;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.session-sidebar__account-settings {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 26px;
-  height: 26px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-subtle);
-  cursor: pointer;
-}
-
-.session-sidebar__account-settings:hover {
-  background: var(--color-surface-muted);
-  color: var(--color-text);
-}
-
-.session-sidebar[data-collapsed="true"] .session-sidebar__account-card {
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px;
-  width: 100%;
-}
-
-.session-sidebar[data-collapsed="true"] .session-sidebar__search {
-  display: none;
-}
-
-.session-sidebar__nav-label {
-  padding: 0 8px 3px;
-  color: var(--color-text-subtle);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.035em;
-}
-
-.session-sidebar__avatar {
-  position: relative;
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.session-sidebar__avatar .session-sidebar__status-dot {
-  position: absolute;
-  right: -1px;
-  bottom: -1px;
-  width: 7px;
-  height: 7px;
-  border: 2px solid var(--color-surface);
-}
-
-.session-sidebar[data-collapsed="true"] .session-sidebar__avatar {
-  width: 28px;
-  height: 28px;
-}
-
-/* Larger, calmer sidebar proportions. */
-.session-sidebar {
-  padding: 14px 12px 10px;
-  gap: 12px;
-}
-
-.session-sidebar__brand {
-  min-height: 36px;
-}
-
-.session-sidebar__logo {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-}
-
-.session-sidebar__name {
-  font-size: 15px;
-  font-weight: 650;
-}
-
-.session-sidebar__new {
-  min-height: 40px;
-  padding: 9px 12px;
-  border-radius: 9px;
-  font-size: 13px;
-}
-
-.session-sidebar .session-sidebar__search-input {
-  height: 37px;
-  font-size: 13px;
-}
-
-.session-sidebar__search-icon {
-  left: 11px;
-}
-
-.session-sidebar__search-input {
-  padding-left: 37px;
-}
-
-.session-sidebar__filters {
-  min-height: 32px;
-}
-
-.session-sidebar__list {
-  gap: 3px;
-}
-
-.session-group__label {
-  padding: 4px 8px 3px;
-  font-size: 11px;
-}
-
-.session-item {
-  padding: 8px 11px;
-  border-radius: 8px;
-}
-
-.session-item__title {
-  font-size: 13px;
-}
-
-.session-item__meta {
-  font-size: 11px;
-}
-
-.session-sidebar__footer {
-  gap: 10px;
-  padding-top: 12px;
-}
-
-.session-sidebar__nav-label {
-  padding: 0 9px 5px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--color-text-subtle);
-}
-
-.session-sidebar__nav {
-  gap: 2px;
-}
-
-.session-sidebar__approvals {
-  min-height: 37px;
-  padding: 6px 10px;
-  gap: 10px;
-  border-radius: 8px;
-  font-size: 13px;
-}
-
-.session-sidebar__approvals .ui-icon {
-  width: 18px;
-  height: 18px;
-  flex: none;
-}
-
-.session-sidebar__badge {
-  min-width: 21px;
-  height: 21px;
-  padding-inline: 5px;
-  font-size: 11px;
-}
-
-.session-sidebar__account-card {
-  margin-top: 4px;
-  padding: 13px 8px 5px;
-  border: 0;
-  border-top: 1px solid var(--color-border);
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  gap: 10px;
-}
-
-.session-sidebar__avatar {
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
-  font-size: 14px;
-  font-weight: 700;
-}
-
-.session-sidebar__account-main {
-  gap: 2px;
-}
-
-.session-sidebar__account-name {
-  font-size: 13.5px;
-  font-weight: 650;
-}
-
 .session-sidebar__account-mode {
-  font-size: 11.5px;
+  color: var(--color-text-subtle);
+  font-size: 11px;
 }
 
 .session-sidebar__account-status {
@@ -716,21 +603,21 @@ html.native .session-sidebar__brand button {
 
 .session-sidebar__account-status[data-online="true"] {
   background: var(--color-success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 16%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 18%, transparent);
 }
 
 .session-sidebar[data-collapsed="true"] .session-sidebar__footer {
   gap: 6px;
 }
 
-.session-sidebar[data-collapsed="true"] .session-sidebar__approvals {
-  min-height: 38px;
-  padding: 6px 0;
-}
-
 .session-sidebar[data-collapsed="true"] .session-sidebar__account-card {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 10px 0 4px;
+  padding: 7px 4px;
+  width: 100%;
+}
+
+.session-sidebar[data-collapsed="true"] .session-sidebar__account-status {
+  margin-left: 0;
 }
