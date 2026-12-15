@@ -11,12 +11,13 @@
 }
 
 .workspace {
-  background: var(--ambient), var(--color-bg);
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   height: 100%;
+  background: var(--ambient), var(--color-bg);
 }
 
 @media (max-width: 1100px) {
@@ -25,25 +26,41 @@
   }
 }
 
-
 .app-notice {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
-  z-index: 60;
-  max-width: min(460px, calc(100vw - 36px));
+  right: 20px;
+  bottom: 20px;
+  z-index: 65;
+  max-width: min(440px, calc(100vw - 40px));
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface-raised);
+  padding: 10px 14px;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--radius-lg);
+  background: var(--glass-strong);
   color: var(--color-text);
-  box-shadow: var(--shadow-2);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    var(--shadow-float);
+  -webkit-backdrop-filter: var(--blur-lg);
+  backdrop-filter: var(--blur-lg);
   font-size: 13px;
+  animation: toast-in 180ms var(--ease-out);
 }
 
 .app-notice span {
+  flex: 1;
   overflow-wrap: anywhere;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }

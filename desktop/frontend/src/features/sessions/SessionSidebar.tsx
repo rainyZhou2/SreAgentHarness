@@ -38,6 +38,11 @@ export function SessionSidebar() {
   const openTools = useUiStore((state) => state.openTools);
   const openMemory = useUiStore((state) => state.openMemory);
   const openSettings = useUiStore((state) => state.openSettings);
+  const worksOpen = useUiStore((state) => state.worksOpen);
+  const approvalsOpen = useUiStore((state) => state.approvalsOpen);
+  const toolsOpen = useUiStore((state) => state.toolsOpen);
+  const memoryOpen = useUiStore((state) => state.memoryOpen);
+  const settingsOpen = useUiStore((state) => state.settingsOpen);
   const showNotice = useUiStore((state) => state.showNotice);
   const deferredSearch = useDeferredValue(search);
   const sessionsQuery = useSessionsQuery(scope, true, { status, q: deferredSearch });
@@ -290,11 +295,14 @@ export function SessionSidebar() {
           <button
             type="button"
             className="session-sidebar__approvals"
+            data-active={worksOpen}
             onClick={openWorks}
             aria-label={t("works.open")}
             title={collapsed ? t("works.open") : undefined}
           >
-            <Icon name="pulse" />
+            <span className="session-sidebar__nav-icon" aria-hidden="true">
+              <Icon name="pulse" size={15} />
+            </span>
             {collapsed ? null : <span>{t("works.title")}</span>}
             {!collapsed && worksCount > 0 ? (
               <span className="session-sidebar__badge session-sidebar__badge--muted">
@@ -305,11 +313,14 @@ export function SessionSidebar() {
           <button
             type="button"
             className="session-sidebar__approvals"
+            data-active={approvalsOpen}
             onClick={openApprovals}
             aria-label={t("approvals.open")}
             title={collapsed ? t("approvals.open") : undefined}
           >
-            <Icon name="check-circle" />
+            <span className="session-sidebar__nav-icon" aria-hidden="true">
+              <Icon name="check-circle" size={15} />
+            </span>
             {collapsed ? null : <span>{t("approvals.title")}</span>}
             {approvalsCount > 0 ? (
               <span
@@ -323,36 +334,50 @@ export function SessionSidebar() {
           <button
             type="button"
             className="session-sidebar__approvals"
+            data-active={toolsOpen}
             onClick={openTools}
             aria-label={t("sidebar.skillsTools")}
             title={collapsed ? t("sidebar.skillsTools") : undefined}
           >
-            <Icon name="sparkles" />
+            <span className="session-sidebar__nav-icon" aria-hidden="true">
+              <Icon name="sparkles" size={15} />
+            </span>
             {collapsed ? null : <span>{t("sidebar.skillsTools")}</span>}
           </button>
           <button
             type="button"
             className="session-sidebar__approvals"
+            data-active={memoryOpen}
             onClick={openMemory}
             aria-label={t("sidebar.memory")}
             title={collapsed ? t("sidebar.memory") : undefined}
           >
-            <Icon name="book" />
+            <span className="session-sidebar__nav-icon" aria-hidden="true">
+              <Icon name="book" size={15} />
+            </span>
             {collapsed ? null : <span>{t("sidebar.memory")}</span>}
           </button>
           <button
             type="button"
             className="session-sidebar__approvals"
+            data-active={settingsOpen}
             onClick={openSettings}
             aria-label={t("sidebar.settings")}
             title={collapsed ? t("sidebar.settings") : undefined}
           >
-            <Icon name="settings" />
+            <span className="session-sidebar__nav-icon" aria-hidden="true">
+              <Icon name="settings" size={15} />
+            </span>
             {collapsed ? null : <span>{t("sidebar.settings")}</span>}
           </button>
         </div>
 
-        <div className="session-sidebar__account-card" title={roles}>
+        <button
+          type="button"
+          className="session-sidebar__account-card"
+          onClick={openSettings}
+          title={roles || accountName}
+        >
           <span className="session-sidebar__avatar" aria-hidden="true">
             {accountInitial}
           </span>
@@ -369,7 +394,7 @@ export function SessionSidebar() {
             data-online={!offline}
             aria-hidden="true"
           />
-        </div>
+        </button>
       </div>
     </aside>
   );
