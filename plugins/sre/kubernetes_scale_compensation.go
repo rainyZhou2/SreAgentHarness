@@ -23,7 +23,8 @@ type scaleReceipt struct {
 }
 
 type scaleEvidence struct {
-	Receipt scaleReceipt `json:"scale_receipt"`
+	Receipt scaleReceipt          `json:"scale_receipt"`
+	Rollout *ReplicaRolloutReport `json:"replica_rollout,omitempty"`
 }
 
 func liveScaleReceipt(d k8sDeployment) (scaleReceipt, bool) {

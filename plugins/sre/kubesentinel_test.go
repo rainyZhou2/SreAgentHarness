@@ -262,4 +262,66 @@ func TestKubeSentinelDelegatedScaleOutAndSingleWriterGuard(t *testing.T) {
 	if findAction(standalone, "kubesentinel.deployment.scale_out") != nil {
 		t.Fatal("standalone config must not register kubesentinel actions")
 	}
+
+	// 8. Durable external approval wait & cancellation (§3.4): when DurableApprovalTimeout > 0,
+	//    Execute releases immediately with ErrExternalApprovalPending and CancelExternal withdraws
+	//    the unapplied ActionRequest cleanly.
+	mu.Lock()
+	storedReq = nil
+	depGen = 7
+	depReplicas = 3
+	autoApplyOnCreate = false
+	deleteCount := 0
+	mu.Unlock()
+
+	durableTransport := kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/apis/kubesentinel.io/v1alpha1/namespaces/prod/actionrequests/") {
+			mu.Lock()
+			deleteCount++
+			storedReq = nil
+			mu.Unlock()
+			return kubeResponse(http.StatusOK, `{"status":"Success"}`)
+		}
+		return transport.RoundTrip(r)
+	})
+	durableSet, err := Build(Config{
+		Tenant: "prod-team",
+		Kubernetes: &KubernetesConfig{
+			HTTPConfig: capability.HTTPConfig{URL: "http://kube.test", HTTP: &http.Client{Transport: durableTransport}},
+			Namespaces: []string{"prod"},
+			DryRun:     &dry,
+		},
+		KubeSentinel: &KubeSentinelConfig{
+			Cluster:                "cluster-bj",
+			Targets:                []string{"deployment://prod/search"},
+			MaxStep:                4,
+			WaitTimeout:            capability.Duration(50 * time.Millisecond),
+			PollInterval:           capability.Duration(10 * time.Millisecond),
+			DurableApprovalTimeout: capability.Duration(30 * time.Minute),
+		},
+	}, capability.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	durableExec := findAction(durableSet, "kubesentinel.deployment.scale_out")
+	_, pendingErr := durableExec.Execute(context.Background(), basePlan, basePlan.EffectKey)
+	if !errors.Is(pendingErr, action.ErrExternalApprovalPending) {
+		t.Fatalf("expected ErrExternalApprovalPending on durable wait mode, got %v", pendingErr)
+	}
+	pendingInspect, err := durableExec.Inspect(context.Background(), basePlan)
+	if err != nil || !pendingInspect.ExternalPending || pendingInspect.Applied != nil {
+		t.Fatalf("expected ExternalPending=true and Applied=nil while pending, got %+v %v", pendingInspect, err)
+	}
+	canceller, ok := durableExec.(action.ExternalCanceller)
+	if !ok {
+		t.Fatal("expected KubeSentinel executor to implement ExternalCanceller")
+	}
+	cancelRes, err := canceller.CancelExternal(context.Background(), basePlan, action.ExternalApprovalWait{
+		Provider:   "kubesentinel",
+		RequestRef: "prod/" + sentinelRequestName(basePlan.EffectKey),
+	}, "work cancelled")
+	if err != nil || cancelRes.Applied == nil || *cancelRes.Applied || deleteCount != 1 {
+		t.Fatalf("expected CancelExternal to DELETE unapplied ActionRequest and confirm Applied=false: res=%+v deleteCount=%d err=%v",
+			cancelRes, deleteCount, err)
+	}
 }

@@ -303,8 +303,37 @@ func (a *trafficShift) Preflight(ctx context.Context, p action.Plan) (action.Pre
 		}
 		return refused(err.Error()), nil
 	}
-	return action.PreflightResult{Allowed: true, Resources: quotes, TargetVersion: strconv.FormatInt(vs.meta.Generation, 10),
-		EvidenceRefs: []string{p.TargetRef + "@" + vs.meta.ResourceVersion}}, nil
+	_, dests := vs.httpRoutes()
+	var diffs []action.FieldDiff
+	if idx >= 0 && idx < len(dests) {
+		for _, d := range dests[idx] {
+			after := args.Weights[d.key()]
+			if after != d.Weight {
+				diffs = append(diffs, action.FieldDiff{
+					Field:  "spec.http.route[" + d.key() + "].weight",
+					Before: strconv.Itoa(d.Weight),
+					After:  strconv.Itoa(after),
+				})
+			}
+		}
+	}
+	prov := action.PreviewLocalComputed
+	if a.t.k.dryRun {
+		prov = action.PreviewServerDryRun
+	}
+	return action.PreflightResult{
+		Allowed:       true,
+		Resources:     quotes,
+		TargetVersion: strconv.FormatInt(vs.meta.Generation, 10),
+		EvidenceRefs:  []string{p.TargetRef + "@" + vs.meta.ResourceVersion},
+		Preview: &action.ChangePreview{
+			Provenance:           prov,
+			Diffs:                diffs,
+			EstimatedImpact:      "shift Istio VirtualService route traffic weights within remote headroom budget",
+			RollbackPrerequisite: "separate approved traffic.shift after verifying local capacity and route topology",
+			IrreversibleRisk:     "shifted requests execute on destination region caches and tenant pools",
+		},
+	}, nil
 }
 
 func (a *trafficShift) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {

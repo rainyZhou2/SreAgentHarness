@@ -56,6 +56,12 @@ type KubeSentinelConfig struct {
 	WaitTimeout capability.Duration `json:"wait_timeout,omitempty"`
 	// PollInterval controls status polling during WaitTimeout (default 500ms).
 	PollInterval capability.Duration `json:"poll_interval,omitempty"`
+	// DurableApprovalTimeout enables the non-blocking durable external-approval
+	// protocol (§3.4): when > 0 and KubeSentinel accepts an ActionRequest in a
+	// pending approval phase, Execute releases the worker immediately and
+	// Action Runtime polls via Inspect across process restarts and supports
+	// Work cancellation (max 24h).
+	DurableApprovalTimeout capability.Duration `json:"durable_approval_timeout,omitempty"`
 }
 
 var gitOpsAnnotations = []string{
@@ -80,8 +86,11 @@ func newKubeSentinel(cfg KubeSentinelConfig, k *kubernetes, tenant string) (*kub
 	if len(cfg.Targets) == 0 {
 		return nil, fmt.Errorf("sre: kubesentinel.targets requires at least one deployment:// ref")
 	}
-	if cfg.MaxStep < 0 || cfg.MaxReplicas < 0 || cfg.WaitTimeout < 0 || cfg.PollInterval < 0 {
+	if cfg.MaxStep < 0 || cfg.MaxReplicas < 0 || cfg.WaitTimeout < 0 || cfg.PollInterval < 0 || cfg.DurableApprovalTimeout < 0 {
 		return nil, fmt.Errorf("sre: kubesentinel bounds and timeouts must not be negative")
+	}
+	if cfg.DurableApprovalTimeout.D() > 24*time.Hour {
+		return nil, fmt.Errorf("sre: kubesentinel.durable_approval_timeout must not exceed 24h")
 	}
 	if cfg.MaxStep == 0 {
 		cfg.MaxStep = 4
@@ -432,10 +441,22 @@ func (e *sentinelScaleOut) Preflight(ctx context.Context, p action.Plan) (action
 	if err != nil {
 		return refused(err.Error()), nil
 	}
+	prov := action.PreviewLocalComputed
+	if e.s.k.dryRun {
+		prov = action.PreviewServerDryRun
+	}
 	return action.PreflightResult{
 		Allowed:       true,
 		TargetVersion: strconv.FormatInt(cp.dep.Metadata.Generation, 10),
 		EvidenceRefs:  []string{fmt.Sprintf("kubesentinel://%s/%s/%s#replicas=%d->%d", cp.cluster, cp.ns, cp.name, cp.from, cp.to)},
+		Preview: &action.ChangePreview{
+			Provenance: prov,
+			Diffs: []action.FieldDiff{
+				{Field: "spec.replicas", Before: strconv.Itoa(cp.from), After: strconv.Itoa(cp.to)},
+			},
+			EstimatedImpact:      fmt.Sprintf("delegate scale-out %d -> %d via KubeSentinel ActionRequest %s/%s", cp.from, cp.to, cp.ns, cp.reqName),
+			RollbackPrerequisite: "manual or KubeSentinel-side scale-in; automatic compensation explicitly disabled in v1",
+		},
 	}, nil
 }
 
@@ -551,6 +572,27 @@ func (e *sentinelScaleOut) awaitOutcome(ctx context.Context, p action.Plan, ns, 
 				return nil, capability.NotApplied("kubesentinel %s: %s", cur.Status.Phase, reason)
 			}
 		}
+		if !terminal && ir.ExternalPending && e.s.cfg.DurableApprovalTimeout.D() > 0 {
+			pollEvery := e.s.cfg.PollInterval.D()
+			if pollEvery < 5*time.Second {
+				pollEvery = 15 * time.Second
+			}
+			receipt, _ := json.Marshal(map[string]any{
+				"action_request":     ns + "/" + reqName,
+				"action_request_uid": cur.Metadata.UID,
+				"phase":              cur.Status.Phase,
+				"detail":             ir.Detail,
+			})
+			return nil, &action.ExternalApprovalPendingError{
+				Provider:    kubeSentinelManager,
+				RequestRef:  ns + "/" + reqName,
+				RequestUID:  cur.Metadata.UID,
+				Phase:       cur.Status.Phase,
+				PollEvery:   pollEvery,
+				WaitTimeout: e.s.cfg.DurableApprovalTimeout.D(),
+				Receipt:     receipt,
+			}
+		}
 		select {
 		case <-waitCtx.Done():
 			return nil, fmt.Errorf("kubesentinel ActionRequest %s/%s accepted (uid=%s phase=%s) without confirmed write within %s",
@@ -611,31 +653,39 @@ func (e *sentinelScaleOut) evaluateState(ctx context.Context, p action.Plan, ns,
 	})
 
 	switch phase {
-	case "rejected":
-		applied := false
-		return action.InspectResult{Applied: &applied, Detail: detail}, true, nil
+	case "rejected", "cancelled", "canceled":
+		if sameUID && ar.Status.AppliedGeneration == 0 && dep.replicas() == ar.Spec.Scale.FromReplicas &&
+			strconv.FormatInt(dep.Metadata.Generation, 10) == p.TargetVersion {
+			applied := false
+			return action.InspectResult{Applied: &applied, ExternalPhase: ar.Status.Phase, Detail: detail}, true, nil
+		}
+		if phase == "rejected" {
+			applied := false
+			return action.InspectResult{Applied: &applied, ExternalPhase: ar.Status.Phase, Detail: detail}, true, nil
+		}
+		return action.InspectResult{ExternalPhase: ar.Status.Phase, Detail: detail}, true, nil
 	case "failed":
 		// Failed before applying any replica change vs failed mid-flight.
 		if sameUID && ar.Status.AppliedGeneration == 0 && dep.replicas() == ar.Spec.Scale.FromReplicas &&
 			strconv.FormatInt(dep.Metadata.Generation, 10) == p.TargetVersion {
 			applied := false
-			return action.InspectResult{Applied: &applied, Detail: detail}, true, nil
+			return action.InspectResult{Applied: &applied, ExternalPhase: ar.Status.Phase, Detail: detail}, true, nil
 		}
-		return action.InspectResult{Detail: detail}, true, nil
+		return action.InspectResult{ExternalPhase: ar.Status.Phase, Detail: detail}, true, nil
 	case "applied", "verified":
 		// Identical replica count alone is insufficient (§3.4): require the
 		// correlated ActionRequest receipt + matching target UID + live replicas.
 		if !sameUID || !replicasMatch || !receiptMatches {
-			return action.InspectResult{Detail: detail}, false, nil
+			return action.InspectResult{ExternalPhase: ar.Status.Phase, Detail: detail}, false, nil
 		}
 		applied := true
 		ready := converged && (ar.Status.Verification == nil || ar.Status.Verification.Converged)
 		if windowOK != nil && !*windowOK {
 			ready = false
 		}
-		return action.InspectResult{Applied: &applied, Ready: &ready, Detail: detail}, true, nil
-	default: // "", "pending", "approved"
-		return action.InspectResult{Detail: detail}, false, nil
+		return action.InspectResult{Applied: &applied, Ready: &ready, ExternalPhase: ar.Status.Phase, Detail: detail}, true, nil
+	default: // "", "pending", "awaitingapproval", "approved"
+		return action.InspectResult{ExternalPending: true, ExternalPhase: ar.Status.Phase, Detail: detail}, false, nil
 	}
 }
 
@@ -694,4 +744,48 @@ func (e *sentinelScaleOut) Inspect(ctx context.Context, p action.Plan) (action.I
 	}
 	ir, _, err := e.evaluateState(ctx, p, ns, name, ar)
 	return ir, err
+}
+
+func (e *sentinelScaleOut) CancelExternal(ctx context.Context, p action.Plan, _ action.ExternalApprovalWait, reason string) (action.InspectResult, error) {
+	if p.TargetUID == "" || p.TargetVersion == "" || p.EffectKey == "" {
+		return action.InspectResult{}, action.ErrUnsupported
+	}
+	ns, name, err := e.s.k.nsName(p.TargetRef, "deployment")
+	if err != nil {
+		return action.InspectResult{}, err
+	}
+	reqName := sentinelRequestName(p.EffectKey)
+	var ar sentinelActionRequest
+	if err := e.s.k.c.Get(ctx, actionRequestItemPath(ns, reqName), nil, &ar); err == nil {
+		phase := strings.ToLower(strings.TrimSpace(ar.Status.Phase))
+		if phase == "applied" || phase == "verified" {
+			ir, _, evalErr := e.evaluateState(ctx, p, ns, name, ar)
+			return ir, evalErr
+		}
+		delErr := e.s.k.c.Do(ctx, capability.Request{
+			Method: http.MethodDelete,
+			Path:   actionRequestItemPath(ns, reqName),
+			Query:  e.s.k.writeQuery(),
+		}, nil)
+		if delErr != nil && !capability.IsStatus(delErr, http.StatusNotFound) {
+			return action.InspectResult{}, delErr
+		}
+	} else if !capability.IsStatus(err, http.StatusNotFound) {
+		return action.InspectResult{}, err
+	}
+
+	dep, derr := e.s.k.deployment(ctx, ns, name)
+	if derr != nil {
+		return action.InspectResult{}, derr
+	}
+	if sameProviderObject(p, dep.Metadata) && strconv.FormatInt(dep.Metadata.Generation, 10) == p.TargetVersion {
+		applied := false
+		detail, _ := json.Marshal(map[string]any{
+			"cancelled_request": ns + "/" + reqName,
+			"reason":            reason,
+			"target_unchanged":  true,
+		})
+		return action.InspectResult{Applied: &applied, ExternalPhase: "Cancelled", Detail: detail}, nil
+	}
+	return e.Inspect(ctx, p)
 }

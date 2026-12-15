@@ -823,15 +823,33 @@ func (r *k8sRollback) resolve(ctx context.Context, p action.Plan) (string, strin
 }
 
 func (r *k8sRollback) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
-	_, _, d, _, to, err := r.resolve(ctx, p)
+	_, _, d, cname, to, err := r.resolve(ctx, p)
 	if err != nil {
 		return refused(err.Error()), nil
 	}
 	if d.Spec.Paused {
 		return refused("deployment rollout is paused"), nil
 	}
-	return action.PreflightResult{Allowed: true, EvidenceRefs: []string{p.TargetRef + "#revision=" +
-		d.Metadata.Annotations[revisionAnno] + "&to=" + to}}, nil
+	_, from := d.image(cname)
+	prov := action.PreviewLocalComputed
+	if r.c.k.dryRun {
+		prov = action.PreviewServerDryRun
+	}
+	return action.PreflightResult{
+		Allowed:       true,
+		TargetVersion: strconv.FormatInt(d.Metadata.Generation, 10),
+		EvidenceRefs: []string{p.TargetRef + "#revision=" +
+			d.Metadata.Annotations[revisionAnno] + "&to=" + to},
+		Preview: &action.ChangePreview{
+			Provenance: prov,
+			Diffs: []action.FieldDiff{
+				{Field: "spec.template.spec.containers[" + cname + "].image", Before: from, After: to},
+			},
+			EstimatedImpact:      fmt.Sprintf("rolling update across %d replica(s)", d.replicas()),
+			RollbackPrerequisite: "separate approved deployment.rollback intent against new generation; schema/data changes are not undone automatically",
+			IrreversibleRisk:     "in-flight connections on terminating pods drain during rollout",
+		},
+	}, nil
 }
 
 func (r *k8sRollback) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
@@ -933,10 +951,26 @@ func (s *k8sScale) check(ctx context.Context, p action.Plan) (string, string, k8
 }
 
 func (s *k8sScale) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
-	if _, _, _, _, err := s.check(ctx, p); err != nil {
+	_, _, d, want, err := s.check(ctx, p)
+	if err != nil {
 		return refused(err.Error()), nil
 	}
-	return action.PreflightResult{Allowed: true}, nil
+	prov := action.PreviewLocalComputed
+	if s.c.k.dryRun {
+		prov = action.PreviewServerDryRun
+	}
+	return action.PreflightResult{
+		Allowed:       true,
+		TargetVersion: strconv.FormatInt(d.Metadata.Generation, 10),
+		Preview: &action.ChangePreview{
+			Provenance: prov,
+			Diffs: []action.FieldDiff{
+				{Field: "spec.replicas", Before: strconv.Itoa(int(d.replicas())), After: strconv.Itoa(want)},
+			},
+			EstimatedImpact:      fmt.Sprintf("adjust replicas from %d to %d", d.replicas(), want),
+			RollbackPrerequisite: "separate approved deployment.scale intent against matching scale receipt and UID",
+		},
+	}, nil
 }
 
 func (s *k8sScale) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {

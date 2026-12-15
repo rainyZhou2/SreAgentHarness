@@ -135,14 +135,15 @@ type Descriptor struct {
 
 // PreflightResult is a read-only check of a plan.
 type PreflightResult struct {
-	Resources      []quota.Quote `json:"resources,omitempty"`
-	Allowed        bool          `json:"allowed"`
-	Reasons        []string      `json:"reasons,omitempty"`
-	SnapshotID     string        `json:"snapshot_id,omitempty"`
-	SnapshotDigest string        `json:"snapshot_digest,omitempty"`
-	TargetVersion  string        `json:"target_version,omitempty"`
-	EvidenceRefs   []string      `json:"evidence_refs,omitempty"`
-	CheckedAt      time.Time     `json:"checked_at"`
+	Resources      []quota.Quote  `json:"resources,omitempty"`
+	Allowed        bool           `json:"allowed"`
+	Reasons        []string       `json:"reasons,omitempty"`
+	SnapshotID     string         `json:"snapshot_id,omitempty"`
+	SnapshotDigest string         `json:"snapshot_digest,omitempty"`
+	TargetVersion  string         `json:"target_version,omitempty"`
+	EvidenceRefs   []string       `json:"evidence_refs,omitempty"`
+	Preview        *ChangePreview `json:"preview,omitempty"`
+	CheckedAt      time.Time      `json:"checked_at"`
 }
 
 // InspectResult is a read-only reconciliation of an uncertain effect.
@@ -150,9 +151,46 @@ type InspectResult struct {
 	// Applied is nil when the executor cannot tell.
 	Applied *bool `json:"applied,omitempty"`
 	// Ready is false if an applied mutation is waiting for provider convergence.
-	Ready  *bool           `json:"ready,omitempty"`
-	Detail json.RawMessage `json:"detail,omitempty"`
+	Ready *bool `json:"ready,omitempty"`
+	// ExternalPending reports that an external operator accepted the request
+	// and is still awaiting its own approval or execution decision.
+	ExternalPending bool            `json:"external_pending,omitempty"`
+	ExternalPhase   string          `json:"external_phase,omitempty"`
+	Detail          json.RawMessage `json:"detail,omitempty"`
 }
+
+// ExternalApprovalWait persists long-running external operator approval state
+// across worker releases and process restarts (§3.4).
+type ExternalApprovalWait struct {
+	Provider      string         `json:"provider"`
+	RequestRef    string         `json:"request_ref"`
+	RequestUID    string         `json:"request_uid,omitempty"`
+	Phase         string         `json:"phase,omitempty"`
+	AcceptedAt    time.Time      `json:"accepted_at"`
+	PollEvery     cpkit.Duration `json:"poll_every,omitempty"`
+	WaitDeadline  time.Time      `json:"wait_deadline"`
+	LastCheckedAt time.Time      `json:"last_checked_at"`
+	CancelStatus  string         `json:"cancel_status,omitempty"`
+}
+
+// ExternalApprovalPendingError reports that the downstream operator durably
+// accepted the request into an external approval queue without yet mutating the
+// target resource, allowing the worker to release and poll via Inspect.
+type ExternalApprovalPendingError struct {
+	Provider    string
+	RequestRef  string
+	RequestUID  string
+	Phase       string
+	PollEvery   time.Duration
+	WaitTimeout time.Duration
+	Receipt     json.RawMessage
+}
+
+func (e *ExternalApprovalPendingError) Error() string {
+	return "external approval pending on " + e.Provider + " (" + e.RequestRef + " phase=" + e.Phase + ")"
+}
+
+func (e *ExternalApprovalPendingError) Unwrap() error { return ErrExternalApprovalPending }
 
 // Executor errors.
 var (
@@ -161,9 +199,17 @@ var (
 	ErrNotApplied = errors.New("action was not applied")
 	// ErrSimulated reports successful provider validation without applying a mutation.
 	ErrSimulated = errors.New("action was simulated by the provider")
+	// ErrExternalApprovalPending marks durable external operator acceptance awaiting approval.
+	ErrExternalApprovalPending = errors.New("action accepted by external operator and awaiting approval")
 	// ErrUnsupported: the executor cannot inspect or compensate.
 	ErrUnsupported = errors.New("operation not supported by this action")
 )
+
+// ExternalCanceller is optionally implemented by delegated executors whose
+// pending external approval requests can be withdrawn before target mutation.
+type ExternalCanceller interface {
+	CancelExternal(ctx context.Context, p Plan, wait ExternalApprovalWait, reason string) (InspectResult, error)
+}
 
 // Executor implements one action. Preflight and Inspect must be read-only.
 // Execute returns ErrSimulated for successful provider dry-run validation.
@@ -324,21 +370,22 @@ type Approval struct {
 // Record is the persisted action (the Work-level effect ledger entry).
 type Record struct {
 	Plan
-	ReadySince            *time.Time          `json:"ready_since,omitempty"`
-	RecommendCompensation bool                `json:"recommend_compensation,omitempty"`
-	State                 State               `json:"state"`
-	Version               int64               `json:"version"`
-	Preflight             *PreflightResult    `json:"preflight,omitempty"`
-	ApprovalLog           []Approval          `json:"approvals,omitempty"`
-	Result                json.RawMessage     `json:"result,omitempty"`
-	Inspect               *InspectResult      `json:"inspect,omitempty"`
-	EffectEval            *outcome.Evaluation `json:"effect_evaluation,omitempty"`
-	LastError             string              `json:"last_error,omitempty"`
-	Reason                string              `json:"reason,omitempty"`
-	DispatchedAt          *time.Time          `json:"dispatched_at,omitempty"`
-	DispatchDeadline      *time.Time          `json:"dispatch_deadline,omitempty"`
-	UpdatedAt             time.Time           `json:"updated_at"`
-	CompensationID        string              `json:"compensation_id,omitempty"`
+	ReadySince            *time.Time            `json:"ready_since,omitempty"`
+	RecommendCompensation bool                  `json:"recommend_compensation,omitempty"`
+	State                 State                 `json:"state"`
+	Version               int64                 `json:"version"`
+	Preflight             *PreflightResult      `json:"preflight,omitempty"`
+	ApprovalLog           []Approval            `json:"approvals,omitempty"`
+	Result                json.RawMessage       `json:"result,omitempty"`
+	Inspect               *InspectResult        `json:"inspect,omitempty"`
+	EffectEval            *outcome.Evaluation   `json:"effect_evaluation,omitempty"`
+	LastError             string                `json:"last_error,omitempty"`
+	Reason                string                `json:"reason,omitempty"`
+	DispatchedAt          *time.Time            `json:"dispatched_at,omitempty"`
+	DispatchDeadline      *time.Time            `json:"dispatch_deadline,omitempty"`
+	ExternalWait          *ExternalApprovalWait `json:"external_wait,omitempty"`
+	UpdatedAt             time.Time             `json:"updated_at"`
+	CompensationID        string                `json:"compensation_id,omitempty"`
 	// BreakGlass is set when the action was released by an emergency
 	// approval instead of the regular approval quorum.
 	BreakGlass *BreakGlassGrant `json:"break_glass,omitempty"`
@@ -357,10 +404,11 @@ type Record struct {
 
 // Dispatch classes.
 const (
-	DefinitelyNotSent  = "definitely_not_sent"
-	PossiblyDispatched = "possibly_dispatched"
-	ConfirmedApplied   = "confirmed_applied"
-	Simulated          = "simulated"
+	DefinitelyNotSent       = "definitely_not_sent"
+	PossiblyDispatched      = "possibly_dispatched"
+	AcceptedPendingApproval = "accepted_pending_external_approval"
+	ConfirmedApplied        = "confirmed_applied"
+	Simulated               = "simulated"
 )
 
 // LockKey is the ref the action's target lock is held on.

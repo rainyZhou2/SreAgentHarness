@@ -938,6 +938,39 @@ func (a *API) getAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rec)
 }
 
+func (a *API) getApprovalCard(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	rec, err := a.Store.GetAction(r.Context(), p.Tenant, r.PathValue("id"))
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	if !p.AllowsResource(rec.TargetRef) {
+		a.outOfScope(w, r, p, "action.approval_card", "action", rec.ID, "target is outside caller scope")
+		return
+	}
+	var desc *action.Descriptor
+	if a.Actions != nil && a.Actions.Registry != nil {
+		if ex, ok := a.Actions.Registry.Lookup(rec.ActionName); ok {
+			d := ex.Descriptor()
+			desc = &d
+		}
+	}
+	var verifyWindow, stableFor cpkit.Duration
+	if wk, err := a.Store.GetWork(r.Context(), p.Tenant, rec.WorkID); err == nil && wk.Goal.Success != nil {
+		stableFor = wk.Goal.Success.StableFor
+		for _, o := range wk.Goal.Success.AllOf {
+			if o.Window > verifyWindow {
+				verifyWindow = o.Window
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, action.BuildApprovalCard(rec, desc, verifyWindow, stableFor))
+}
+
 // actionEffects lists the kernel tool effects on the action's target: the
 // agent-side ledger of the same resource (open ones block the dispatch).
 func (a *API) actionEffects(w http.ResponseWriter, r *http.Request) {
