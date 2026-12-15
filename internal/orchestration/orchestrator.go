@@ -20,6 +20,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/dataguard"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/envctx"
 	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/outcome"
@@ -86,26 +87,14 @@ type Orchestrator struct {
 	// stage starts, the read-only checks that best separate the Work's
 	// hypotheses are ranked within the run's tool and policy constraints.
 	Checks CheckSource
+	// InitialGatherer optionally collects bounded concurrent objects, recent
+	// events and golden metrics on the first investigation turn so both the
+	// first-turn agent and Desktop view share the same evidence references.
+	InitialGatherer *envctx.Gatherer
 }
 
 // SetMaxDataClass sets the model data-class limit.
 func (o *Orchestrator) SetMaxDataClass(c dataguard.Class) { o.MaxDataClass, o.maxClassSet = c, true }
-
-// pinSnapshot persists the World view of the Work's subjects for the runs
-// about to start ("" when no World is configured or it fails: environment
-// facts are hints, not prerequisites).
-func (o *Orchestrator) pinSnapshot(ctx context.Context, w *work.Work) string {
-	if o.World == nil || len(w.Goal.SubjectRefs) == 0 {
-		return ""
-	}
-	snap, err := o.World.Snapshot(ctx, world.SnapshotRequest{TenantID: w.TenantID, Subjects: w.Goal.SubjectRefs,
-		Depth: 1, MaxNodes: 100, Persist: true})
-	if err != nil {
-		o.log().Warn("pin world snapshot", "tenant", w.TenantID, "work_id", w.ID, "err", err)
-		return ""
-	}
-	return snap.ID
-}
 
 // modelGoal renders a run goal for the model: untrusted values are fenced
 // as data, credentials and personal data are redacted, and Works whose
@@ -800,7 +789,8 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 		}
 		var links []work.RunLink
 		var assignments []Assignment
-		snapID := d.o.pinSnapshot(ctx, w)
+		pinned := d.o.captureSnapshot(ctx, w)
+		snapID := pinned.SnapshotID
 		keys := make([]string, len(specs))
 		for i, a := range specs {
 			keys[i] = fmt.Sprintf("work:%s:g%d:%s:%s", w.ID, w.Generation, stage.ID, a.Role)
@@ -818,7 +808,15 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 				d.o.releaseHolds(ctx, w.TenantID, holds)
 				return d.fail(stage, work.OnFailBlock, fmt.Sprintf("agent %s allowed_tools has empty intersection with parent constraints", a.Role)), nil
 			}
-			goal, err := d.o.modelGoal(a.Goal, w, summaries, plan.text[a.Role])
+			extraPrompt := plan.text[a.Role]
+			if pinned.PromptNote != "" {
+				if extraPrompt != "" {
+					extraPrompt = pinned.PromptNote + "\n\n" + extraPrompt
+				} else {
+					extraPrompt = pinned.PromptNote
+				}
+			}
+			goal, err := d.o.modelGoal(a.Goal, w, summaries, extraPrompt)
 			if err != nil {
 				d.o.releaseHolds(ctx, w.TenantID, holds)
 				return d.fail(stage, work.OnFailBlock, err.Error()), nil
@@ -842,7 +840,7 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			}
 			sr := stageRun{RunID: runID, Role: a.Role, Required: a.Required, Snapshot: snapID}
 			as := Assignment{WorkID: w.ID, StageID: stage.ID, Role: a.Role, Goal: cpkit.Truncate(a.Goal, 300), RunID: runID,
-				SnapshotID: snapID, EvidenceScope: scope, AllowedTools: allowedTools, Required: a.Required}
+				SnapshotID: snapID, SharedEvidenceRefs: pinned.EvidenceRefs, EvidenceScope: scope, AllowedTools: allowedTools, Required: a.Required}
 			if a.Budget != nil {
 				as.Budget = *a.Budget
 				if dl := a.Budget.MaxDuration.D(); dl > 0 {

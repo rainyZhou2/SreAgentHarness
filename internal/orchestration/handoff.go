@@ -13,17 +13,18 @@ import (
 // statements — never free text that another agent or the ledger takes on
 // trust.
 type Assignment struct {
-	WorkID        string           `json:"work_id"`
-	StageID       string           `json:"stage_id"`
-	Role          string           `json:"role"` // metrics|changes|dependencies|infra|gpu|synthesis
-	Goal          string           `json:"goal"`
-	RunID         string           `json:"run_id,omitempty"`
-	SnapshotID    string           `json:"snapshot_id,omitempty"`
-	EvidenceScope []string         `json:"evidence_scope,omitempty"`
-	AllowedTools  []string         `json:"allowed_tools,omitempty"`
-	Budget        work.AgentBudget `json:"budget"`
-	Deadline      time.Time        `json:"deadline,omitempty"`
-	Required      bool             `json:"required,omitempty"`
+	WorkID             string           `json:"work_id"`
+	StageID            string           `json:"stage_id"`
+	Role               string           `json:"role"` // metrics|changes|dependencies|infra|gpu|synthesis
+	Goal               string           `json:"goal"`
+	RunID              string           `json:"run_id,omitempty"`
+	SnapshotID         string           `json:"snapshot_id,omitempty"`
+	SharedEvidenceRefs []string         `json:"shared_evidence_refs,omitempty"`
+	EvidenceScope      []string         `json:"evidence_scope,omitempty"`
+	AllowedTools       []string         `json:"allowed_tools,omitempty"`
+	Budget             work.AgentBudget `json:"budget"`
+	Deadline           time.Time        `json:"deadline,omitempty"`
+	Required           bool             `json:"required,omitempty"`
 }
 
 // Finding and Synthesis are defined next to the evidence ledger they are

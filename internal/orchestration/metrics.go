@@ -47,18 +47,19 @@ type Metrics struct {
 	planExcluded   obs.Counter
 
 	// Scheduling, dispatch, reconciliation and correlation (design §6, §7.6, §10, §11).
-	reapedHolds    obs.Counter
-	shedWorks      obs.Counter
-	queuedLong     obs.Counter
-	dispatches     obs.Counter
-	reconcile      obs.Histogram
-	approvalLag    obs.Histogram
-	runWakes       obs.Counter
-	graphEvents    obs.Counter
-	findings       obs.Counter
-	sourceStale    obs.Counter
-	decisionKinds  obs.Counter
-	shadowOutcomes obs.Counter
+	reapedHolds        obs.Counter
+	shedWorks          obs.Counter
+	queuedLong         obs.Counter
+	dispatches         obs.Counter
+	reconcile          obs.Histogram
+	approvalLag        obs.Histogram
+	runWakes           obs.Counter
+	graphEvents        obs.Counter
+	findings           obs.Counter
+	sourceStale        obs.Counter
+	decisionKinds      obs.Counter
+	shadowOutcomes     obs.Counter
+	firstValidEvidence obs.Histogram
 }
 
 var (
@@ -146,6 +147,8 @@ func NewMetrics(reg *obs.Registry, store *cpsql.Store) *Metrics {
 			"Preconditions refused because the collector behind a required fact is stale or failing.", "reason"),
 		decisionKinds: reg.Counter("harness_event_correlation_decision_total",
 			"Recorded correlation decisions by kind (deterministic, topology, none).", "kind"),
+		firstValidEvidence: reg.Histogram("harness_first_valid_evidence_seconds",
+			"Elapsed time from Work creation to the first valid initial snapshot or telemetry evidence.", lagBuckets, "kind"),
 	}
 	if store != nil {
 		registerBacklog(reg, store)
@@ -198,6 +201,12 @@ func (m *Metrics) evidenceExcluded(by map[string]int) {
 func (m *Metrics) limit(name string) {
 	if m != nil && name != "" {
 		m.limitHits.Inc(name)
+	}
+}
+
+func (m *Metrics) observeFirstValidEvidence(kind string, d time.Duration) {
+	if m != nil && d >= 0 {
+		m.firstValidEvidence.Observe(d.Seconds(), kind)
 	}
 }
 

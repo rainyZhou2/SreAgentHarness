@@ -534,6 +534,9 @@ func (e *Engine) AttachContext(g *envctx.Gatherer) {
 		defer cancel()
 		rec.Record(rctx, q, facts)
 	}
+	if e.Orch != nil && e.Orch.InitialGatherer == nil {
+		e.Orch.InitialGatherer = g
+	}
 }
 
 // Owner returns a replica id for leases ("<host>-<random>").
