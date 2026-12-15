@@ -2,7 +2,9 @@ import { z } from "zod";
 
 import { DataContractError } from "./errors";
 import type {
+  ActionApprovalCard,
   AuditEntry,
+  InvalidatedRecommendationView,
   ParsedApprovals,
   ParsedTranscript,
   ParsedWorks,
@@ -14,6 +16,7 @@ import type {
   TurnView,
   Whoami,
   WorkAction,
+  WorkAttributionView,
   WorkStage,
   WorkSummary,
   WorkViewData,
@@ -137,12 +140,88 @@ const workStageSchema = z
 const workActionSchema = z
   .object({
     id: z.string().min(1),
-    name: z.string(),
-    target: z.string(),
+    name: z.string().optional(),
+    action_name: z.string().optional(),
+    target: z.string().optional(),
+    target_ref: z.string().optional(),
     state: z.string(),
     risk: z.string(),
+    intent_hash: z.string().optional(),
     may_have_dispatched: z.boolean().optional(),
     needs_human: z.boolean().optional(),
+  })
+  .passthrough()
+  .transform((item): WorkAction => ({
+    id: item.id,
+    name: item.name ?? item.action_name ?? "",
+    target: item.target ?? item.target_ref ?? "",
+    state: item.state,
+    risk: item.risk,
+    ...(item.intent_hash ? { intent_hash: item.intent_hash } : {}),
+    ...(item.may_have_dispatched !== undefined ? { may_have_dispatched: item.may_have_dispatched } : {}),
+    ...(item.needs_human !== undefined ? { needs_human: item.needs_human } : {}),
+  }));
+
+const approvalCardSchema = z
+  .object({
+    action_id: z.string().min(1),
+    work_id: z.string().optional(),
+    generation: z.number().optional(),
+    action_name: z.string().optional(),
+    target_ref: z.string().optional(),
+    target_version: z.string().optional(),
+    intent_hash: z.string().min(1),
+    risk: z.string().optional(),
+    verification_window: z.string().optional(),
+    stable_for: z.string().optional(),
+    preview: z
+      .object({
+        provenance: z.string(),
+        diffs: z
+          .array(
+            z.object({
+              field: z.string(),
+              before: z.string(),
+              after: z.string(),
+            }),
+          )
+          .optional(),
+        estimated_impact: z.string().optional(),
+        rollback_prerequisite: z.string().optional(),
+      })
+      .optional(),
+  })
+  .passthrough();
+
+const workAttributionSchema = z
+  .object({
+    change_effect: z.string(),
+    user_recovery: z.string(),
+    root_cause: z.string(),
+    actions: z
+      .array(
+        z.object({
+          action_id: z.string(),
+          action_name: z.string().optional(),
+          target: z.string().optional(),
+          change_effect: z.string().optional(),
+          contribution: z.string(),
+        }),
+      )
+      .optional(),
+  })
+  .passthrough();
+
+const invalidatedRecommendationSchema = z
+  .object({
+    template: z.string(),
+    template_version: z.number().optional(),
+    action: z.string(),
+    version: z.string().optional(),
+    target: z.string(),
+    prior_verified: z.number().optional(),
+    overturned_by_work_ids: z.array(z.string()).optional(),
+    reasons: z.array(z.string()).optional(),
   })
   .passthrough();
 
@@ -357,6 +436,32 @@ export function parseWorkView(raw: unknown): WorkViewData {
     view && view.last_outcome && typeof view.last_outcome === "object"
       ? (view.last_outcome as WorkViewData["outcome"])
       : undefined;
+  const approvalCards: Record<string, ActionApprovalCard> = {};
+  if (record.approval_cards && typeof record.approval_cards === "object") {
+    for (const [aid, rawCard] of Object.entries(record.approval_cards as Record<string, unknown>)) {
+      const parsed = approvalCardSchema.safeParse(rawCard);
+      if (parsed.success) {
+        approvalCards[aid] = parsed.data;
+      }
+    }
+  }
+  let attribution: WorkAttributionView | undefined;
+  if (record.experience && typeof record.experience === "object") {
+    const exp = record.experience as Record<string, unknown>;
+    const parsedAttr = workAttributionSchema.safeParse(exp.attribution);
+    if (parsedAttr.success) {
+      attribution = parsedAttr.data;
+    }
+  }
+  const invalidated: InvalidatedRecommendationView[] = [];
+  if (Array.isArray(record.invalidated_recommendations)) {
+    for (const item of record.invalidated_recommendations) {
+      const parsedInv = invalidatedRecommendationSchema.safeParse(item);
+      if (parsedInv.success) {
+        invalidated.push(parsedInv.data);
+      }
+    }
+  }
   return {
     work: work.data,
     ...(typeof view?.waiting_on === "string" ? { waiting_on: view.waiting_on } : {}),
@@ -365,11 +470,22 @@ export function parseWorkView(raw: unknown): WorkViewData {
       : {}),
     ...(stages.length > 0 ? { stages } : {}),
     ...(actions.length > 0 ? { actions } : {}),
+    ...(Object.keys(approvalCards).length > 0 ? { approval_cards: approvalCards } : {}),
+    ...(attribution ? { attribution } : {}),
+    ...(invalidated.length > 0 ? { invalidated_recommendations: invalidated } : {}),
     ...(outcome ? { outcome } : {}),
     ...(record.errors && typeof record.errors === "object"
       ? { errors: record.errors as Record<string, string> }
       : {}),
   };
+}
+
+export function parseApprovalCard(raw: unknown): ActionApprovalCard {
+  const parsed = approvalCardSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new DataContractError("approval card: invalid payload");
+  }
+  return parsed.data;
 }
 
 export function parseTranscript(raw: unknown): ParsedTranscript {
