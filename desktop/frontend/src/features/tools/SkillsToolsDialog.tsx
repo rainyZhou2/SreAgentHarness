@@ -52,6 +52,20 @@ function parseSkills(raw: unknown): SkillInfo[] {
   return out;
 }
 
+function riskChipClass(risk?: string): string {
+  const normalized = (risk ?? "").toUpperCase();
+  if (normalized === "R0") {
+    return "chip tools-risk tools-risk--r0";
+  }
+  if (normalized === "R1") {
+    return "chip tools-risk tools-risk--r1";
+  }
+  if (normalized === "R2" || normalized === "R3") {
+    return "chip tools-risk tools-risk--r2";
+  }
+  return "chip tools-risk";
+}
+
 export function SkillsToolsDialog() {
   const { t } = useI18n();
   const { scope, whoami } = useConnection();
@@ -61,7 +75,11 @@ export function SkillsToolsDialog() {
   const [search, setSearch] = useState("");
   const [error, setError] = useState<DesktopError | null>(null);
   const admin = whoami?.roles?.includes("admin") ?? false;
-  const tools = useQuery({ queryKey: qk.tools(scope), queryFn: () => bridge.tools(), staleTime: 15_000 });
+  const tools = useQuery({
+    queryKey: qk.tools(scope),
+    queryFn: () => bridge.tools(),
+    staleTime: 15_000,
+  });
   const extensions = useQuery({
     queryKey: qk.extensions(scope),
     queryFn: () => bridge.extensions(),
@@ -96,46 +114,78 @@ export function SkillsToolsDialog() {
 
   return (
     <Dialog title={t("tools.title")} onClose={close} wide className="dialog--tools">
-      <p className="note">{t("tools.hint")}</p>
-      <div className="tools-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === "tools"} onClick={() => setTab("tools")}>
-          {t("tools.tabTools")}
-          <span>{toolList.length}</span>
-        </button>
-        <button type="button" role="tab" aria-selected={tab === "skills"} onClick={() => setTab("skills")}>
-          {t("tools.tabSkills")}
-          <span>{skillList.length}</span>
-        </button>
+      <div className="tools-toolbar">
+        <p className="note">{t("tools.hint")}</p>
+        <div className="tools-controls">
+          <div className="tools-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "tools"}
+              onClick={() => setTab("tools")}
+            >
+              {t("tools.tabTools")}
+              <span>{toolList.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "skills"}
+              onClick={() => setTab("skills")}
+            >
+              {t("tools.tabSkills")}
+              <span>{skillList.length}</span>
+            </button>
+          </div>
+          <div className="tools-search">
+            <Icon name="search" size={15} className="tools-search__icon" />
+            <input
+              className="input"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder={t("tools.search")}
+              aria-label={t("tools.search")}
+            />
+            {search !== "" ? (
+              <button
+                type="button"
+                className="tools-search__clear"
+                onClick={() => setSearch("")}
+                aria-label={t("sidebar.clearSearch")}
+              >
+                <Icon name="close" size={13} />
+              </button>
+            ) : null}
+          </div>
+        </div>
       </div>
-      <label className="tools-search">
-        <Icon name="search" size={15} />
-        <input
-          className="input"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          placeholder={t("tools.search")}
-        />
-      </label>
+
       {error ? <ErrorMessage error={error} /> : null}
       {loading ? (
         <StatePanel tone="loading" title={t("common.loading")} compact />
       ) : total === 0 ? (
-        <StatePanel tone="empty" title={t("tools.empty")} compact />
+        <div className="tools-empty">
+          <StatePanel tone="empty" icon="sparkles" title={t("tools.empty")} />
+        </div>
       ) : (
         <div className="tools-list">
           {(tab === "tools" ? filteredTools : filteredSkills).map((item) => {
             const tool = "risk" in item ? item : undefined;
             const enabled = item.enabled !== false;
             return (
-              <div className="tools-row" key={item.name}>
+              <div className="tools-row" key={item.name} data-enabled={enabled}>
                 <span className="tools-row__icon" aria-hidden="true">
-                  <Icon name={tab === "tools" ? "sliders" : "sparkles"} />
+                  <Icon name={tab === "tools" ? "sliders" : "sparkles"} size={15} />
                 </span>
                 <div className="tools-row__main">
                   <span className="tools-row__name mono">{item.name}</span>
-                  {item.description ? <span className="tools-row__description">{item.description}</span> : null}
+                  {item.description ? (
+                    <span className="tools-row__description">{item.description}</span>
+                  ) : null}
                 </div>
-                {tool?.risk ? <span className="chip">{tool.risk}</span> : null}
+                {tool?.risk ? (
+                  <span className={riskChipClass(tool.risk)}>{tool.risk}</span>
+                ) : null}
                 {tab === "tools" ? (
                   <button
                     type="button"
@@ -145,17 +195,26 @@ export function SkillsToolsDialog() {
                     onClick={() => toggle.mutate({ name: item.name, enabled: !enabled })}
                     title={admin ? undefined : t("tools.adminOnly")}
                   >
+                    <span className="tools-toggle__dot" aria-hidden="true" />
                     {enabled ? t("tools.enabled") : t("tools.disabled")}
                   </button>
                 ) : (
-                  <span className="tools-state">{enabled ? t("tools.enabled") : t("tools.disabled")}</span>
+                  <span className="tools-state" data-on={enabled}>
+                    {enabled ? t("tools.enabled") : t("tools.disabled")}
+                  </span>
                 )}
               </div>
             );
           })}
         </div>
       )}
-      {!admin ? <p className="note">{t("tools.adminOnly")}</p> : null}
+
+      {!admin ? (
+        <div className="tools-footnote">
+          <Icon name="lock" size={13} />
+          <span>{t("tools.adminOnly")}</span>
+        </div>
+      ) : null}
     </Dialog>
   );
 }
