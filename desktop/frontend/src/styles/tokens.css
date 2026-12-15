@@ -1,57 +1,80 @@
 /*
- * Design tokens shared by the desktop shell. The palette, glass material and
- * control radii follow the existing SRE Harness desktop client so the React
- * shell keeps a quiet, monochrome product surface.
+ * Design tokens shared by the desktop shell: native macOS vibrancy glass
+ * fused with a precision SRE operational console across Light & Dark themes.
  */
 :root {
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter",
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+  --font-mono:
+    ui-monospace, "SF Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas,
+    monospace;
 
-  --color-bg: #fafafa;
+  --color-bg: #f6f7f9;
   --color-surface: #ffffff;
-  --color-surface-muted: #f4f4f5;
+  --color-surface-muted: #eff1f5;
   --color-surface-raised: #ffffff;
-  --color-border: rgb(0 0 0 / 8%);
-  --color-border-strong: rgb(0 0 0 / 14%);
-  --color-text: #18181b;
-  --color-text-muted: #5f5f67;
-  --color-text-subtle: #71717a;
-  --color-accent: #2f63e8;
-  --color-accent-strong: #2456d6;
-  --color-accent-soft: rgb(47 99 232 / 10%);
+  --color-surface-sunken: #f3f5f8;
+  --color-dialog: #ffffff;
+  --color-dialog-rail: #f6f8fb;
+  --color-border: rgb(15 23 42 / 8%);
+  --color-border-strong: rgb(15 23 42 / 14%);
+  --color-text: #111318;
+  --color-text-muted: #525866;
+  --color-text-subtle: #717888;
+
+  --color-accent: #2563eb;
+  --color-accent-strong: #1d4ed8;
+  --color-accent-soft: rgb(37 99 235 / 10%);
+  --color-accent-glow: rgb(37 99 235 / 18%);
   --color-accent-contrast: #ffffff;
-  --color-success: #16834a;
-  --color-success-soft: rgb(22 131 74 / 10%);
-  --color-warning: #b25e09;
-  --color-warning-soft: rgb(178 94 9 / 10%);
-  --color-danger: #c8312b;
-  --color-danger-soft: rgb(200 49 43 / 10%);
-  --color-info: #2f63e8;
-  --color-info-soft: rgb(47 99 232 / 10%);
-  --color-overlay: rgb(0 0 0 / 32%);
-  --color-selection: rgb(47 99 232 / 16%);
 
-  --glass: rgb(255 255 255 / 56%);
-  --glass-strong: rgb(255 255 255 / 74%);
-  --glass-side: rgb(246 246 248 / 62%);
-  --glass-edge: rgb(255 255 255 / 70%);
-  --glass-line: rgb(0 0 0 / 7%);
-  --blur-sm: blur(12px) saturate(160%);
-  --blur-lg: blur(24px) saturate(180%);
+  --color-success: #15803d;
+  --color-success-soft: rgb(21 128 61 / 10%);
+  --color-warning: #b45309;
+  --color-warning-soft: rgb(180 83 9 / 10%);
+  --color-danger: #dc2626;
+  --color-danger-soft: rgb(220 38 38 / 10%);
+  --color-info: #2563eb;
+  --color-info-soft: rgb(37 99 235 / 10%);
+
+  --color-overlay: rgb(15 23 42 / 34%);
+  --color-selection: rgb(37 99 235 / 16%);
+
+  --glass: rgb(255 255 255 / 66%);
+  --glass-strong: rgb(255 255 255 / 84%);
+  --glass-header: rgb(255 255 255 / 76%);
+  --glass-side: rgb(244 246 250 / 74%);
+  --glass-edge: rgb(255 255 255 / 85%);
+  --glass-line: rgb(15 23 42 / 8%);
+
+  --blur-sm: blur(12px) saturate(165%);
+  --blur-lg: blur(26px) saturate(185%);
+
   --ambient:
-    radial-gradient(60rem 40rem at 85% -10%, rgb(47 99 232 / 8%), transparent 60%),
-    radial-gradient(36rem 28rem at 0% 100%, rgb(122 162 255 / 16%), transparent 65%);
+    radial-gradient(64rem 42rem at 88% -12%, rgb(37 99 235 / 8%), transparent 62%),
+    radial-gradient(46rem 34rem at 12% -6%, rgb(99 102 241 / 6%), transparent 58%),
+    radial-gradient(42rem 30rem at 0% 100%, rgb(56 189 248 / 8%), transparent 65%);
 
-  --shadow-1: 0 1px 2px rgb(0 0 0 / 5%);
-  --shadow-2: 0 1px 2px rgb(0 0 0 / 5%), 0 8px 24px -12px rgb(0 0 0 / 18%);
-  --shadow-drawer: 0 1px 3px rgb(0 0 0 / 8%), 0 24px 60px -20px rgb(0 0 0 / 30%);
+  --shadow-1:
+    0 1px 2px rgb(15 23 42 / 4%),
+    0 2px 6px -2px rgb(15 23 42 / 5%);
+  --shadow-2:
+    0 1px 2px rgb(15 23 42 / 5%),
+    0 10px 28px -10px rgb(15 23 42 / 14%),
+    0 4px 12px -4px rgb(15 23 42 / 6%);
+  --shadow-float:
+    0 2px 6px rgb(15 23 42 / 6%),
+    0 20px 44px -16px rgb(15 23 42 / 18%);
+  --shadow-drawer:
+    0 1px 3px rgb(15 23 42 / 8%),
+    -16px 0 48px -18px rgb(15 23 42 / 18%);
 
   --radius-sm: 7px;
   --radius-md: 10px;
-  --radius-lg: 12px;
-  --radius-shell: 16px;
+  --radius-lg: 13px;
+  --radius-xl: 18px;
+  --radius-shell: 18px;
   --radius-pill: 999px;
 
   --space-1: 4px;
@@ -63,48 +86,72 @@
   --space-7: 32px;
   --space-8: 48px;
 
-  --sidebar-width: 284px;
-  --sidebar-collapsed-width: 72px;
-  --drawer-width: 360px;
-  --content-max-width: 860px;
-  --header-height: 52px;
+  --fast: 130ms;
+  --normal: 220ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --sidebar-width: 278px;
+  --sidebar-collapsed-width: 68px;
+  --drawer-width: 372px;
+  --content-max-width: 880px;
+  --header-height: 54px;
   --composer-min-height: 96px;
 }
 
 [data-theme="dark"] {
-  --color-bg: #0e0e10;
-  --color-surface: #18181b;
-  --color-surface-muted: #1f1f23;
-  --color-surface-raised: #1f1f23;
+  --color-bg: #0b0d11;
+  --color-surface: #13161c;
+  --color-surface-muted: #1b1f27;
+  --color-surface-raised: #181c24;
+  --color-surface-sunken: #0f1116;
+  --color-dialog: #151821;
+  --color-dialog-rail: #10131a;
   --color-border: rgb(255 255 255 / 8%);
-  --color-border-strong: rgb(255 255 255 / 14%);
-  --color-text: #ededef;
-  --color-text-muted: #a1a1aa;
-  --color-text-subtle: #8b8b94;
-  --color-accent: #7aa2ff;
-  --color-accent-strong: #8ab4ff;
-  --color-accent-soft: rgb(122 162 255 / 14%);
-  --color-accent-contrast: #111113;
-  --color-success: #4cc38a;
-  --color-success-soft: rgb(76 195 138 / 12%);
-  --color-warning: #e7a33e;
-  --color-warning-soft: rgb(231 163 62 / 12%);
-  --color-danger: #f2706a;
-  --color-danger-soft: rgb(242 112 106 / 12%);
-  --color-info: #7aa2ff;
-  --color-info-soft: rgb(122 162 255 / 12%);
-  --color-overlay: rgb(0 0 0 / 62%);
-  --color-selection: rgb(122 162 255 / 22%);
+  --color-border-strong: rgb(255 255 255 / 15%);
+  --color-text: #f1f3f7;
+  --color-text-muted: #9ba3b2;
+  --color-text-subtle: #757e8f;
 
-  --glass: rgb(40 40 46 / 52%);
-  --glass-strong: rgb(30 30 34 / 72%);
-  --glass-side: rgb(22 22 26 / 58%);
-  --glass-edge: rgb(255 255 255 / 7%);
-  --glass-line: rgb(255 255 255 / 8%);
+  --color-accent: #6d9bff;
+  --color-accent-strong: #87adff;
+  --color-accent-soft: rgb(109 155 255 / 14%);
+  --color-accent-glow: rgb(109 155 255 / 22%);
+  --color-accent-contrast: #0b0e14;
+
+  --color-success: #4ade80;
+  --color-success-soft: rgb(74 222 128 / 12%);
+  --color-warning: #fbbf24;
+  --color-warning-soft: rgb(251 191 36 / 12%);
+  --color-danger: #f87171;
+  --color-danger-soft: rgb(248 113 113 / 13%);
+  --color-info: #6d9bff;
+  --color-info-soft: rgb(109 155 255 / 13%);
+
+  --color-overlay: rgb(3 5 9 / 64%);
+  --color-selection: rgb(109 155 255 / 24%);
+
+  --glass: rgb(26 30 39 / 62%);
+  --glass-strong: rgb(22 25 33 / 82%);
+  --glass-header: rgb(18 21 28 / 76%);
+  --glass-side: rgb(15 18 24 / 72%);
+  --glass-edge: rgb(255 255 255 / 8%);
+  --glass-line: rgb(255 255 255 / 9%);
+
   --ambient:
-    radial-gradient(60rem 40rem at 85% -10%, rgb(122 162 255 / 10%), transparent 60%),
-    radial-gradient(40rem 30rem at -10% 110%, rgb(122 162 255 / 6%), transparent 60%);
+    radial-gradient(64rem 40rem at 86% -12%, rgb(109 155 255 / 11%), transparent 60%),
+    radial-gradient(44rem 32rem at 14% -8%, rgb(99 102 241 / 7%), transparent 56%),
+    radial-gradient(42rem 30rem at -8% 108%, rgb(56 189 248 / 6%), transparent 60%);
 
-  --shadow-2: 0 1px 3px rgb(0 0 0 / 50%), 0 24px 60px -20px rgb(0 0 0 / 70%);
-  --shadow-drawer: 0 1px 3px rgb(0 0 0 / 50%), 0 24px 60px -20px rgb(0 0 0 / 70%);
+  --shadow-1:
+    0 1px 2px rgb(0 0 0 / 35%),
+    0 2px 8px -2px rgb(0 0 0 / 40%);
+  --shadow-2:
+    0 1px 3px rgb(0 0 0 / 50%),
+    0 18px 44px -16px rgb(0 0 0 / 72%);
+  --shadow-float:
+    0 2px 8px rgb(0 0 0 / 55%),
+    0 26px 60px -18px rgb(0 0 0 / 80%);
+  --shadow-drawer:
+    0 1px 3px rgb(0 0 0 / 55%),
+    -18px 0 54px -18px rgb(0 0 0 / 78%);
 }

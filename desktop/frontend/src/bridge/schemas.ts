@@ -383,12 +383,19 @@ export function parseRevocations(raw: unknown): { revocations: Revocation[]; ski
 }
 
 export function parseWorks(raw: unknown): ParsedWorks {
-  if (!raw || typeof raw !== "object" || !Array.isArray((raw as { items?: unknown }).items)) {
+  if (!raw || typeof raw !== "object" || !("items" in raw)) {
+    throw new DataContractError("works: items array is missing");
+  }
+  const rawItems = (raw as { items: unknown }).items;
+  if (rawItems === null) {
+    return { items: [], skipped: 0 };
+  }
+  if (!Array.isArray(rawItems)) {
     throw new DataContractError("works: items array is missing");
   }
   const items: WorkSummary[] = [];
   let skipped = 0;
-  for (const item of (raw as { items: unknown[] }).items) {
+  for (const item of rawItems) {
     const result = workSummarySchema.safeParse(item);
     if (result.success) {
       items.push(result.data);
