@@ -89,7 +89,8 @@ type InferenceService struct {
 	Ingress        *IngressConfig `json:"ingress,omitempty"`
 }
 
-// TrainingConfig configures training-job collection.
+// TrainingConfig configures training-job collection and distributed training
+// recovery verification (§5.3).
 type TrainingConfig struct {
 	CollectEvery capability.Duration `json:"collect_every,omitempty"` // default 60s
 	// Kinds are training-operator resources (default pytorchjobs).
@@ -99,6 +100,9 @@ type TrainingConfig struct {
 	// StallAfter raises training.stalled.
 	ProgressQuery string              `json:"progress_query,omitempty"`
 	StallAfter    capability.Duration `json:"stall_after,omitempty"` // default 15m
+	// Jobs optionally declares machine-verifiable recovery SLOs (checkpoint
+	// consistency + step progression rate) for distributed training jobs.
+	Jobs []TrainingJobSLO `json:"jobs,omitempty"`
 }
 
 var selectorRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(=|!=|=~|!~)"[^"\\]*"(,[a-zA-Z_][a-zA-Z0-9_]*(=|!=|=~|!~)"[^"\\]*")*$`)
@@ -347,7 +351,11 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 		if t.StallAfter <= 0 {
 			t.StallAfter = capability.Duration(15 * time.Minute)
 		}
-		caps = append(caps, &training{cfg: t, k: k.k, p: p, group: group, progress: map[string]progress{}})
+		tr, err := newTraining(t, k.k, p, group)
+		if err != nil {
+			return nil, err
+		}
+		caps = append(caps, tr)
 	}
 	if len(caps) == 0 {
 		return nil, fmt.Errorf("ai_infra: configure gpu, inference or training")
@@ -913,6 +921,8 @@ type training struct {
 	k     *kube
 	p     promAPI
 	group string
+	byRef map[string]TrainingJobSLO
+	order []string
 
 	mu       sync.Mutex
 	progress map[string]progress
@@ -929,6 +939,20 @@ func (t *training) RegisterWorld(r capability.WorldRegistry) error {
 }
 
 func (t *training) RegisterEvents(r capability.EventRegistry) error {
+	if len(t.order) > 0 {
+		if err := r.AddRule(eventing.Rule{
+			Name:     "training-recovery-jobs",
+			Match:    eventing.Predicate{Sources: []string{"training"}, EventTypes: []string{"training.failed", "training.stalled"}, SubjectRefs: append([]string(nil), t.order...)},
+			Key:      "subject",
+			WorkKind: "ai_infra",
+			Template: TrainingRecoveryTemplateID,
+			Window:   cpkit.Duration(6 * time.Hour),
+			Title:    "${type} ${subject}",
+			Intent:   "restore distributed training checkpoint consistency and step progression",
+		}); err != nil {
+			return err
+		}
+	}
 	return r.AddRule(eventing.Rule{Name: "training-jobs", Match: eventing.Predicate{Sources: []string{"training"},
 		EventTypes: []string{"training.failed", "training.stalled"}}, Key: "subject", WorkKind: "incident", Template: "incident",
 		Window: cpkit.Duration(6 * time.Hour), Title: "${type} ${subject}", Intent: "restore training progress"})
