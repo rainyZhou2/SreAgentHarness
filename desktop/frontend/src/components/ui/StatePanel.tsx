@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+
+import { Icon, type IconName } from "./Icon";
 import "./StatePanel.css";
 
 export type StateTone = "loading" | "empty" | "offline" | "warning" | "info";
@@ -8,15 +10,22 @@ export function StatePanel({
   title,
   body,
   action,
+  icon,
   compact = false,
 }: {
   tone: StateTone;
   title: string;
   body?: string;
   action?: ReactNode;
+  icon?: IconName;
   compact?: boolean;
 }) {
   const live = tone === "loading" ? "polite" : undefined;
+  const resolvedIcon: IconName | null =
+    tone === "loading"
+      ? null
+      : (icon ?? (tone === "empty" ? "inbox" : tone === "info" ? "sparkles" : "shield"));
+
   return (
     <div
       className={compact ? "state-panel state-panel--compact" : "state-panel"}
@@ -24,7 +33,13 @@ export function StatePanel({
       role={tone === "warning" ? "status" : undefined}
       aria-live={live}
     >
-      {tone === "loading" ? <span className="spinner" aria-hidden="true" /> : null}
+      {tone === "loading" ? (
+        <span className="spinner" aria-hidden="true" />
+      ) : resolvedIcon ? (
+        <span className="state-panel__icon" aria-hidden="true">
+          <Icon name={resolvedIcon} size={18} />
+        </span>
+      ) : null}
       <div className="state-panel__text">
         <strong>{title}</strong>
         {body ? <p>{body}</p> : null}

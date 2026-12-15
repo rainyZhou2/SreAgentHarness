@@ -25,7 +25,11 @@ export type IconName =
   | "search"
   | "paperclip"
   | "book"
-  | "settings";
+  | "settings"
+  | "user"
+  | "inbox"
+  | "layers"
+  | "lock";
 
 const paths: Record<IconName, ReactNode> = {
   plus: <path d="M12 5v14M5 12h14" />,
@@ -83,8 +87,9 @@ const paths: Record<IconName, ReactNode> = {
   shield: <path d="M12 3 19 6v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" />,
   cpu: (
     <>
-      <rect x="7" y="7" width="10" height="10" rx="2" />
-      <path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4" />
+      <rect x="6" y="6" width="12" height="12" rx="2.5" />
+      <rect x="9.5" y="9.5" width="5" height="5" rx="1" />
+      <path d="M9.5 3v3M14.5 3v3M9.5 18v3M14.5 18v3M3 9.5h3M3 14.5h3M18 9.5h3M18 14.5h3" />
     </>
   ),
   "arrow-up": <path d="M12 19V5M6 11l6-6 6 6" />,
@@ -96,6 +101,31 @@ const paths: Record<IconName, ReactNode> = {
       <circle cx="12" cy="12" r="8" />
       <circle cx="12" cy="12" r="3" />
       <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+    </>
+  ),
+  user: (
+    <>
+      <circle cx="12" cy="8" r="3.8" />
+      <path d="M5 19.5c1.5-3.2 4.1-4.8 7-4.8s5.5 1.6 7 4.8" />
+    </>
+  ),
+  inbox: (
+    <>
+      <path d="M4 13.5 6.3 5h11.4L20 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z" />
+      <path d="M4 13.5h4.5l1.3 2h4.4l1.3-2H20" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="M12 3 3.5 7.5 12 12l8.5-4.5z" />
+      <path d="M3.5 12 12 16.5 20.5 12" />
+      <path d="M3.5 16.5 12 21l8.5-4.5" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
     </>
   ),
 };
