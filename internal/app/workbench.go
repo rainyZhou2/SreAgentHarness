@@ -9,9 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/workbench"
@@ -21,6 +24,8 @@ import (
 const workBenchUsage = `usage:
   harness work-bench run <case.json|dir> [-baseline summary.json] [-out results.json] [-write-baseline summary.json]
   harness work-bench compare <case.json> -variants <variants.json> [-live decision.json] [-out comparison.json]
+  harness work-bench split <case.json|dir> -by <incident_batch|cutoff_time|region|version> [-holdout v1,v2] [-cutoff RFC3339] [-ratio 0.3] [-evidence-cutoff 15m] [-out split.json]
+  harness work-bench report <case.json|dir> [-variants <variants.json>] [-recovery-budget 30m] [-out report.json]
   harness work-bench timeline -tenant <id> -work <id> -out timeline.json
   harness work-bench playback <timeline.json> -at 15m
   harness work-bench record -tenant <id> -work <id> [-out case.json]     (needs HARNESS_DATABASE_URL)
@@ -53,6 +58,12 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	out := fs.String("out", "", "write the JSON output to this file instead of stdout")
 	tenant := fs.String("tenant", "", "tenant id (record, replay)")
 	workID := fs.String("work", "", "Work id (record, replay)")
+	splitBy := fs.String("by", "incident_batch", "split: incident_batch | cutoff_time | region | version")
+	splitHoldout := fs.String("holdout", "", "split: comma-separated holdout batch/region/version values")
+	splitCutoff := fs.String("cutoff", "", "split: RFC 3339 cutoff timestamp (for -by cutoff_time)")
+	splitRatio := fs.Float64("ratio", 0.3, "split: holdout ratio in (0,1) for hash-based incident_batch")
+	evidenceCut := fs.Duration("evidence-cutoff", 0, "split: strip scripted signals/facts/evidence after this offset on holdout cases")
+	recoveryBudget := fs.Duration("recovery-budget", 30*time.Minute, "report: time-bounded verified recovery budget")
 	lo := workbench.DefaultLoadOptions()
 	storeKind := fs.String("store", "sqlite", "load: sqlite (temporary file) or postgres (HARNESS_DATABASE_URL)")
 	budget := fs.String("budget", "", "load: JSON budget, e.g. {\"work_create\":{\"p95_ms\":50}}")
@@ -64,7 +75,7 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	fs.IntVar(&lo.Replicas, "replicas", lo.Replicas, "load: orchestrator replicas")
 	cmd, rest := args[0], args[1:]
 	var path string
-	if (cmd == "run" || cmd == "compare" || cmd == "playback") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
+	if (cmd == "run" || cmd == "compare" || cmd == "playback" || cmd == "split" || cmd == "report") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
 		path, rest = rest[0], rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -243,6 +254,87 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 			return 1
 		}
 		if !cmp.Match {
+			return 1
+		}
+		return 0
+	case "split":
+		if path == "" || fs.NArg() != 0 {
+			fmt.Fprintln(stderr, workBenchUsage)
+			return 2
+		}
+		cases, err := workbench.LoadCases(path)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 2
+		}
+		var opts workbench.SplitOptions
+		opts.By = workbench.SplitAxis(strings.TrimSpace(*splitBy))
+		opts.HoldoutRatio = *splitRatio
+		if *splitHoldout != "" {
+			for _, part := range strings.Split(*splitHoldout, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					opts.HoldoutValues = append(opts.HoldoutValues, p)
+				}
+			}
+		}
+		if *splitCutoff != "" {
+			ts, err := time.Parse(time.RFC3339, strings.TrimSpace(*splitCutoff))
+			if err != nil {
+				fmt.Fprintln(stderr, "work-bench: -cutoff:", err)
+				return 2
+			}
+			opts.CutoffTime = ts
+		}
+		if *evidenceCut > 0 {
+			d := cpkit.Duration(*evidenceCut)
+			opts.EvidenceCut = &d
+		}
+		res, err := workbench.SplitDataset(cases, opts)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 2
+		}
+		fmt.Fprintf(stderr, "split by %s: train=%d holdout=%d sanitized=%d\n", res.Axis, len(res.Train), len(res.Holdout), res.SanitizedCases)
+		if err := emit(res); err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		return 0
+	case "report":
+		if path == "" || fs.NArg() != 0 {
+			fmt.Fprintln(stderr, workBenchUsage)
+			return 2
+		}
+		cases, err := workbench.LoadCases(path)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 2
+		}
+		repOpts := workbench.ReportOptions{RecoveryBudget: *recoveryBudget}
+		if *variants != "" {
+			list, err := workbench.LoadVariants(*variants)
+			if err != nil {
+				fmt.Fprintln(stderr, "work-bench:", err)
+				return 2
+			}
+			paired, err := runner.CompareExperimentVariants(ctx, cases, list, repOpts)
+			if err != nil {
+				fmt.Fprintln(stderr, "work-bench:", err)
+				return 1
+			}
+			if err := emit(paired); err != nil {
+				fmt.Fprintln(stderr, "work-bench:", err)
+				return 1
+			}
+			return 0
+		}
+		rep, err := runner.EvaluateExperimentSuite(ctx, cases, repOpts)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		if err := emit(rep); err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
 			return 1
 		}
 		return 0

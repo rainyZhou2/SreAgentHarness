@@ -65,6 +65,7 @@ type Result struct {
 	// Report is the primary Work's postmortem; Events its timeline types.
 	Report           *postmortem.Report `json:"-"`
 	Events           []string           `json:"-"`
+	ActionRecords    []action.Record    `json:"-"`
 	actionsProposed  map[string]bool
 	actionsApplied   map[string]bool
 	signalWorkCounts int
@@ -468,6 +469,7 @@ func (e *env) collect(res *Result) error {
 	if err != nil {
 		return err
 	}
+	res.ActionRecords = acts
 	for _, a := range acts {
 		res.Actions = append(res.Actions, a.ActionName+":"+string(a.State))
 		res.actionsProposed[a.ActionName] = true

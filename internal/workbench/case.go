@@ -59,7 +59,28 @@ type Case struct {
 	Horizon cpkit.Duration `json:"horizon,omitempty"`
 	Tick    cpkit.Duration `json:"tick,omitempty"`
 
+	// Metadata carries optional holdout split tags, independent post-window
+	// verification labels and user-loss / GPU cost accounting (§8.2, §9.1 #8).
+	Metadata *CaseMetadata `json:"metadata,omitempty"`
+
 	Expect Expect `json:"expect"`
+}
+
+// CaseMetadata annotates a benchmark or recorded incident case for holdout
+// partitioning and §8.2 5-metric paired evaluation.
+type CaseMetadata struct {
+	IncidentBatch        string          `json:"incident_batch,omitempty"`
+	Region               string          `json:"region,omitempty"`
+	Version              string          `json:"version,omitempty"`
+	GroundTruthCause     string          `json:"ground_truth_cause,omitempty"`
+	IndependentScore     *bool           `json:"independent_score,omitempty"`
+	HealthyControls      []string        `json:"healthy_controls,omitempty"`
+	NewerExternalTargets []string        `json:"newer_external_targets,omitempty"`
+	GoodRequests         float64         `json:"good_requests,omitempty"`
+	FailedDedupRequests  float64         `json:"failed_dedup_requests,omitempty"`
+	GPUSeconds           float64         `json:"gpu_seconds,omitempty"`
+	GPUHourCostUSD       float64         `json:"gpu_hour_cost_usd,omitempty"`
+	EvidenceCutoff       *cpkit.Duration `json:"evidence_cutoff,omitempty"`
 }
 
 // WorkSpec creates a Work at an offset.
