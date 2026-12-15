@@ -4,7 +4,7 @@
   width: var(--drawer-width);
   min-width: 0;
   height: 100%;
-  border-left: 1px solid var(--color-border);
+  border-left: 1px solid var(--glass-line);
   background: var(--glass-strong);
   box-shadow: inset 1px 0 0 var(--glass-edge), var(--shadow-drawer);
   -webkit-backdrop-filter: var(--blur-lg);
@@ -18,12 +18,14 @@
   justify-content: space-between;
   gap: var(--space-3);
   min-height: var(--header-height);
-  padding: var(--space-2) var(--space-4);
+  padding: 0 var(--space-4);
   border-bottom: 1px solid var(--color-border);
+  background: color-mix(in srgb, var(--glass-header) 85%, transparent);
 }
 
 .context-drawer__header h2 {
   font-size: 14px;
+  font-weight: 640;
 }
 
 .context-drawer__body {
@@ -48,6 +50,8 @@
 
 .context-drawer__ref {
   margin-top: auto;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
   color: var(--color-text-subtle);
   overflow-wrap: anywhere;
 }
@@ -63,6 +67,8 @@
     inset: 0;
     z-index: 49;
     background: var(--color-overlay);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
   }
 
   .context-drawer {
@@ -71,6 +77,6 @@
     right: 0;
     bottom: 0;
     z-index: 50;
-    width: min(380px, 100vw);
+    width: min(390px, 100vw);
   }
 }

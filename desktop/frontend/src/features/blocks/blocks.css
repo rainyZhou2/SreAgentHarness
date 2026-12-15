@@ -1,36 +1,62 @@
-/* Shared layout primitives for projection blocks. Component styles add their
-   own layout on top of these tokens. */
+/* Shared layout primitives for projection blocks. */
 
 .block-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-4);
-  border: 1px solid var(--color-border);
+  padding: 15px 18px;
+  border: 1px solid var(--glass-line);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
-  box-shadow: var(--shadow-1);
+  box-shadow:
+    inset 0 1px 0 var(--glass-edge),
+    var(--shadow-1);
+  transition:
+    border-color var(--fast) ease,
+    box-shadow var(--fast) ease;
 }
 
 .conclusion-block {
-  border-left: 2px solid color-mix(in srgb, var(--color-accent) 55%, transparent);
+  border-color: color-mix(in srgb, var(--color-accent) 26%, var(--glass-line));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-surface) 94%, var(--color-accent-soft)),
+    var(--color-surface)
+  );
+  box-shadow:
+    inset 3px 0 0 var(--color-accent),
+    inset 0 1px 0 var(--glass-edge),
+    var(--shadow-1);
 }
 
 .reasoning-block {
   padding: 0;
   overflow: hidden;
+  border-color: var(--color-border);
+  background: color-mix(in srgb, var(--color-surface-muted) 68%, var(--color-surface));
+  box-shadow: none;
 }
 
 .reasoning-block__summary {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
+  padding: 11px 16px;
   color: var(--color-text-muted);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 620;
   cursor: pointer;
   list-style: none;
+  user-select: none;
+  transition:
+    background-color var(--fast) ease,
+    color var(--fast) ease;
+}
+
+.reasoning-block__summary:hover {
+  background: color-mix(in srgb, var(--color-surface-muted) 92%, transparent);
+  color: var(--color-text);
 }
 
 .reasoning-block__summary::-webkit-details-marker {
@@ -38,7 +64,7 @@
 }
 
 .reasoning-block__chevron {
-  transition: transform var(--fast, 120ms) ease;
+  transition: transform var(--fast) var(--ease-out);
 }
 
 .reasoning-block[open] .reasoning-block__chevron {
@@ -47,23 +73,26 @@
 
 .reasoning-block__text {
   margin: 0;
-  padding: 0 var(--space-4) var(--space-4);
+  padding: 2px 16px 14px;
+  border-top: 1px solid var(--color-border);
   color: var(--color-text-muted);
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 12.8px;
+  line-height: 1.62;
 }
 
 .block-card--quiet {
-  background: var(--color-surface-muted);
+  background: color-mix(in srgb, var(--color-surface-muted) 72%, var(--color-surface));
   box-shadow: none;
 }
 
 .block-card--warning {
-  border-color: var(--color-warning);
+  border-color: color-mix(in srgb, var(--color-warning) 36%, var(--color-border));
+  box-shadow: inset 3px 0 0 var(--color-warning);
 }
 
 .block-card--danger {
-  border-color: var(--color-danger);
+  border-color: color-mix(in srgb, var(--color-danger) 38%, var(--color-border));
+  box-shadow: inset 3px 0 0 var(--color-danger);
 }
 
 .block-head {
@@ -77,49 +106,55 @@
 .block-title {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 7px;
   color: var(--color-text-muted);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: 11.5px;
+  font-weight: 660;
+  letter-spacing: 0.045em;
   text-transform: uppercase;
+}
+
+.block-title svg {
+  color: var(--color-accent);
 }
 
 .block-body {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 9px;
 }
 
 .block-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+  padding-top: 2px;
 }
 
 .meta-row {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1) var(--space-3);
+  gap: 4px 14px;
   color: var(--color-text-subtle);
   font-size: 12px;
 }
 
 .meta-row strong {
   color: var(--color-text-muted);
-  font-weight: 500;
+  font-weight: 560;
 }
 
 .kv-list {
   display: grid;
-  grid-template-columns: 132px minmax(0, 1fr);
-  gap: var(--space-2) var(--space-3);
+  grid-template-columns: 136px minmax(0, 1fr);
+  gap: 7px var(--space-3);
   font-size: 13px;
 }
 
 .kv-key {
   color: var(--color-text-muted);
   font-size: 12px;
+  font-weight: 520;
 }
 
 .kv-value {
@@ -130,24 +165,28 @@
 .chip {
   display: inline-flex;
   align-items: center;
-  padding: 1px 8px;
+  gap: 4px;
+  padding: 2px 8px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-pill);
   background: var(--color-surface-muted);
   color: var(--color-text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 530;
+  line-height: 1.4;
 }
 
 .chip-list {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1);
+  gap: 5px;
 }
 
 .note {
   color: var(--color-text-muted);
   font-size: 13px;
+  line-height: 1.52;
 }
 
 .note--warning {
