@@ -121,12 +121,64 @@ export interface WorkStage {
   status?: string;
 }
 
+export interface ActionFieldDiff {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface ActionChangePreview {
+  provenance: string;
+  diffs?: ActionFieldDiff[];
+  estimated_impact?: string;
+  rollback_prerequisite?: string;
+}
+
+export interface ActionApprovalCard {
+  action_id: string;
+  work_id?: string;
+  generation?: number;
+  action_name?: string;
+  target_ref?: string;
+  target_version?: string;
+  intent_hash: string;
+  risk?: string;
+  preview?: ActionChangePreview;
+  verification_window?: string;
+  stable_for?: string;
+}
+
+export interface WorkAttributionView {
+  change_effect: string;
+  user_recovery: string;
+  root_cause: string;
+  actions?: Array<{
+    action_id: string;
+    action_name?: string;
+    target?: string;
+    change_effect?: string;
+    contribution: string;
+  }>;
+}
+
+export interface InvalidatedRecommendationView {
+  template: string;
+  template_version?: number;
+  action: string;
+  version?: string;
+  target: string;
+  prior_verified?: number;
+  overturned_by_work_ids?: string[];
+  reasons?: string[];
+}
+
 export interface WorkAction {
   id: string;
   name: string;
   target: string;
   state: string;
   risk: string;
+  intent_hash?: string;
   may_have_dispatched?: boolean;
   needs_human?: boolean;
 }
@@ -160,6 +212,9 @@ export interface WorkViewData {
   controls?: string[];
   stages?: WorkStage[];
   actions?: WorkAction[];
+  approval_cards?: Record<string, ActionApprovalCard>;
+  attribution?: WorkAttributionView;
+  invalidated_recommendations?: InvalidatedRecommendationView[];
   outcome?: { verdict?: string; reasons?: string[] };
   errors?: Record<string, string>;
 }
@@ -510,6 +565,21 @@ export interface AppBridge {
     payload: Record<string, unknown>,
     expectedVersion: number,
     reason: string,
+  ): Promise<unknown>;
+  DecideAction?(
+    actionID: string,
+    approve: boolean,
+    intentHash: string,
+    comment: string,
+  ): Promise<unknown>;
+  ActionApprovalCard?(actionID: string): Promise<unknown>;
+  WorkExperience?(id: string): Promise<unknown>;
+  RecallRunbooks?(
+    subject: string,
+    alertType: string,
+    environment: string,
+    fingerprint: string,
+    recallOnly: boolean,
   ): Promise<unknown>;
   Transcript(sessionID: string): Promise<unknown>;
   SendMessage(sessionID: string, text: string): Promise<unknown>;

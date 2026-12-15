@@ -5,6 +5,7 @@ import {
 } from "./errors";
 import { parseProjection } from "./projection";
 import {
+  parseApprovalCard,
   parseApprovals,
   parseAudit,
   parseCreateSession,
@@ -269,6 +270,27 @@ export const bridge = {
     return parseCommandResult(
       await getAppBridge().WorkCommand(id, type, payload, expectedVersion, reason),
     );
+  },
+
+  async decideWorkAction(
+    actionID: string,
+    approve: boolean,
+    intentHash: string,
+    comment = "",
+  ): Promise<unknown> {
+    const fn = getAppBridge().DecideAction;
+    if (!fn) {
+      throw new DataContractError("DecideAction bridge is unavailable");
+    }
+    return fn(actionID, approve, intentHash, comment);
+  },
+
+  async actionApprovalCard(actionID: string) {
+    const fn = getAppBridge().ActionApprovalCard;
+    if (!fn) {
+      throw new DataContractError("ActionApprovalCard bridge is unavailable");
+    }
+    return parseApprovalCard(await fn(actionID));
   },
 
   async getRunProjection(runID: string): Promise<ParsedProjection> {
