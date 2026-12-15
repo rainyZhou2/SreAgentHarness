@@ -120,3 +120,56 @@ func TestServices(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestGatherWithReportConcurrencyCapAndPartialTimeout(t *testing.T) {
+	var activeMu chan struct{} = make(chan struct{}, 10)
+	maxObserved := 0
+	var countMu = make(chan int, 1)
+	countMu <- 0
+
+	track := func(name string) Provider {
+		return fn{name, func(ctx context.Context, _ Query) ([]domain.ContextFact, error) {
+			activeMu <- struct{}{}
+			cur := <-countMu
+			cur++
+			if cur > maxObserved {
+				maxObserved = cur
+			}
+			countMu <- cur
+			defer func() {
+				c := <-countMu
+				countMu <- c - 1
+				<-activeMu
+			}()
+			return []domain.ContextFact{{Kind: "golden_metric", Subject: "search", Summary: name + " ok", Trust: "T2"}}, nil
+		}}
+	}
+
+	g := &Gatherer{
+		Timeout:        40 * time.Millisecond,
+		TotalTimeout:   60 * time.Millisecond,
+		MaxConcurrency: 2,
+		Providers: []Provider{
+			track("k8s_objects"),
+			track("k8s_events"),
+			track("prom_golden"),
+			fn{"optional_trace_backend", func(ctx context.Context, _ Query) ([]domain.ContextFact, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}},
+		},
+	}
+	rep := g.GatherWithReport(context.Background(), Query{TenantID: "t1", Services: []string{"search"}})
+	if !rep.Partial {
+		t.Fatalf("expected Partial=true when optional source times out: %+v", rep)
+	}
+	if len(rep.Facts) != 3 {
+		t.Fatalf("expected 3 surviving facts, got %d: %+v", len(rep.Facts), rep.Facts)
+	}
+	if len(rep.TimedOut) != 1 || rep.TimedOut[0] != "optional_trace_backend" {
+		t.Fatalf("expected timed_out=[optional_trace_backend], got %+v", rep.TimedOut)
+	}
+	if maxObserved > 2 {
+		t.Fatalf("expected max concurrency <= 2, observed %d", maxObserved)
+	}
+}
