@@ -43,12 +43,13 @@ type Config struct {
 	Alertmanager *AlertmanagerConfig `json:"alertmanager,omitempty"`
 	Kubernetes   *KubernetesConfig   `json:"kubernetes,omitempty"`
 	// Traffic needs Kubernetes (it uses the same API client).
-	Traffic *TrafficConfig `json:"traffic,omitempty"`
-	OTel    *OTelConfig    `json:"otel,omitempty"`
-	GitOps  *GitOpsConfig  `json:"gitops,omitempty"`
-	CMDB    *CMDBConfig    `json:"cmdb,omitempty"`
-	Ticket  *TicketConfig  `json:"ticket,omitempty"`
-	AIInfra *AIInfraConfig `json:"ai_infra,omitempty"`
+	Traffic      *TrafficConfig      `json:"traffic,omitempty"`
+	OTel         *OTelConfig         `json:"otel,omitempty"`
+	GitOps       *GitOpsConfig       `json:"gitops,omitempty"`
+	CMDB         *CMDBConfig         `json:"cmdb,omitempty"`
+	ConfigCenter *ConfigCenterConfig `json:"config_center,omitempty"`
+	Ticket       *TicketConfig       `json:"ticket,omitempty"`
+	AIInfra      *AIInfraConfig      `json:"ai_infra,omitempty"`
 	// Monitoring enables rule-as-code (validate, draft, apply through
 	// GitOps). The apply action needs the gitops section.
 	Monitoring *MonitoringConfig `json:"monitoring,omitempty"`
@@ -178,6 +179,13 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 			return nil, err
 		}
 		caps = append(caps, c)
+	}
+	if cfg.ConfigCenter != nil {
+		cc, err := newConfigCenter(*cfg.ConfigCenter, k)
+		if err != nil {
+			return nil, err
+		}
+		caps = append(caps, cc)
 	}
 	if cfg.Ticket != nil {
 		t, err := newTicket(*cfg.Ticket)
