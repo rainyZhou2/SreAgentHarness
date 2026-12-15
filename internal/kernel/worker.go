@@ -1073,6 +1073,13 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	if w.cfg.ActionOnlyWrites && desc != nil && desc.Risk.HasSideEffects() {
 		pd.Verdict, pd.Reason = policy.Deny, "production writes require a Work action"
 	}
+	if in.Time != nil {
+		if in.Time.ReadOnly && (desc == nil || desc.Risk.HasSideEffects()) {
+			pd.Verdict, pd.Reason = policy.Deny, "read-only assignment forbids side-effecting tools"
+		} else if in.Time.ToolsRestricted && call.Name != LoadToolsName && !in.Time.ToolAllowed(call.Name) {
+			pd.Verdict, pd.Reason = policy.Deny, "tool outside assignment allowlist"
+		}
+	}
 	if call.Name == verify.ReviewToolName || call.Name == BatchToolName {
 		pd, desc = policy.Decision{Verdict: policy.Deny, Reason: "kernel-owned tool"}, nil
 	}
@@ -1154,6 +1161,20 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 	}
 	in.Goal = g.Goal
 	in.Time = g.Context
+	if g.Context != nil && (g.Context.ReadOnly || g.Context.ToolsRestricted) {
+		filtered := make([]tools.Descriptor, 0, len(visible))
+		for _, t := range visible {
+			if g.Context.ReadOnly && t.Risk.HasSideEffects() {
+				continue
+			}
+			if g.Context.ToolsRestricted && t.Name != LoadToolsName && !g.Context.ToolAllowed(t.Name) {
+				continue
+			}
+			filtered = append(filtered, t)
+		}
+		visible = filtered
+		in.Tools = visible
+	}
 	if g.Flow != nil {
 		in.FlowNode = &cognitive.FlowNode{
 			ID: g.Flow.ID, Type: g.Flow.Type, Role: g.Flow.Role, Prompt: g.Flow.Prompt,

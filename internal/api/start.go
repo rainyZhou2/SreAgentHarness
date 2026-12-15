@@ -61,6 +61,7 @@ func (s *Server) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 		gc.ReceivedAt = time.Now().UTC()
 	}
 	gc.Services = domain.NormalizeServices(gc.Services)
+	gc.AllowedTools = domain.NormalizeTools(gc.AllowedTools)
 	data, _ := json.Marshal(goalDoc{Goal: req.Goal, Context: &gc})
 	if s.Artifacts == nil {
 		return domain.Run{}, false, ErrArtifactUnavailable

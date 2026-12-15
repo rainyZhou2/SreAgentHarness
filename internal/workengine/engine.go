@@ -390,7 +390,7 @@ func New(o Options) (*Engine, error) {
 	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Shadow: o.Flags.Shadow, Clock: clock,
 		Log: log, Metrics: m, Sources: sources2, Changes: o.Store, Neighbors: neighbors(ws)}
-	svc := &orchestration.Service{Store: o.Store, Runs: runs, Catalog: cat, Clock: clock, Log: log,
+	svc := &orchestration.Service{Store: o.Store, Runs: runs, Actions: recovery, Catalog: cat, Clock: clock, Log: log,
 		AllowInlineTemplates: o.Flags.InlineTemplates, Queues: queues}
 	sourceRecovery, err := newSourceRecovery(o, ing)
 	if err != nil {

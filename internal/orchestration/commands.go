@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/store/cpsql"
@@ -18,7 +19,8 @@ import (
 // Service is the application API of Works used by HTTP handlers and SDKs.
 type Service struct {
 	Store   *cpsql.Store
-	Runs    Runs // optional: cancelling a Work cancels its owner runs
+	Runs    Runs            // optional: cancelling a Work cancels its owner runs
+	Actions *action.Runtime // optional: cancelling a Work withdraws pending external approvals
 	Catalog *Catalog
 	Clock   cpkit.Clock
 	Log     *slog.Logger
@@ -335,7 +337,7 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 	if req.Type == work.CmdCancel {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if err := recoverWorkRevocations(cleanupCtx, s.Store, s.Runs, w.TenantID, w.ID, w.Generation, work.MaxGraphNodes); err != nil {
+		if err := recoverWorkRevocations(cleanupCtx, s.Store, s.Runs, s.Actions, w.TenantID, w.ID, w.Generation, work.MaxGraphNodes); err != nil {
 			s.log().Warn("clean up cancelled Work", "work_id", w.ID, "generation", w.Generation, "err", err)
 		}
 	}

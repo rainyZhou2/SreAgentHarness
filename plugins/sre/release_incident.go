@@ -1,0 +1,96 @@
+package sre
+
+import (
+	"time"
+
+	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/work"
+)
+
+// WorkTemplates ships the dual-branch service release incident template when
+// Kubernetes service operations are enabled.
+func (k *kubernetes) WorkTemplates() []work.Template {
+	return []work.Template{ServiceReleaseIncidentTemplate()}
+}
+
+// ServiceReleaseIncidentTemplate runs two read-only specialist branches
+// (application version vs infrastructure/dependency) sharing the pinned world
+// snapshot and Work budget before proposing a bounded rollback or traffic shift.
+func ServiceReleaseIncidentTemplate() work.Template {
+	return work.Template{
+		ID:                    "service-release-incident",
+		Version:               1,
+		Kind:                  work.KindIncident,
+		Queue:                 work.QueueIncident,
+		RequireMachineSuccess: true,
+		Stages: []work.Stage{
+			{
+				ID:    "investigate",
+				Type:  work.StageAgents,
+				Phase: "investigate",
+				Agents: []work.AgentSpec{
+					{
+						Role:     "app_version",
+						Required: true,
+						AllowedTools: []string{
+							"prometheus.query",
+							"prometheus.query_range",
+							"gitops.history",
+							"argocd.app_status",
+							"kubernetes.get",
+							"kubernetes.events",
+							"otel.traces",
+						},
+						RunSpec: work.RunSpec{
+							Budget: &work.AgentBudget{MaxDuration: cpkit.Duration(5 * time.Minute)},
+							Goal: "Investigate application release and configuration changes on ${subjects} (\"${title}\"). ${goal.description}\n" +
+								"Compare old and new deployment revisions under comparable traffic and request distributions. " +
+								"Do not confirm a release as the root cause from temporal overlap alone; record supporting and refuting evidence. " +
+								"Propose deployment.rollback only when rollback target and safety preconditions hold and regional failover lacks headroom. " +
+								"Do not perform production writes.",
+						},
+					},
+					{
+						Role: "infra_dependency",
+						AllowedTools: []string{
+							"prometheus.query",
+							"prometheus.query_range",
+							"otel.traces",
+							"otel.dependencies",
+							"kubernetes.get",
+							"kubernetes.events",
+							"cmdb.service",
+						},
+						RunSpec: work.RunSpec{
+							Budget: &work.AgentBudget{MaxDuration: cpkit.Duration(5 * time.Minute)},
+							Goal: "Investigate regional infrastructure saturation, downstream RPC dependencies and cross-region failover headroom for ${subjects} (\"${title}\"). ${goal.description}\n" +
+								"Verify remote region spare capacity before recommending traffic.shift; reject failover when target headroom is insufficient. " +
+								"Record independent observations and conflicts without performing production writes.",
+						},
+					},
+				},
+			},
+			{
+				ID:        "mitigate",
+				Type:      work.StageAction,
+				Phase:     "mitigate",
+				OnFailure: "investigate",
+				Action: &work.ActionSpec{
+					FromProposal: "investigate",
+					Allowed:      []string{"deployment.rollback", "traffic.shift", "deployment.scale"},
+				},
+			},
+			{
+				ID:        "verify",
+				Type:      work.StageVerify,
+				Phase:     "verify",
+				OnFailure: "investigate",
+				OnTimeout: work.OnFailBlock,
+				Verify: &work.VerifySpec{
+					RecheckEvery: cpkit.Duration(time.Minute),
+					Timeout:      cpkit.Duration(30 * time.Minute),
+				},
+			},
+		},
+	}
+}

@@ -9,16 +9,18 @@ import (
 )
 
 type EventGoalKey struct {
-	TenantID, TemplateID, Subject string
+	TenantID   string `json:"tenant_id,omitempty"`
+	TemplateID string `json:"template_id"`
+	Subject    string `json:"subject"`
 }
 
 type EventGoal struct {
-	Key      EventGoalKey
-	Success  outcome.Spec
-	Shadow   *outcome.Spec
-	StageID  string
-	Targets  map[string]string
-	Subjects []string
+	Key      EventGoalKey      `json:"key"`
+	Success  outcome.Spec      `json:"success"`
+	Shadow   *outcome.Spec     `json:"shadow,omitempty"`
+	StageID  string            `json:"stage_id,omitempty"`
+	Targets  map[string]string `json:"targets,omitempty"`
+	Subjects []string          `json:"subjects,omitempty"`
 }
 
 type ActionTarget struct {

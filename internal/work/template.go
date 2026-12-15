@@ -75,7 +75,13 @@ type AgentBudget struct {
 type AgentSpec struct {
 	Role string `json:"role"`
 	RunSpec
-	Required bool `json:"required,omitempty"`
+	// Subjects optionally narrows this branch's scope within the parent Work's
+	// SubjectRefs (${subject} and ${label.<k>} templates are expanded).
+	Subjects []string `json:"subjects,omitempty"`
+	// AllowedTools optionally restricts the read-only tools this role may call;
+	// effective permission is intersected with Goal.Constraints.AllowedTools.
+	AllowedTools []string `json:"allowed_tools,omitempty"`
+	Required     bool     `json:"required,omitempty"`
 }
 
 // ActionSpec configures an action stage. The action is built by the server
@@ -334,12 +340,6 @@ func (t *Template) Normalize() error {
 				return invalidf("stage %s: from_proposal must name an earlier run or agents stage", s.ID)
 			}
 		}
-		if s.Action != nil && s.Action.FromProposal != "" {
-			j, ok := index[s.Action.FromProposal]
-			if !ok || j >= i || t.Stages[j].Type != StageRun {
-				return invalidf("stage %s: from_proposal must name an earlier run stage", s.ID)
-			}
-		}
 	}
 	if t.RepeatFrom != "" {
 		i, ok := index[t.RepeatFrom]
@@ -402,6 +402,14 @@ func (s *Stage) normalize(l *Limits) error {
 			roles[a.Role] = true
 			if strings.TrimSpace(a.Goal) == "" {
 				return fmt.Errorf("agent %s needs a goal", a.Role)
+			}
+			if len(a.Subjects) > MaxSubjects || len(a.AllowedTools) > 128 {
+				return fmt.Errorf("agent %s: scope or allowed_tools exceeds limit", a.Role)
+			}
+			for _, toolName := range a.AllowedTools {
+				if strings.TrimSpace(toolName) == "" {
+					return fmt.Errorf("agent %s: allowed_tools cannot contain empty names", a.Role)
+				}
 			}
 			if b := a.Budget; b != nil && (b.MaxModelCalls < 0 || b.MaxToolCalls < 0 || b.MaxCostUSD < 0 || b.MaxDuration < 0 ||
 				b.MaxDuration.D() > 24*time.Hour) {

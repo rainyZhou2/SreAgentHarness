@@ -34,7 +34,8 @@ func (k KernelRuns) ReserveRun(ctx context.Context, req orchestration.RunRequest
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	gc := domain.GoalContext{ReceivedAt: time.Now().UTC(), Services: req.Services, Labels: req.Labels,
-		Source: req.Source, Mode: req.Mode}
+		Source: req.Source, Mode: req.Mode, DataClass: req.DataClass, ReadOnly: req.ReadOnly, AllowedTools: req.AllowedTools,
+		ToolsRestricted: req.ToolsRestricted}
 	owner := &domain.WorkRunOwner{WorkID: req.WorkID, Generation: req.Generation, StageID: req.StageID}
 	run, _, err := k.Server.StartRun(ctx, api.StartRunRequest{TenantID: req.TenantID, ActorID: "work:" + req.WorkID,
 		InitiatorType: "work", Goal: req.Goal, Context: gc, ProfileID: req.ProfileID, ProfileVersion: req.ProfileVersion,
