@@ -210,6 +210,13 @@ type Template struct {
 	// RequireMachineSuccess forbids human fallback, including when the template
 	// is selected directly rather than spawned as a child.
 	RequireMachineSuccess bool `json:"require_machine_success,omitempty"`
+	// RequiredObjectiveIDs requires goal.Success.AllOf to contain objectives
+	// with every listed ID so templates cannot be closed on partial surrogates.
+	RequiredObjectiveIDs []string `json:"required_objective_ids,omitempty"`
+	// ForbiddenMetricQueries rejects goal.Success or goal.Shadow when any metric
+	// objective uses a query or source matching a forbidden prefix (e.g.
+	// forbidding inference latency queries on distributed training templates).
+	ForbiddenMetricQueries []string `json:"forbidden_metric_queries,omitempty"`
 	// Queue is the default scheduling queue of Works created from this
 	// template (empty: by kind).
 	Queue Queue `json:"queue,omitempty"`
@@ -237,6 +244,27 @@ func (t Template) ValidateGoal(goal GoalSpec) error {
 			return invalidf("template %s requires a machine-verifiable goal: %v", t.ID, err)
 		}
 	}
+	if len(t.ForbiddenMetricQueries) > 0 {
+		for _, spec := range []*outcome.Spec{goal.Success, goal.Shadow} {
+			if err := checkForbiddenMetrics(t.ID, spec, t.ForbiddenMetricQueries); err != nil {
+				return err
+			}
+		}
+	}
+	if len(t.RequiredObjectiveIDs) > 0 {
+		if goal.Success == nil {
+			return invalidf("template %s requires objectives %v", t.ID, t.RequiredObjectiveIDs)
+		}
+		present := map[string]bool{}
+		for _, obj := range goal.Success.AllOf {
+			present[obj.ID] = true
+		}
+		for _, reqID := range t.RequiredObjectiveIDs {
+			if !present[reqID] {
+				return invalidf("template %s requires objective %q in goal.success.all_of", t.ID, reqID)
+			}
+		}
+	}
 	if t.Graph != nil {
 		for _, child := range t.Graph.Children {
 			if _, err := child.InheritedSuccess(goal); err != nil {
@@ -244,6 +272,32 @@ func (t Template) ValidateGoal(goal GoalSpec) error {
 			}
 			if _, err := child.InheritedShadow(goal); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkForbiddenMetrics(templateID string, spec *outcome.Spec, forbidden []string) error {
+	if spec == nil {
+		return nil
+	}
+	all := make([]outcome.Objective, 0, len(spec.AllOf)+len(spec.AnyOf))
+	all = append(all, spec.AllOf...)
+	all = append(all, spec.AnyOf...)
+	for _, obj := range all {
+		if obj.Metric == nil {
+			continue
+		}
+		q := strings.ToLower(strings.TrimSpace(obj.Metric.Query))
+		src := strings.ToLower(strings.TrimSpace(obj.Metric.Source))
+		for _, f := range forbidden {
+			pat := strings.ToLower(strings.TrimSpace(f))
+			if pat == "" {
+				continue
+			}
+			if q == pat || strings.HasPrefix(q, pat) || src == pat {
+				return invalidf("template %s forbids metric query/source %q (matched %q)", templateID, obj.Metric.Query, f)
 			}
 		}
 	}

@@ -166,3 +166,18 @@ harness work-bench compare "$case_file" -variants bench/variants/inference-press
 ```
 
 第一条比较命令预期通过。第二条预期退出 1，检查 pressure.json 中容量不足时派发次数为 0、执行结果未知时派发次数为 1。回归校验沿用 WorkBench 硬门禁，额外检查机器验证丢失和模拟总时长增长超过 20%。本地验收脚本覆盖正常比较和压力断言。
+
+## Holdout 评测、只读配置流与分布式训练恢复
+
+离线评测支持按事故批次、时间截断点、地域或版本构建无泄露 Holdout 集，并对 Holdout 用例裁剪截断时刻之后的未来事实与事后证据：
+
+```sh
+harness work-bench split bench/cases -by incident_batch -ratio 0.3 -evidence-cutoff 15m -out split.json
+harness work-bench report bench/cases -recovery-budget 30m -out report.json
+```
+
+`work-bench report` 输出伪恢复比例（单独统计独立评分缺失率）、时间有界真实恢复率（拆分安全阻断、超时与人工接管）、非必要写操作数（拆分健康对照组误改、重复副作用与覆盖更新外部版本）、根因结论可信度（错误确认率、明确结论覆盖率、合理弃权率）以及每万次达标请求成本与 95% 置信区间；传入 `-variants` 时在同一组用例上输出配对实验差异区间。
+
+`sre` 配置新增只读 `config_center`（支持外部配置发布 HTTP 接口 / Webhook 与 Kubernetes `ConfigMap` 键值哈希摘要采集，不落盘原始敏感配置值，提供只读工具 `sre.config_revisions`），并在 `sre.change_correlation` 中支持基于 `peer_subjects` 与历史截断时刻 `as_of` 自动构建未变更对照组（反例对照）。
+
+分布式训练任务可在 `ai_infra.training.jobs` 中配置 `training-recovery` 机器验证目标，强制同时满足 `checkpoint_consistent`（各 rank Checkpoint 一致）与 `step_progression_rate`（Step 推进吞吐恢复），并在模板层拒绝将 `ttft`、`tpot`、`stream_break` 等在线推理延迟指标作为训练恢复判据。
