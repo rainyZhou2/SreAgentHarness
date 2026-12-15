@@ -94,6 +94,7 @@ type Scope struct {
 	FenceToken        int64
 	ContextSnapshotID string
 	Region            string
+	DataClass         string
 	ManifestRef       string
 	Priority          int
 }
@@ -175,6 +176,7 @@ type ErrorCode string
 
 const (
 	ErrRejectedByPolicy      ErrorCode = "REJECTED_BY_POLICY"
+	ErrDataClassDenied       ErrorCode = "DATA_CLASS_DENIED"
 	ErrCapabilityMismatch    ErrorCode = "CAPABILITY_MISMATCH"
 	ErrRateLimited           ErrorCode = "RATE_LIMITED"
 	ErrBudgetExceeded        ErrorCode = "BUDGET_EXCEEDED"
@@ -202,6 +204,14 @@ type Error struct {
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("%s: %s", e.Code, e.Msg) }
+
+// RequiresHumanHandoff reports whether the request must escalate to a human
+// operator rather than retrying or silently degrading (e.g. primary model
+// failed and every remaining fallback endpoint is unauthorized for the Work's
+// DataClass).
+func (e *Error) RequiresHumanHandoff() bool {
+	return e != nil && e.Code == ErrDataClassDenied
+}
 
 // Retryable reports whether the same request may be sent again (possibly to
 // another endpoint). Model calls have no external side effects, so a failure

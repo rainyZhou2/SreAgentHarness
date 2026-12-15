@@ -49,7 +49,7 @@ func (g *Gateway) authorizeModel(ctx context.Context, scope Scope, request Reque
 	}
 	securityRequest := security.Request{RequestID: "model:" + scope.RunID + ":" + scope.StepAttemptID,
 		Operation: security.ModelEgress, TenantID: scope.TenantID, Subject: subject,
-		ResourceRef: "model://" + request.ModelAlias, Environment: scope.Environment, DataClass: "internal",
+		ResourceRef: "model://" + request.ModelAlias, Environment: scope.Environment, DataClass: effectiveDataClass(scope.DataClass),
 		Risk: "R1", InputHash: artifact.Hash(canonical), WorkID: scope.WorkID, RunID: scope.RunID, OccurredAt: g.now().UTC()}
 	decision, err := authorizer.Authorize(ctx, securityRequest)
 	if err != nil {
