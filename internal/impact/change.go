@@ -336,9 +336,13 @@ func Leads(ctx context.Context, store Store, topo Topology, tenantID string, s S
 	if len(subjects) > 100 {
 		subjects = subjects[:100]
 	}
-	changes, err := store.ChangesFor(ctx, tenantID, subjects, s.StartedAt.Add(-s.Window), s.StartedAt.Add(10*time.Minute), 200)
+	upper := s.StartedAt.Add(10 * time.Minute)
+	if !now.IsZero() && now.Before(upper) {
+		upper = now
+	}
+	changes, err := store.ChangesFor(ctx, tenantID, subjects, s.StartedAt.Add(-s.Window), upper, 200)
 	if err != nil {
 		return nil, err
 	}
-	return Correlate(s, changes, neighbors), nil
+	return Correlate(s, FilterChangesAsOf(changes, now), neighbors), nil
 }
