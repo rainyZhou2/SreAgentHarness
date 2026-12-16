@@ -164,6 +164,7 @@ type WorkBlock struct {
 type ActionBlock struct {
 	ActionID          string     `json:"action_id"`
 	ApprovalID        string     `json:"approval_id,omitempty"`
+	ToolName          string     `json:"tool_name,omitempty"`
 	State             string     `json:"state"`
 	Risk              string     `json:"risk"`
 	Target            string     `json:"target"`
@@ -282,6 +283,7 @@ func Build(in Input) View {
 			Value: ActionBlock{
 				ActionID:          approval.ActionIntentID,
 				ApprovalID:        approval.ID,
+				ToolName:          approval.ToolName,
 				State:             "WAITING_APPROVAL",
 				Risk:              string(approval.RiskClass),
 				Target:            approval.Target,

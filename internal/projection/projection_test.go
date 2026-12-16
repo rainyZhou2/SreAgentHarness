@@ -64,7 +64,7 @@ func TestBuildOrdersBlocksAndKeepsEvidenceSemantics(t *testing.T) {
 		StepOutput: outputs,
 		Approvals: []domain.ApprovalRequest{{
 			ID: "approval-1", ActionIntentID: "intent-1", RiskClass: domain.RiskR2,
-			Target: "deployment://prod/checkout", ActionHash: "hash-1",
+			ToolName: "deployment.restart", Target: "deployment://prod/checkout", ActionHash: "hash-1",
 			RequiredApprovals: 2, Status: "PENDING", ExpiresAt: expires,
 		}},
 		Cost:       Cost{ModelRequests: 3, InputTokens: 100, OutputTokens: 50, CostUSD: 0.02},
@@ -116,7 +116,7 @@ func TestBuildOrdersBlocksAndKeepsEvidenceSemantics(t *testing.T) {
 	if !ok {
 		t.Fatalf("action block type %T", view.Blocks[6].Value)
 	}
-	if action.ApprovalID != "approval-1" || action.ActionID != "intent-1" || action.RequiredApprovals != 2 {
+	if action.ApprovalID != "approval-1" || action.ActionID != "intent-1" || action.RequiredApprovals != 2 || action.ToolName != "deployment.restart" {
 		t.Fatalf("action: %+v", action)
 	}
 	if len(action.Controls) != 2 {

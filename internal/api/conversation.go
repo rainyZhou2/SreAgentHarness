@@ -206,11 +206,12 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
 }
 
 type submitTurnBody struct {
-	Text            string          `json:"text"`
-	ClientRequestID string          `json:"client_request_id"`
-	BranchID        string          `json:"branch_id"`
-	ExpectedVersion *int64          `json:"expected_branch_version"`
-	Context         *runContextBody `json:"context,omitempty"`
+	Text             string                  `json:"text"`
+	ClientRequestID  string                  `json:"client_request_id"`
+	BranchID         string                  `json:"branch_id"`
+	ExpectedVersion  *int64                  `json:"expected_branch_version"`
+	ToolApprovalMode domain.ToolApprovalMode `json:"tool_approval_mode,omitempty"`
+	Context          *runContextBody         `json:"context,omitempty"`
 }
 
 func (s *Server) submitTurn(w http.ResponseWriter, r *http.Request) {
@@ -237,6 +238,11 @@ func (s *Server) submitTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The turn input pins the time the turn arrived: prompts use it as "now".
+	if !body.ToolApprovalMode.Valid() {
+		writeErr(w, http.StatusBadRequest, "invalid_tool_approval_mode", "tool_approval_mode must be ask, auto or full")
+		return
+	}
+	goalContext.ToolApprovalMode = body.ToolApprovalMode
 	goalContext.ReceivedAt = time.Now().UTC()
 	data, _ := json.Marshal(goalDoc{Goal: body.Text, Context: &goalContext})
 	ref, hash, err := s.Artifacts.Put(r.Context(), id.tenant, "turn-input", data)
