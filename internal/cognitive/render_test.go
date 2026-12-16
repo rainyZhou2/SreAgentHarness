@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/tools"
 )
 
 func TestRenderTime(t *testing.T) {
@@ -85,5 +86,23 @@ func TestRenderAttachmentNotes(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
+	}
+}
+
+func TestRejectedReadRoundTrip(t *testing.T) {
+	a := Assembler{PromptPrefixVersion: "t", MaxContextTokens: 100000, MaxObservationBytes: 4000, MaxOutputTokens: 1000}
+	req, _ := a.Build(ReasoningInput{Goal: "diagnose checkout", Observations: []domain.Observation{
+		{StepSeq: 1, Tool: "logs", Outcome: "ok", TrustTag: "T2", Content: []byte(`{"hits":1}`), Note: "partial"},
+		{StepSeq: 2, Tool: "demo.metrics", Outcome: "blocked", TrustTag: "T2", Note: "rejected by approver"},
+	}}, "test")
+	in := ParseRequest(req)
+	if len(in.Observations) != 2 || string(in.Observations[0].Content) != `{"hits":1}` ||
+		in.Observations[0].Note != "partial" || len(in.Observations[1].Content) != 0 || in.Observations[1].Note != "rejected by approver" {
+		t.Fatalf("parsed observations: %+v", in.Observations)
+	}
+	in.Tools = append(in.Tools, tools.Descriptor{Name: "demo.metrics", Risk: domain.RiskR0})
+	decision, err := (RuleBased{}).Decide(t.Context(), in)
+	if err != nil || decision.Kind != domain.DecisionFinal || decision.Tool != nil {
+		t.Fatalf("rejected read requested again: %+v %v", decision, err)
 	}
 }
