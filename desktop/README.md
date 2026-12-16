@@ -2,13 +2,25 @@
 
 English | [中文](README.zh-CN.md)
 
-A native desktop client for the SRE harness, built with [Wails v2](https://wails.io): Go plus the operating system's WebView, so there is no bundled browser (~9 MB on macOS). It is a separate Go module and talks to the server only through the public `/api` API, using the same authentication and roles as any other client.
+SRE Harness uses [Wails v2](https://wails.io) and the system WebView. Run the bundled SQLite runtime on this device or connect with your team server account and roles.
 
-<p align="center"><img src="../docs/images/desktop-diagnosis.png" alt="Desktop client: a diagnosis with its work log and hypotheses" width="860"></p>
+<p align="center"><img src="../docs/images/desktop-workspace.png" alt="SRE Harness workspace with investigation templates, composer and session navigation" width="860"></p>
 
-## What it does
+## Workspace
 
-It is a chat client in the style of Codex / Claude desktop, built on the harness's sessions and turns.
+- Paste a log and choose a service, GPU inference, Kubernetes or change review template. Templates append to the draft. Press Enter to send, Shift+Enter for a new line or `/` to browse skills and tools.
+- Use the shield beside the input to choose how tools run. **Auto-review** runs routine reads automatically and requests approval for changes, web access, sandbox code, external connectors and untrusted tools. **Ask for approval** pauses before each tool call. **Full access** requires confirmation and removes extra prompts for permitted tools. Mandatory server approvals, file permissions and network restrictions still apply.
+- The selection applies to future messages in this chat. Switching chats or restarting restores Auto-review. Check roles, scope and tool policy under **Settings → Account → View effective permissions**. Older servers show **Server policy**.
+- Press ⌘K or Ctrl+K to start a new chat. Switch between conversation and execution trace in the header. Select a tool group to inspect its steps, status, inputs and outputs.
+- Open tasks, approvals, skills and tools, or memory from the sidebar. The header shows connection status and a theme switch. Open settings at the bottom left for account, language, models, network and governance. Available actions depend on server roles.
+- Use the classic interface to register MCP servers, edit HTTP tools and skills, or browse plugins, the gallery and the graph. Quit the app first, then run the same macOS bundle as shown below. The next normal launch restores the new workspace.
+
+```bash
+DESKTOP_UI=legacy "build/bin/SRE Harness.app/Contents/MacOS/sre-harness-desktop"
+```
+
+<details>
+<summary>Classic interface guide</summary>
 
 - **Chats** (sidebar): your conversations, most recently used first. A dot marks chats where the agent is working. **New chat** starts one from your first message, and the suggestions help you start. The search box filters chats by title, and **Archived** switches to archived chats. Each chat's ⋯ menu (also in the chat header) can **rename**, **archive**/unarchive, **export as Markdown** (question, tool calls and answer per turn) and **delete** it. Click the title in the header to rename the chat.
 - **Replies**: each message you send becomes a turn; the agent answers it with a run. A reply shows:
@@ -38,14 +50,16 @@ It is a chat client in the style of Codex / Claude desktop, built on the harness
 
 The server enforces every permission. Commands carry the run's current `expected_version`, so a stale view gets `409` rather than acting on old state.
 
+</details>
+
 ## Build and run
 
-Requirements: Go 1.26+.
+Build with Go 1.26+, Node.js 22 and npm 10+.
 - macOS: Xcode command line tools.
 - Linux: `libgtk-3-dev` and `libwebkit2gtk-4.1-dev`.
 - Windows: WebView2.
 
-No Node.js or Wails CLI is needed.
+The build script installs locked frontend dependencies and enables `nextui`. Use `DESKTOP_UI=legacy ./build.sh` for a classic-only build without Node.js. Both builds work without the Wails CLI.
 
 ```bash
 # Local-capable build: bundle the SQLite-backed harness core.
@@ -67,12 +81,12 @@ The app starts in **Local runtime** mode by default:
     logs/
   ```
 - execution events, state changes and event cursors commit in one SQLite transaction. Schema v2 verifies and imports legacy JSONL events after taking a database snapshot; corrupt or incomplete histories stop the upgrade. Archives remain untouched, and new events are stored only in SQLite. `RebuildEventIndex` rebuilds SQLite lookup indexes without replaying archives. Older binaries refuse schema v2; downgrade requires stopping the runtime and restoring the pre-upgrade database plus its original archives, discarding post-backup changes.
-- **Models**, **MCP servers**, **HTTP tools**, **skills** and **tool toggles** use the same `/api/extensions` API and settings UI as team mode. Specs keep the same provider/model/base URL/API key fields; they are stored in the local SQLite database.
+- Local and team modes use the same `/api/extensions` API. The local runtime keeps models and extensions in SQLite.
 - Local mode supports the full command set: pause/resume/cancel, approve/reject, provide input, retry, resolve unknown, replace pending input, override result, inject evidence and migrate profile. Version-guarded commands require `expected_version`; idempotency keys survive restarts; a rejected command leaves no partial state; cancel cascades to child runs and pending approvals.
 - The same state surface is available offline: compaction summaries and pinned memory hits feed later steps, checkpoints are recorded per committed step and can be forked, step output revisions are queryable, and the memory, graph and evaluation APIs are served by the local store.
 - stdio MCP servers stay disabled unless `HARNESS_MCP_ALLOW_STDIO=true`; loopback destinations are allowed by default, additional networks use `HARNESS_EXTENSIONS_ALLOW_NETWORKS`.
 
-Switch to **Team server** in Connection to use a shared harness instead. Team mode accepts development headers (local development only) or a bearer token. Settings are saved to `<user config dir>/sre-harness-desktop/settings.json` (mode 0600); tokens are kept in memory only.
+Choose **Settings → Account → Use remote server**. Sign in with a bearer token, SSO or development headers (local development only). A successful switch stops the local runtime and reloads the workspace. Save unsent drafts first.
 
 ## Browser preview
 
@@ -93,10 +107,13 @@ Then open http://127.0.0.1:34115/.
 | `inbox.go` | chat search, rename, archive, delete and Markdown export; the approvals inbox and system notifications |
 | `harness/` | dependency-free `/api` client: auth headers, idempotency keys, errors, SSE parsing with resume |
 | `preview.go` | browser preview bridge (`/__call/<Method>`, `/__events`) |
-| `frontend/dist/` | the UI: plain HTML/CSS/JS, no build step; it renders server data as text only |
+| `frontend/src/` → `frontend/dist-next/` | Default React and TypeScript workspace built by Vite |
+| `frontend/dist/` | Classic interface, also used by Go builds without the `nextui` tag |
 
 ## Tests
 
 ```bash
+(cd frontend && npm ci && npm test && npm run build)
 go test ./...
+go test -tags nextui ./...
 ```
