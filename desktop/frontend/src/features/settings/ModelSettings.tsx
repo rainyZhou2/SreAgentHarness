@@ -38,7 +38,6 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
 
   function refresh() {
     void queryClient.invalidateQueries({ queryKey: qk.extensions(scope) });
-    void queryClient.invalidateQueries({ queryKey: qk.slash(scope) });
   }
 
   function saved() {
@@ -88,14 +87,7 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
 
       {query.isPending ? (
         <StatePanel tone="loading" title={t("common.loading")} compact />
-      ) : catalog.models.length === 0 ? (
-        <StatePanel
-          tone="empty"
-          icon="cpu"
-          title={t("models.none")}
-          body={t("models.defaultHint")}
-        />
-      ) : (
+      ) : catalog.models.length > 0 && (
         <div className="settings-model-list">
           {catalog.models.map((model) => {
             const preset = presetFor(model.spec);

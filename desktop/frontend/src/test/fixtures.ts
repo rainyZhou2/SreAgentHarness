@@ -8,6 +8,7 @@ export const testSettings: Settings = {
 };
 
 export const testWhoami: Whoami = {
+  supports_tool_approval_mode: true,
   tenant: "tenant-test",
   subject: "alice",
   roles: ["operator", "approver"],

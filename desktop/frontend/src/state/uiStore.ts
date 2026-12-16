@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type {
   ActionBlockData,
   EvidenceBlockData,
+  ToolApprovalMode,
   ToolGroupBlockData,
   WorkBlockData,
 } from "../bridge/types";
@@ -10,6 +11,11 @@ import type {
 const SIDEBAR_KEY = "sre.ui.sidebarCollapsed";
 
 export type WorkspaceView = "conversation" | "trace";
+
+interface ApprovalPreference {
+  scope: string;
+  mode: ToolApprovalMode;
+}
 
 export type DrawerState =
   | { type: "evidence"; runId: string; block: EvidenceBlockData }
@@ -21,6 +27,7 @@ interface UiState {
   sidebarCollapsed: boolean;
   search: string;
   currentSessionId: string | null;
+  toolApproval: ApprovalPreference | null;
   workspaceView: WorkspaceView;
   drawer: DrawerState | null;
   settingsSection: "account" | "models" | null;
@@ -33,7 +40,8 @@ interface UiState {
 
   toggleSidebar: () => void;
   setSearch: (search: string) => void;
-  setCurrentSession: (sessionID: string | null) => void;
+  setCurrentSession: (sessionID: string | null, approval?: ApprovalPreference) => void;
+  setToolApproval: (approval: ApprovalPreference) => void;
   setWorkspaceView: (view: WorkspaceView) => void;
   openDrawer: (drawer: DrawerState) => void;
   closeDrawer: () => void;
@@ -75,6 +83,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   sidebarCollapsed: readSidebarCollapsed(),
   search: "",
   currentSessionId: null,
+  toolApproval: null,
   workspaceView: "conversation",
   drawer: null,
   settingsSection: null,
@@ -93,8 +102,14 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   setSearch: (search) => set({ search }),
 
-  setCurrentSession: (sessionID) =>
-    set({ currentSessionId: sessionID, search: get().search, workspaceView: "conversation" }),
+  setCurrentSession: (sessionID, approval) =>
+    set((state) => ({
+      currentSessionId: sessionID,
+      workspaceView: "conversation",
+      toolApproval: approval ?? (sessionID && sessionID === state.currentSessionId ? state.toolApproval : null),
+    })),
+
+  setToolApproval: (toolApproval) => set({ toolApproval }),
 
   setWorkspaceView: (workspaceView) => set({ workspaceView }),
 
