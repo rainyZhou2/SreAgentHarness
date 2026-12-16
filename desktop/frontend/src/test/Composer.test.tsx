@@ -156,7 +156,7 @@ describe("Composer", () => {
     );
   });
 
-  it("opens effective permission and model details from the chips", async () => {
+  it("opens tool approval modes and model details from the chips", async () => {
     installMockBridge({
       Extensions: async () => ({
         skills: [],
@@ -184,10 +184,11 @@ describe("Composer", () => {
 
     renderComposer();
 
-    fireEvent.click(screen.getByRole("button", { name: "Approver" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "View effective permissions" }));
-    expect(await screen.findByText("Effective permissions")).toBeInTheDocument();
-    expect(await screen.findByText(/1 \/ 1/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Auto-review" }));
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(3);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Learn more" }));
+    expect(await screen.findByRole("dialog", { name: /How should Agent actions/ })).toBeInTheDocument();
+    expect(screen.getByText(/Mandatory|Server approvals/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
     fireEvent.click(screen.getByRole("button", { name: /model-a/ }));

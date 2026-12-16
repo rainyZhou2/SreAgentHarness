@@ -4,19 +4,21 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
 import type { PickedFile, TurnContext } from "../../bridge/types";
-import { Dialog } from "../../components/ui/Dialog";
 import { ErrorMessage } from "../../components/ui/ErrorState";
 import { Icon } from "../../components/ui/Icon";
 import { useSessionsQuery } from "../../hooks/useSessionsQuery";
 import { useModelCatalog } from "../../hooks/useModelCatalog";
 import { useProjectionQuery } from "../../hooks/useProjectionQuery";
+import { useToolCatalog } from "../../hooks/useToolCatalog";
 import { useI18n } from "../../i18n/I18nProvider";
 import { formatBytes, formatNumber, truncateTitle } from "../../lib/format";
 import { modelDisplayName, presetFor, type ModelRecord } from "../../lib/modelCatalog";
 import { qk } from "../../lib/queryKeys";
+import { isTerminalRunStatus } from "../../lib/status";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
 import { ModelAccountGroup } from "./ModelAccountGroup";
+import { PermissionMenu } from "./PermissionMenu";
 import { SessionGoalBar } from "./SessionGoalBar";
 import { SlashMenu } from "./SlashMenu";
 import { useSlashData, type SlashItem } from "./useSlashData";
@@ -26,25 +28,6 @@ interface SlashState {
   start: number;
   end: number;
   query: string;
-}
-
-type RoleKey = "admin" | "approver" | "operator" | "viewer" | "member";
-
-function roleKey(roles: string[] | undefined): RoleKey {
-  const set = new Set((roles ?? []).map((role) => role.trim().toLowerCase()));
-  if (set.has("admin")) {
-    return "admin";
-  }
-  if (set.has("approver")) {
-    return "approver";
-  }
-  if (set.has("operator")) {
-    return "operator";
-  }
-  if (set.has("viewer")) {
-    return "viewer";
-  }
-  return "member";
 }
 
 function localDateTimeToISO(value: string): string | undefined {
@@ -68,6 +51,11 @@ export function Composer() {
   const queryClient = useQueryClient();
   const currentSessionId = useUiStore((state) => state.currentSessionId);
   const setCurrentSession = useUiStore((state) => state.setCurrentSession);
+  const approval = useUiStore((state) => state.toolApproval);
+  const setToolApproval = useUiStore((state) => state.setToolApproval);
+  const approvalMode = whoami?.supports_tool_approval_mode
+    ? (approval?.scope === scope ? approval.mode : "auto")
+    : undefined;
   const setDraft = useUiStore((state) => state.setDraft);
   const clearDraft = useUiStore((state) => state.clearDraft);
   const setSearch = useUiStore((state) => state.setSearch);
@@ -88,21 +76,27 @@ export function Composer() {
   const [slash, setSlash] = useState<SlashState | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [infoDialog, setInfoDialog] = useState<"permission" | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+  const addWrapRef = useRef<HTMLDivElement>(null);
   const modelWrapRef = useRef<HTMLDivElement>(null);
   const permissionWrapRef = useRef<HTMLDivElement>(null);
   const [attachments, setAttachments] = useState<PickedFile[]>([]);
-  const slashData = useSlashData(scope, true);
   const modelCatalog = useModelCatalog(scope);
+  const tools = useToolCatalog(scope);
+  const items = useSlashData(modelCatalog.data, tools.isError ? undefined : tools.data?.tools);
   const sessionsQuery = useSessionsQuery(scope, currentSessionId !== null);
   const session = sessionsQuery.data?.sessions.find((item) => item.id === currentSessionId);
   const latestRunID = session?.latest_run_id ?? "";
   const projection = useProjectionQuery(scope, latestRunID, latestRunID !== "");
+  const staleActivity = Boolean(session?.active_turns) && isTerminalRunStatus(projection.data?.status ?? "");
+
+  useEffect(() => {
+    // A short run may finish before the event subscription is attached.
+    if (staleActivity) void queryClient.invalidateQueries({ queryKey: qk.sessions(scope) });
+  }, [latestRunID, staleActivity, queryClient, scope]);
 
   const slashItems = useMemo(() => {
-    const items = slashData.data?.items ?? [];
     const query = slash?.query.trim().toLowerCase() ?? "";
     const filtered =
       query === ""
@@ -113,7 +107,7 @@ export function Composer() {
               item.description.toLowerCase().includes(query),
           );
     return filtered.slice(0, 12);
-  }, [slashData.data, slash?.query]);
+  }, [items, slash?.query]);
 
   const metrics = useMemo(() => {
     let steps = 0;
@@ -151,6 +145,7 @@ export function Composer() {
         sessionID = created.id;
       }
       const context: TurnContext = {
+        tool_approval_mode: approvalMode,
         environment: environment.trim(),
         services: services
           .split(",")
@@ -171,16 +166,16 @@ export function Composer() {
         context.window_end = end;
       }
       const sent = await bridge.sendTurn(sessionID, text, context);
-      return { sessionID, ...sent };
+      return { sessionID, ...sent, approvalMode };
     },
-    onSuccess: ({ sessionID }) => {
+    onSuccess: ({ sessionID, approvalMode: sentMode }) => {
       clearDraft(draftKey);
       setSubmitError(null);
       setLastText(null);
       setSlash(null);
       setMenuOpen(false);
       setAttachments([]);
-      setCurrentSession(sessionID);
+      setCurrentSession(sessionID, sentMode && { scope, mode: sentMode });
       void queryClient.invalidateQueries({ queryKey: qk.sessions(scope) });
       void queryClient.invalidateQueries({ queryKey: qk.transcript(scope, sessionID) });
       window.setTimeout(() => textareaRef.current?.focus(), 0);
@@ -229,7 +224,6 @@ export function Composer() {
     },
     onSuccess: ({ account, modelID }) => {
       void queryClient.invalidateQueries({ queryKey: qk.extensions(scope) });
-      void queryClient.invalidateQueries({ queryKey: qk.slash(scope) });
       void queryClient.invalidateQueries({ queryKey: ["provider-models", scope, account.name] });
       showNotice(
         t("models.selected", {
@@ -245,9 +239,11 @@ export function Composer() {
     if (!element) {
       return;
     }
-    element.style.height = "auto";
+    element.style.minHeight = "0";
+    element.style.height = "0";
     element.style.height = `${Math.min(element.scrollHeight, 220)}px`;
-  }, [draft]);
+    element.style.removeProperty("min-height");
+  }, [draft, currentSessionId]);
 
   useEffect(() => {
     setSlashIndex(0);
@@ -356,48 +352,27 @@ export function Composer() {
   }
 
   useEffect(() => {
-    if (!modelMenuOpen) {
-      return;
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      if (!modelWrapRef.current?.contains(event.target as Node)) {
-        setModelMenuOpen(false);
-      }
+    if (!modelMenuOpen && !permissionMenuOpen && !menuOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!addWrapRef.current?.contains(target)) setMenuOpen(false);
+      if (!modelWrapRef.current?.contains(target)) setModelMenuOpen(false);
+      if (!permissionWrapRef.current?.contains(target)) setPermissionMenuOpen(false);
     };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+    const dismiss = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
+        setMenuOpen(false);
         setModelMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [modelMenuOpen]);
-
-  useEffect(() => {
-    if (!permissionMenuOpen) {
-      return;
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      if (!permissionWrapRef.current?.contains(event.target as Node)) {
         setPermissionMenuOpen(false);
       }
     };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setPermissionMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", dismiss);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", dismiss);
     };
-  }, [permissionMenuOpen]);
+  }, [menuOpen, modelMenuOpen, permissionMenuOpen]);
 
   const hasContext =
     environment.trim() !== "" ||
@@ -405,7 +380,7 @@ export function Composer() {
     windowStart !== "" ||
     windowEnd !== "";
   const configuredModels = modelCatalog.catalog.models;
-  const currentModel = modelCatalog.catalog.current?.model ?? slashData.data?.currentModel ?? "";
+  const currentModel = modelCatalog.catalog.current?.model ?? "";
   const currentRecord =
     configuredModels.find((record) => record.spec.default) ??
     configuredModels.find((record) => record.spec.model === currentModel && record.enabled) ??
@@ -428,7 +403,6 @@ export function Composer() {
       return `${preset.name} ${t("models.account")}${(totals.get(preset.id) ?? 0) > 1 ? ` ${index}` : ""}`;
     });
   }, [configuredModels, t]);
-  const role = roleKey(whoami?.roles);
   const turns = session?.turns ?? 0;
 
   return (
@@ -556,6 +530,7 @@ export function Composer() {
             );
           }}
           onKeyDown={handleKeyDown}
+          onBlur={() => setSlash(null)}
           onCompositionStart={() => {
             composingRef.current = true;
           }}
@@ -570,14 +545,18 @@ export function Composer() {
 
         <div className="composer__footer">
           <div className="composer__controls">
-            <div className="composer__add-wrap">
+            <div className="composer__add-wrap" ref={addWrapRef}>
               <button
                 type="button"
                 className="composer__icon-btn"
                 aria-label={t("composer.add")}
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
-                onClick={() => setMenuOpen((value) => !value)}
+                onClick={() => {
+                  setPermissionMenuOpen(false);
+                  setModelMenuOpen(false);
+                  setMenuOpen((value) => !value);
+                }}
               >
                 <Icon name="plus" />
               </button>
@@ -629,44 +608,32 @@ export function Composer() {
               ) : null}
             </div>
 
+            <button
+              type="button"
+              className="composer__pill composer__context"
+              aria-label={t("composer.context")}
+              aria-expanded={contextOpen}
+              onClick={() => setContextOpen((value) => !value)}
+            >
+              <Icon name="sliders" />
+              <span>{t("composer.context")}</span>
+              {hasContext && <span className="composer__dot" />}
+            </button>
+
             <div className="composer__permission-wrap" ref={permissionWrapRef}>
-              <button
-                type="button"
-                className="composer__pill"
-                title={t("composer.permission")}
-                aria-haspopup="menu"
-                aria-expanded={permissionMenuOpen}
-                onClick={() => {
-                  setPermissionMenuOpen((open) => !open);
-                  setModelMenuOpen(false);
+              <PermissionMenu
+                open={permissionMenuOpen}
+                onOpenChange={(next) => {
+                  setPermissionMenuOpen(next);
+                  if (next) {
+                    setMenuOpen(false);
+                    setModelMenuOpen(false);
+                  }
                 }}
-              >
-                <Icon name="shield" />
-                <span>{t(`composer.role.${role}`)}</span>
-                <Icon name="chevron-down" size={12} className="composer__pill-chevron" />
-              </button>
-              {permissionMenuOpen ? (
-                <div className="composer-permission-menu" role="menu">
-                  <div className="composer-permission-menu__current" data-selected="true">
-                    <Icon name="shield" size={14} />
-                    <span>{t(`composer.role.${role}`)}</span>
-                    <Icon name="check" size={14} />
-                  </div>
-                  <p className="composer-permission-menu__note">
-                    {t("composer.permissionLocked")}
-                  </p>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setPermissionMenuOpen(false);
-                      setInfoDialog("permission");
-                    }}
-                  >
-                    {t("composer.permissionDetails")}
-                  </button>
-                </div>
-              ) : null}
+                mode={approvalMode}
+                disabled={mutation.isPending}
+                onSelect={(mode) => setToolApproval({ scope, mode })}
+              />
             </div>
           </div>
 
@@ -679,10 +646,12 @@ export function Composer() {
                 aria-haspopup="menu"
                 aria-expanded={modelMenuOpen}
                 onClick={() => {
+                  setMenuOpen(false);
                   setModelMenuOpen((open) => !open);
                   setPermissionMenuOpen(false);
                 }}
               >
+                <Icon name="cpu" />
                 <span>{modelLabel !== "" ? modelLabel : t("composer.model")}</span>
                 <Icon name="chevron-down" size={12} className="composer__pill-chevron" />
               </button>
@@ -727,7 +696,7 @@ export function Composer() {
                       className="btn btn-sm"
                       onClick={() => {
                         setModelMenuOpen(false);
-                        openSettings();
+                        openSettings("models");
                       }}
                     >
                       {t("models.manage")}
@@ -752,12 +721,14 @@ export function Composer() {
       </div>
 
       <div className="composer__metrics" id="composer-hint">
-        <span>
-          <Icon name="pulse" />
-          {t("composer.metrics.turns", { count: formatNumber(turns, locale) })}
-          <span className="composer__metrics-sep">·</span>
-          {t("composer.metrics.steps", { count: formatNumber(metrics.steps, locale) })}
-        </span>
+        {currentSessionId === null ? <span>{t("composer.hint")}</span> : (
+          <span>
+            <Icon name="pulse" />
+            {t("composer.metrics.turns", { count: formatNumber(turns, locale) })}
+            <span className="composer__metrics-sep">·</span>
+            {t("composer.metrics.steps", { count: formatNumber(metrics.steps, locale) })}
+          </span>
+        )}
         {metrics.tokens > 0 ? (
           <span>
             {t("composer.metrics.tokens", { count: compactNumber(metrics.tokens, locale) })}
@@ -771,51 +742,8 @@ export function Composer() {
             ) : null}
           </span>
         ) : null}
-        {currentSessionId === null ? <span>{t("composer.newSessionNote")}</span> : null}
         {offline ? <span className="composer__offline">{t("composer.offline")}</span> : null}
       </div>
-
-      {infoDialog === "permission" ? (
-        <Dialog
-          title={t("composer.permissionTitle")}
-          onClose={() => setInfoDialog(null)}
-          className="dialog--permission"
-        >
-          <div className="permission-summary">
-            <span className="permission-summary__icon" aria-hidden="true">
-              <Icon name="shield" size={20} />
-            </span>
-            <div>
-              <strong>{t(`composer.role.${role}`)}</strong>
-              <span>{t("composer.permissionLocked")}</span>
-            </div>
-            <span className="permission-summary__status">
-              <span className="session-sidebar__status-dot" data-online="true" aria-hidden="true" />
-              {t("connection.connected")}
-            </span>
-          </div>
-
-          <div className="permission-grid">
-            <div>
-              <span>{t("composer.permissionRole")}</span>
-              <strong>{t(`composer.role.${role}`)}</strong>
-            </div>
-            <div>
-              <span>{t("composer.permissionTools")}</span>
-              <strong>
-                {slashData.data?.enabledToolCount ?? 0} / {slashData.data?.toolCount ?? 0}
-              </strong>
-            </div>
-            <div>
-              <span>{t("composer.permissionProfile")}</span>
-              <strong className="mono">{slashData.data?.profile || "—"}</strong>
-            </div>
-          </div>
-
-          <p className="permission-note">{t("composer.permissionNote")}</p>
-        </Dialog>
-      ) : null}
-
     </div>
   );
 }
