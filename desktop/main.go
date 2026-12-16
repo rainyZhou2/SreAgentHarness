@@ -4,6 +4,7 @@ package main
 
 import (
 	_ "embed"
+	"io/fs"
 	"log"
 	"os"
 
@@ -20,18 +21,30 @@ import (
 //go:embed assets/appicon.png
 var appIcon []byte
 
+func desktopAssets(ui string) (fs.FS, error) {
+	root := frontendRoot
+	if ui == "legacy" {
+		root = "frontend/dist"
+	}
+	return fs.Sub(frontendAssets, root)
+}
+
 func main() {
+	assets, err := desktopAssets(os.Getenv("DESKTOP_UI"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	app := NewApp()
 	if addr := os.Getenv("SRE_DESKTOP_PREVIEW"); addr != "" {
-		log.Fatal(servePreview(addr, app))
+		log.Fatal(servePreview(addr, app, assets))
 	}
-	err := wails.Run(&options.App{
+	err = wails.Run(&options.App{
 		Title:       "SRE Harness",
 		Width:       1320,
 		Height:      860,
 		MinWidth:    960,
 		MinHeight:   600,
-		AssetServer: &assetserver.Options{Assets: frontendAssets},
+		AssetServer: &assetserver.Options{Assets: assets},
 		// Transparent so the macOS vibrancy behind the glass sidebar shows through.
 		BackgroundColour: &options.RGBA{R: 250, G: 250, B: 250, A: 0},
 		OnStartup:        app.startup,
