@@ -2,6 +2,7 @@
 
 .block-card {
   position: relative;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -30,11 +31,11 @@
     var(--shadow-1);
 }
 
-.reasoning-block {
+.reasoning-block.block-card {
+  display: block;
   padding: 0;
-  overflow: hidden;
-  border-color: var(--color-border);
-  background: color-mix(in srgb, var(--color-surface-muted) 68%, var(--color-surface));
+  border: 0;
+  background: transparent;
   box-shadow: none;
 }
 
@@ -42,7 +43,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 11px 16px;
+  padding: 7px 8px;
+  border-radius: 7px;
   color: var(--color-text-muted);
   font-size: 12px;
   font-weight: 620;
@@ -73,8 +75,9 @@
 
 .reasoning-block__text {
   margin: 0;
-  padding: 2px 16px 14px;
-  border-top: 1px solid var(--color-border);
+  padding: 5px 16px;
+  margin: 6px 15px;
+  border-left: 2px solid var(--color-border);
   color: var(--color-text-muted);
   font-size: 12.8px;
   line-height: 1.62;
@@ -108,10 +111,8 @@
   align-items: center;
   gap: 7px;
   color: var(--color-text-muted);
-  font-size: 11.5px;
-  font-weight: 660;
-  letter-spacing: 0.045em;
-  text-transform: uppercase;
+  font-size: 13px;
+  font-weight: 620;
 }
 
 .block-title svg {
@@ -163,6 +164,8 @@
 }
 
 .chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -201,4 +204,54 @@
   border: 0;
   border-top: 1px solid var(--color-border);
   margin: 0;
+}
+
+
+.status-block,
+.hypothesis-item__top,
+.tool-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.status-block {
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 6px;
+}
+
+.tool-group {
+  width: 100%;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  color: var(--color-text-muted);
+  background: var(--color-surface);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.tool-group svg:first-child { color: var(--color-accent); }
+.tool-group svg:last-child { margin-left: auto; }
+.tool-group:hover { background: var(--color-accent-soft); }
+
+.hypothesis-item {
+  padding-block: 10px;
+  border-top: 1px solid var(--color-border);
+}
+
+.hypothesis-item:last-child { padding-bottom: 0; }
+.hypothesis-item__top { justify-content: space-between; }
+.hypothesis-item .meta-row { margin-top: 4px; }
+
+.conclusion-block__label {
+  font-size: 13px;
+  color: var(--color-text-muted);
+}
+
+.conclusion-block__unverified {
+  padding-left: 18px;
+  list-style: disc;
 }

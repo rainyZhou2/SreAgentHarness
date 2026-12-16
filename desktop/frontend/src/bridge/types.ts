@@ -402,6 +402,7 @@ export interface WorkBlockData {
 export interface ActionBlockData {
   action_id: string;
   approval_id?: string;
+  tool_name?: string;
   state: string;
   risk: string;
   target: string;

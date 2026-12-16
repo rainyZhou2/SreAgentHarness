@@ -8,6 +8,18 @@ import { makeActionBlock, projectionEnvelope, testAction, testRunID } from "./fi
 import { renderWithProviders } from "./render";
 
 describe("ActionBlock", () => {
+  it("identifies the read-only tool before confirming an approval", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(
+      <ActionBlock data={{ ...testAction, risk: "R0", tool_name: "metrics.read", target: "checkout" }}
+        runId={testRunID} runVersion={4} scope="test-scope" offline={false} />,
+    );
+    expect(screen.getByText("Tool call approval")).toBeVisible();
+    expect(screen.getByText("metrics.read")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect(screen.getByText("metrics.read · checkout")).toBeVisible();
+  });
+
   it("shows a success state only after the server confirms the decision", async () => {
     let resolveCommand: (value: unknown) => void = () => undefined;
     const commandResult = new Promise<unknown>((resolve) => {

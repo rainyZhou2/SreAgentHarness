@@ -8,50 +8,21 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  min-height: 360px;
-  overflow: hidden;
+  height: min(55vh, 480px);
+  overflow-y: auto;
   background: var(--color-dialog);
 }
 
 .memory-head {
   display: flex;
   align-items: center;
-  gap: 13px;
-  padding: 14px 16px;
-  border: 1px solid var(--color-border);
-  border-radius: 13px;
-  background: var(--color-surface-sunken);
+  gap: 10px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--color-border);
 }
 
-.memory-head__icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border: 1px solid color-mix(in srgb, var(--color-accent) 22%, transparent);
-  border-radius: 10px;
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-}
-
-.memory-head__body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.memory-head__title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.memory-head__title-row strong {
-  font-size: 13.8px;
-  font-weight: 640;
+.memory-head button {
+  margin-left: auto;
 }
 
 .memory-head .note {

@@ -14,9 +14,10 @@
 .works-inbox {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(256px, 304px) minmax(0, 1fr);
-  min-height: 540px;
-  max-height: min(76vh, 720px);
+  grid-template-columns: minmax(256px, 30%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  height: min(74vh, 692px);
+  min-width: 0;
   overflow: hidden;
   background: var(--color-dialog);
 }
@@ -77,10 +78,6 @@
   color: var(--color-text);
   font-weight: 600;
   box-shadow: var(--shadow-1);
-}
-
-.works-list__empty {
-  margin: auto 0;
 }
 
 .works-alert {
@@ -174,6 +171,7 @@
 }
 
 .works-detail {
+  overflow-wrap: anywhere;
   overflow-y: auto;
   min-width: 0;
   padding: 22px 26px;
@@ -522,7 +520,7 @@
 @media (max-width: 860px) {
   .works-inbox {
     grid-template-columns: 1fr;
-    max-height: none;
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .works-list {

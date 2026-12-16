@@ -5,10 +5,8 @@
   min-width: 0;
   height: 100%;
   border-left: 1px solid var(--glass-line);
-  background: var(--glass-strong);
+  background: var(--color-surface);
   box-shadow: inset 1px 0 0 var(--glass-edge), var(--shadow-drawer);
-  -webkit-backdrop-filter: var(--blur-lg);
-  backdrop-filter: var(--blur-lg);
   overflow: hidden;
 }
 
@@ -20,7 +18,7 @@
   min-height: var(--header-height);
   padding: 0 var(--space-4);
   border-bottom: 1px solid var(--color-border);
-  background: color-mix(in srgb, var(--glass-header) 85%, transparent);
+  background: var(--color-dialog-rail);
 }
 
 .context-drawer__header h2 {
@@ -37,15 +35,10 @@
 }
 
 .drawer-details {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-}
-
-.tool-step-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
 }
 
 .context-drawer__ref {

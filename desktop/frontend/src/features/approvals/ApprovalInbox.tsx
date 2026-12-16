@@ -69,7 +69,7 @@ export function ApprovalInbox() {
   const busy = mutation.isPending;
 
   return (
-    <Dialog title={t("approvals.title")} onClose={closeApprovals} wide className="dialog--approvals">
+    <Dialog icon="check-circle" title={t("approvals.title")} onClose={closeApprovals} wide className="dialog--approvals">
       {query.isPending ? (
         <StatePanel tone="loading" title={t("approvals.loading")} compact />
       ) : null}

@@ -147,7 +147,7 @@ export function ActionBlock({
     >
       <div className="block-head">
         <span className="block-title" id={`action-title-${data.action_id}`}>
-          {t("action.title")}
+          {t(data.risk === "R0" ? "action.toolReview" : "action.title")}
         </span>
         <div className="action-block__badges">
           <StatusBadge tone={actionStateTone(data.state)} label={t(actionStateKey(data.state))} />
@@ -156,6 +156,12 @@ export function ActionBlock({
       </div>
 
       <dl className="kv-list">
+        {data.tool_name && (
+          <>
+            <dt className="kv-key">{t("action.toolName")}</dt>
+            <dd className="kv-value mono">{data.tool_name}</dd>
+          </>
+        )}
         <dt className="kv-key">{t("action.target")}</dt>
         <dd className="kv-value mono">{data.target}</dd>
 
@@ -243,7 +249,7 @@ export function ActionBlock({
           <p className="note">
             {pending === "approve" ? t("action.confirmApproveBody") : t("action.confirmRejectBody")}
           </p>
-          <p className="action-confirm__target mono">{data.target}</p>
+          <p className="action-confirm__target mono">{data.tool_name && `${data.tool_name} · `}{data.target}</p>
           <p className="action-confirm__hash mono" title={actionHash}>
             {actionHash}
           </p>
