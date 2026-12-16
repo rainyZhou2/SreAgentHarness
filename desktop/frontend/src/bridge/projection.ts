@@ -125,6 +125,7 @@ const blockSchemas = {
     .object({
       action_id: z.string().min(1),
       approval_id: z.string().optional(),
+      tool_name: z.string().optional(),
       state: z.string().min(1),
       risk: z.string().min(1),
       target: z.string().min(1),

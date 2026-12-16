@@ -106,6 +106,8 @@ export function useRunEvents(scope: string | null): void {
       const terminal = TERMINAL_EVENT_TYPES.has(eventType);
       scheduleRefresh(runID, terminal);
       if (terminal) {
+        void queryClient.invalidateQueries({ queryKey: qk.sessions(scope) });
+        void queryClient.invalidateQueries({ queryKey: qk.runSteps(scope, runID) });
         useStreamStore.getState().clearStream(runID);
       }
     });

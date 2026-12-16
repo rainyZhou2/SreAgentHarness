@@ -22,6 +22,7 @@ import {
   workStatusTone,
 } from "../../lib/status";
 import { useUiStore, type DrawerState } from "../../state/uiStore";
+import { ToolStepList } from "../trace/TraceView";
 import "./ContextDrawer.css";
 
 function EvidenceDetails({ block }: { block: EvidenceBlockData }) {
@@ -82,6 +83,12 @@ function ActionDetails({ block }: { block: ActionBlockData }) {
   return (
     <div className="drawer-details">
       <dl className="kv-list">
+        {block.tool_name && (
+          <>
+            <dt className="kv-key">{t("action.toolName")}</dt>
+            <dd className="kv-value mono">{block.tool_name}</dd>
+          </>
+        )}
         <dt className="kv-key">{t("action.target")}</dt>
         <dd className="kv-value mono">{block.target}</dd>
 
@@ -150,7 +157,7 @@ function WorkDetails({ block }: { block: WorkBlockData }) {
   );
 }
 
-function ToolGroupDetails({ block }: { block: ToolGroupBlockData }) {
+function ToolGroupDetails({ runId, block }: { runId: string; block: ToolGroupBlockData }) {
   const { t } = useI18n();
   return (
     <div className="drawer-details">
@@ -161,13 +168,7 @@ function ToolGroupDetails({ block }: { block: ToolGroupBlockData }) {
       {block.step_ids.length === 0 ? (
         <p className="note">{t("run.noSteps")}</p>
       ) : (
-        <ul className="tool-step-list">
-          {block.step_ids.map((stepID) => (
-            <li key={stepID} className="chip mono">
-              {stepID}
-            </li>
-          ))}
-        </ul>
+        <ToolStepList runID={runId} stepIDs={block.step_ids} />
       )}
     </div>
   );
@@ -223,7 +224,7 @@ export function ContextDrawer() {
           {drawer.type === "evidence" ? <EvidenceDetails block={drawer.block} /> : null}
           {drawer.type === "action" ? <ActionDetails block={drawer.block} /> : null}
           {drawer.type === "work" ? <WorkDetails block={drawer.block} /> : null}
-          {drawer.type === "tool-group" ? <ToolGroupDetails block={drawer.block} /> : null}
+          {drawer.type === "tool-group" ? <ToolGroupDetails runId={drawer.runId} block={drawer.block} /> : null}
           <p className="context-drawer__ref mono">
             {t("drawer.runId")}: {drawer.runId}
           </p>

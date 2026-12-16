@@ -95,18 +95,10 @@ export function MemoryDialog() {
   });
 
   return (
-    <Dialog title={t("memory.title")} onClose={close} wide className="dialog--memory">
+    <Dialog icon="book" title={t("memory.title")} onClose={close} wide className="dialog--memory">
       <div className="memory-head">
-        <span className="memory-head__icon" aria-hidden="true">
-          <Icon name="book" size={17} />
-        </span>
-        <div className="memory-head__body">
-          <div className="memory-head__title-row">
-            <strong>{t("memory.title")}</strong>
-            <span className="chip mono">{memories.length}</span>
-          </div>
-          <p className="note">{t("memory.hint")}</p>
-        </div>
+        <p className="note">{t("memory.hint")}</p>
+        <span className="chip mono">{memories.length}</span>
         <button type="button" className="btn btn-primary btn-sm" onClick={openAdd}>
           <Icon name="plus" size={14} />
           {t("memory.add")}

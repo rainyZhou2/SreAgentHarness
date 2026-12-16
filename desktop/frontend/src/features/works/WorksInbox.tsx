@@ -129,7 +129,7 @@ export function WorksInbox() {
   });
 
   return (
-    <Dialog title={t("works.title")} onClose={closeWorks} wide className="dialog--works">
+    <Dialog icon="pulse" title={t("works.title")} onClose={closeWorks} wide className="dialog--works">
       <div className="works-inbox">
         <aside className="works-list" aria-label={t("works.title")}>
           <div className="works-list__head">
@@ -170,11 +170,6 @@ export function WorksInbox() {
           ) : null}
           {query.data?.skipped ? (
             <p className="note note--warning">{t("works.partial")}</p>
-          ) : null}
-          {query.data && works.length === 0 ? (
-            <div className="works-list__empty">
-              <StatePanel tone="empty" icon="pulse" title={t("works.empty")} compact />
-            </div>
           ) : null}
 
           {works.length > 0 ? (
@@ -221,14 +216,15 @@ export function WorksInbox() {
               </button>
             </div>
           ) : null}
-          {work === undefined ? (
+          {query.isSuccess && !works.length && !query.data.skipped && (
             <StatePanel
               tone="empty"
               icon="layers"
-              title={t("works.select")}
-              body={t("home.subtitle")}
+              title={t("works.empty")}
+              body={t("works.select")}
             />
-          ) : (
+          )}
+          {work && (
             <>
               <header className="works-detail__head">
                 <div>

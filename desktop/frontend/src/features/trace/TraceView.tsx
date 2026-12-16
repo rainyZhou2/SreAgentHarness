@@ -1,13 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
 
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
 import type { RunStep, RunThought } from "../../bridge/types";
-import { ErrorMessage } from "../../components/ui/ErrorState";
+import { ErrorMessage, ErrorState } from "../../components/ui/ErrorState";
 import { Icon } from "../../components/ui/Icon";
 import { StatePanel } from "../../components/ui/StatePanel";
 import { StatusBadge } from "../../components/ui/StatusBadge";
+import { useSessionsQuery } from "../../hooks/useSessionsQuery";
 import { useI18n } from "../../i18n/I18nProvider";
 import type { MessageKey } from "../../i18n/messages";
 import { formatDateTime, formatRelativeTime } from "../../lib/format";
@@ -101,6 +101,18 @@ function isToolStep(step: RunStep): boolean {
   return normalizeStatus(step.kind) === "TOOL" || step.executor_name.toLowerCase().includes("tool");
 }
 
+function useRunSteps(runID: string, refetchInterval: number | false = false) {
+  const { scope } = useConnection();
+  return useQuery({
+    queryKey: qk.runSteps(scope, runID),
+    queryFn: () => bridge.runSteps(runID, true),
+    select: parseSteps,
+    enabled: runID !== "",
+    staleTime: 1_000,
+    refetchInterval,
+  });
+}
+
 function TraceThoughtView({ thought }: { thought: RunThought }) {
   const { t } = useI18n();
   const kindKey = THOUGHT_KIND_KEYS[thought.kind] ?? "trace.thoughtKind.unknown";
@@ -139,6 +151,7 @@ function TraceIO({ input, output }: { input: unknown; output: unknown }) {
   const { t } = useI18n();
   const inputText = pretty(input);
   const outputText = pretty(output);
+  if (!inputText && !outputText) return null;
   return (
     <details className="trace-io">
       <summary>
@@ -158,6 +171,49 @@ function TraceIO({ input, output }: { input: unknown; output: unknown }) {
         </div>
       ) : null}
     </details>
+  );
+}
+
+function TraceTool({ step, showStatus = false }: { step: RunStep; showStatus?: boolean }) {
+  const { t } = useI18n();
+  const inputName = isRecord(step.input) && typeof step.input.name === "string"
+    ? step.input.name.trim()
+    : "";
+  const toolName = step.executor_name === "tool" && inputName ? inputName : step.executor_name;
+  return (
+    <div className="trace-tool">
+      <div className="trace-tool__title">
+        <Icon name="sliders" />
+        <span>{toolName}</span>
+        {showStatus && (
+          <StatusBadge tone={stepStatusTone(step.status)} label={stepStatusLabel(t, step.status)} />
+        )}
+      </div>
+      <TraceIO input={step.input} output={step.output} />
+    </div>
+  );
+}
+
+export function ToolStepList({ runID, stepIDs }: { runID: string; stepIDs: string[] }) {
+  const { t } = useI18n();
+  const trace = useRunSteps(runID);
+  if (trace.isPending) return <StatePanel tone="loading" title={t("trace.loading")} compact />;
+  const steps = new Map(trace.data?.map((step) => [step.id, step]));
+  return (
+    <>
+      {trace.error && (
+        <ErrorState error={toDesktopError(trace.error)} onRetry={() => void trace.refetch()} compact />
+      )}
+      {stepIDs.map((id) => {
+        const step = steps.get(id);
+        return (
+          <section key={id} className="tool-step-detail">
+            {step && <TraceTool step={step} showStatus />}
+            <code>{id}</code>
+          </section>
+        );
+      })}
+    </>
   );
 }
 
@@ -194,17 +250,7 @@ function TraceStep({ step }: { step: RunStep }) {
           </div>
         )}
 
-        {tools ? (
-          <div className="trace-tool">
-            <div className="trace-tool__title">
-              <Icon name="sliders" />
-              <span>{step.executor_name}</span>
-            </div>
-            <TraceIO input={step.input} output={step.output} />
-          </div>
-        ) : step.input !== undefined || step.output !== undefined ? (
-          <TraceIO input={step.input} output={step.output} />
-        ) : null}
+        {tools ? <TraceTool step={step} /> : <TraceIO input={step.input} output={step.output} />}
 
         {step.capabilities?.length ? (
           <div className="trace-step__capabilities">
@@ -225,22 +271,11 @@ export function TraceView() {
   const { t } = useI18n();
   const { scope } = useConnection();
   const currentSessionId = useUiStore((state) => state.currentSessionId);
-  const sessions = useQuery({
-    queryKey: qk.sessions(scope),
-    queryFn: () => bridge.searchSessions("active", ""),
-    enabled: currentSessionId !== null,
-    staleTime: 5_000,
-  });
+  const sessions = useSessionsQuery(scope, currentSessionId !== null);
   const session = sessions.data?.sessions.find((item) => item.id === currentSessionId);
   const runID = session?.latest_run_id ?? "";
-  const trace = useQuery({
-    queryKey: qk.runSteps(scope, runID),
-    queryFn: () => bridge.runSteps(runID, true),
-    enabled: runID !== "",
-    staleTime: 1_000,
-    refetchInterval: runID === "" ? false : 4_000,
-  });
-  const steps = useMemo(() => parseSteps(trace.data), [trace.data]);
+  const trace = useRunSteps(runID, 4_000);
+  const steps = trace.data ?? [];
   const toolCount = steps.filter(isToolStep).length;
   const thoughtCount = steps.reduce((sum, step) => sum + (step.thoughts?.length ?? 0), 0);
   const error: DesktopError | null = trace.error
@@ -273,7 +308,7 @@ export function TraceView() {
         <div className="trace-view__error" role="alert">
           <p className="note note--danger">{t("trace.error")}</p>
           <ErrorMessage error={error} />
-          <button type="button" className="btn btn-sm" onClick={() => void trace.refetch()}>
+          <button type="button" className="btn btn-sm" onClick={() => void (sessions.error ? sessions : trace).refetch()}>
             {t("common.retry")}
           </button>
         </div>
