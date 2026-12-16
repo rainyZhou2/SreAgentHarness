@@ -23,7 +23,7 @@ interface UiState {
   currentSessionId: string | null;
   workspaceView: WorkspaceView;
   drawer: DrawerState | null;
-  settingsOpen: boolean;
+  settingsSection: "account" | "models" | null;
   approvalsOpen: boolean;
   worksOpen: boolean;
   toolsOpen: boolean;
@@ -37,7 +37,7 @@ interface UiState {
   setWorkspaceView: (view: WorkspaceView) => void;
   openDrawer: (drawer: DrawerState) => void;
   closeDrawer: () => void;
-  openSettings: () => void;
+  openSettings: (section?: "account" | "models") => void;
   closeSettings: () => void;
   openApprovals: () => void;
   closeApprovals: () => void;
@@ -77,7 +77,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   currentSessionId: null,
   workspaceView: "conversation",
   drawer: null,
-  settingsOpen: false,
+  settingsSection: null,
   approvalsOpen: false,
   worksOpen: false,
   toolsOpen: false,
@@ -113,8 +113,8 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
   },
 
-  openSettings: () => set({ settingsOpen: true }),
-  closeSettings: () => set({ settingsOpen: false }),
+  openSettings: (section = "account") => set({ settingsSection: section }),
+  closeSettings: () => set({ settingsSection: null }),
 
   openApprovals: () => set({ approvalsOpen: true }),
   closeApprovals: () => set({ approvalsOpen: false }),

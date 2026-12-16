@@ -1,3 +1,4 @@
+import { useIsMutating } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { bridge } from "../../bridge/bridge";
@@ -10,7 +11,9 @@ import { applyTheme, readThemePreference, type ThemePreference } from "../../hoo
 import { useI18n } from "../../i18n/I18nProvider";
 import type { LocalePreference, MessageKey } from "../../i18n/messages";
 import { useUiStore } from "../../state/uiStore";
+import { ConnectScreen, remoteConnectionKey } from "../connect/ConnectScreen";
 import { useConnection } from "../connect/ConnectionContext";
+import { AccountPermissions } from "./AccountPermissions";
 import { GovernancePanel } from "./GovernanceDialog";
 import { ModelSettings } from "./ModelSettings";
 import "./SettingsDialog.css";
@@ -29,12 +32,29 @@ const themeOptions: Array<{ value: ThemePreference; label: MessageKey }> = [
   { value: "dark", label: "settings.themeDark" },
 ];
 
-export function SettingsDialog() {
+export function SettingsDialog({ initialSection }: { initialSection: "account" | "models" }) {
   const { t, preference, setPreference } = useI18n();
   const closeSettings = useUiStore((state) => state.closeSettings);
   const { settings, whoami, mode, offline } = useConnection();
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
-  const [section, setSection] = useState<SettingsSection>("account");
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const connecting = useIsMutating({ mutationKey: remoteConnectionKey }) > 0;
+  const [leaving, setLeaving] = useState(false);
+  const [leaveError, setLeaveError] = useState<DesktopError | null>(null);
+
+  async function signOut() {
+    setLeaving(true);
+    setLeaveError(null);
+    try {
+      await bridge.disconnect();
+      window.location.reload();
+    } catch (error) {
+      setLeaveError(toDesktopError(error));
+      setLeaving(false);
+    }
+  }
+
   const [proxyURL, setProxyURL] = useState(settings.network?.proxy_url ?? "");
   const [caPath, setCaPath] = useState(settings.network?.ca_cert_path ?? "");
   const [networkError, setNetworkError] = useState<DesktopError | null>(null);
@@ -45,7 +65,6 @@ export function SettingsDialog() {
 
   const roles = whoami?.roles ?? [];
   const admin = roles.includes("admin");
-  const effectiveRoles = roles.length > 0 ? roles : mode === "local" ? ["admin"] : [];
   const accountName =
     mode === "remote"
       ? whoami?.subject || whoami?.tenant || t("common.notAvailable")
@@ -118,7 +137,7 @@ export function SettingsDialog() {
   ];
 
   return (
-    <Dialog title={t("settings.title")} onClose={closeSettings} wide className="dialog--settings">
+    <Dialog icon="settings" title={t("settings.title")} onClose={closeSettings} wide className="dialog--settings">
       <div className="settings-layout">
         <nav className="settings-nav" aria-label={t("settings.title")}>
           {navItems.map((item) => (
@@ -161,15 +180,9 @@ export function SettingsDialog() {
                   {whoami?.subject ? ` · ${whoami.subject}` : ""}
                 </span>
               </div>
-              {effectiveRoles.length > 0 ? (
-                <div className="settings-role-list">
-                  {effectiveRoles.map((role) => (
-                    <span className="chip chip--accent" key={role}>
-                      {role}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
+              <button type="button" className="btn btn-sm" onClick={() => setSwitchOpen(true)}>
+                {t(mode === "local" ? "connection.switchToRemote" : "connection.signOut")}
+              </button>
             </div>
 
             <section className="settings-card" aria-labelledby="settings-connection-heading">
@@ -214,15 +227,16 @@ export function SettingsDialog() {
                 <div className="settings-kv__row">
                   <dt>{t("settings.roles")}</dt>
                   <dd className="settings-role-list">
-                    {effectiveRoles.length === 0 ? (
-                      <span>{t("common.notAvailable")}</span>
+                    {roles.length === 0 ? (
+                      <span>{t("composer.role.unknown")}</span>
                     ) : (
-                      effectiveRoles.map((role) => (
+                      roles.map((role) => (
                         <span className="chip" key={role}>
                           {role}
                         </span>
                       ))
                     )}
+                    <AccountPermissions />
                   </dd>
                 </div>
 
@@ -340,16 +354,7 @@ export function SettingsDialog() {
               <p>{t("settings.networkHint")}</p>
             </header>
 
-            <section className="settings-card" aria-labelledby="settings-network-heading">
-              <header className="settings-card__head">
-                <span className="settings-card__icon" aria-hidden="true">
-                  <Icon name="globe" size={16} />
-                </span>
-                <div>
-                  <h3 id="settings-network-heading">{t("settings.network")}</h3>
-                  <p>{t("settings.networkHint")}</p>
-                </div>
-              </header>
+            <section className="settings-card" aria-label={t("settings.network")}>
               <div className="settings-field-grid">
                 <label className="field">
                   <span className="field-label">{t("settings.proxyUrl")}</span>
@@ -427,13 +432,44 @@ export function SettingsDialog() {
       </div>
 
       <footer className="settings-footer">
-        <span className="note">{t("settings.appliesImmediately")}</span>
+
         <div className="settings-footer__actions">
           <button type="button" className="btn btn-primary" onClick={closeSettings}>
             {t("settings.dismiss")}
           </button>
         </div>
       </footer>
+      {switchOpen && (
+        <Dialog
+          title={t(mode === "local" ? "connection.switchToRemote" : "connection.signOut")}
+          icon="globe"
+          onClose={() => setSwitchOpen(false)}
+          busy={leaving || connecting}
+        >
+          {mode === "local" ? (
+            <ConnectScreen
+              settings={null}
+              initialMode="remote"
+              initialError={null}
+              remoteOnly
+              onRetryBoot={() => window.location.reload()}
+            />
+          ) : (
+            <>
+              <p className="note">{t("connection.signOutHint")}</p>
+              {leaveError && <ErrorMessage error={leaveError} />}
+              <div className="dialog-actions">
+                <button type="button" className="btn" disabled={leaving} onClick={() => setSwitchOpen(false)}>
+                  {t("common.cancel")}
+                </button>
+                <button type="button" className="btn btn-primary" disabled={leaving} onClick={() => void signOut()}>
+                  {t("connection.signOut")}
+                </button>
+              </div>
+            </>
+          )}
+        </Dialog>
+      )}
     </Dialog>
   );
 }

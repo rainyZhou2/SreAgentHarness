@@ -4,8 +4,9 @@ import { useMemo, useState } from "react";
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
 import type { ToolInfo } from "../../bridge/types";
+import { useToolCatalog } from "../../hooks/useToolCatalog";
 import { Dialog } from "../../components/ui/Dialog";
-import { ErrorMessage } from "../../components/ui/ErrorState";
+import { ErrorMessage, ErrorState } from "../../components/ui/ErrorState";
 import { Icon } from "../../components/ui/Icon";
 import { StatePanel } from "../../components/ui/StatePanel";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -22,15 +23,6 @@ interface SkillInfo {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function parseTools(raw: unknown): ToolInfo[] {
-  if (!isRecord(raw) || !Array.isArray(raw.tools)) {
-    return [];
-  }
-  return raw.tools.filter(
-    (item): item is ToolInfo => isRecord(item) && typeof item.name === "string" && item.name !== "",
-  );
 }
 
 function parseSkills(raw: unknown): SkillInfo[] {
@@ -68,24 +60,20 @@ function riskChipClass(risk?: string): string {
 
 export function SkillsToolsDialog() {
   const { t } = useI18n();
-  const { scope, whoami } = useConnection();
+  const { scope, whoami, offline } = useConnection();
   const close = useUiStore((state) => state.closeTools);
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<"tools" | "skills">("tools");
   const [search, setSearch] = useState("");
   const [error, setError] = useState<DesktopError | null>(null);
   const admin = whoami?.roles?.includes("admin") ?? false;
-  const tools = useQuery({
-    queryKey: qk.tools(scope),
-    queryFn: () => bridge.tools(),
-    staleTime: 15_000,
-  });
+  const tools = useToolCatalog(scope);
   const extensions = useQuery({
     queryKey: qk.extensions(scope),
     queryFn: () => bridge.extensions(),
     staleTime: 15_000,
   });
-  const toolList = useMemo(() => parseTools(tools.data), [tools.data]);
+  const toolList = tools.data?.tools ?? [];
   const skillList = useMemo(() => parseSkills(extensions.data), [extensions.data]);
   const needle = search.trim().toLowerCase();
   const filteredTools = toolList.filter(
@@ -109,11 +97,11 @@ export function SkillsToolsDialog() {
     },
     onError: (cause) => setError(toDesktopError(cause)),
   });
-  const loading = tools.isPending || extensions.isPending;
+  const current = tab === "tools" ? tools : extensions;
   const total = tab === "tools" ? filteredTools.length : filteredSkills.length;
 
   return (
-    <Dialog title={t("tools.title")} onClose={close} wide className="dialog--tools">
+    <Dialog icon="sparkles" title={t("tools.title")} onClose={close} wide className="dialog--tools">
       <div className="tools-toolbar">
         <p className="note">{t("tools.hint")}</p>
         <div className="tools-controls">
@@ -161,7 +149,9 @@ export function SkillsToolsDialog() {
       </div>
 
       {error ? <ErrorMessage error={error} /> : null}
-      {loading ? (
+      {current.isError ? (
+        <ErrorState compact error={toDesktopError(current.error)} onRetry={() => void current.refetch()} />
+      ) : current.isPending ? (
         <StatePanel tone="loading" title={t("common.loading")} compact />
       ) : total === 0 ? (
         <div className="tools-empty">
@@ -170,8 +160,9 @@ export function SkillsToolsDialog() {
       ) : (
         <div className="tools-list">
           {(tab === "tools" ? filteredTools : filteredSkills).map((item) => {
-            const tool = "risk" in item ? item : undefined;
-            const enabled = item.enabled !== false;
+            const tool: ToolInfo | undefined = tab === "tools" ? item : undefined;
+            const restricted = tool?.allowed_by_profile === false;
+            const enabled = item.enabled;
             return (
               <div className="tools-row" key={item.name} data-enabled={enabled}>
                 <span className="tools-row__icon" aria-hidden="true">
@@ -186,12 +177,18 @@ export function SkillsToolsDialog() {
                 {tool?.risk ? (
                   <span className={riskChipClass(tool.risk)}>{tool.risk}</span>
                 ) : null}
-                {tab === "tools" ? (
+                {restricted ? (
+                  <span className="tools-state" data-on="false">
+                    <Icon name="lock" size={13} /> {t("permissions.restricted")}
+                  </span>
+                ) : tab === "tools" ? (
                   <button
                     type="button"
                     className="tools-toggle"
                     data-on={enabled}
-                    disabled={!admin || toggle.isPending}
+                    aria-pressed={enabled}
+                    aria-label={item.name + " · " + (enabled ? t("tools.enabled") : t("tools.disabled"))}
+                    disabled={offline || !admin || toggle.isPending}
                     onClick={() => toggle.mutate({ name: item.name, enabled: !enabled })}
                     title={admin ? undefined : t("tools.adminOnly")}
                   >

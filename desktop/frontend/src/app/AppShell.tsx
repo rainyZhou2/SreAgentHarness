@@ -1,11 +1,13 @@
 import { useEffect } from "react";
 
+import { useI18n } from "../i18n/I18nProvider";
 import { Icon } from "../components/ui/Icon";
 import { useUiStore } from "../state/uiStore";
 import { ApprovalInbox } from "../features/approvals/ApprovalInbox";
 import { WorksInbox } from "../features/works/WorksInbox";
 import { Composer } from "../features/composer/Composer";
 import { ConversationHeader } from "../features/conversation/ConversationHeader";
+import { HomeView } from "../features/conversation/HomeView";
 import { ConversationViewport } from "../features/conversation/ConversationViewport";
 import { ContextDrawer } from "../features/drawer/ContextDrawer";
 import { SessionSidebar } from "../features/sessions/SessionSidebar";
@@ -16,9 +18,11 @@ import { MemoryDialog } from "../features/memory/MemoryDialog";
 import "./AppShell.css";
 
 export function AppShell() {
+  const { t } = useI18n();
+  const home = useUiStore((state) => state.currentSessionId === null);
   const drawer = useUiStore((state) => state.drawer);
   const workspaceView = useUiStore((state) => state.workspaceView);
-  const settingsOpen = useUiStore((state) => state.settingsOpen);
+  const settingsSection = useUiStore((state) => state.settingsSection);
   const approvalsOpen = useUiStore((state) => state.approvalsOpen);
   const worksOpen = useUiStore((state) => state.worksOpen);
   const toolsOpen = useUiStore((state) => state.toolsOpen);
@@ -40,6 +44,7 @@ export function AppShell() {
       if (event.key.toLowerCase() !== "k" || !(event.metaKey || event.ctrlKey)) {
         return;
       }
+      if (document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
       setCurrentSession(null);
       window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
@@ -56,14 +61,20 @@ export function AppShell() {
         {workspaceView === "trace" ? (
           <TraceView />
         ) : (
-          <>
-            <ConversationViewport />
+          <div className="session-view" data-home={home}>
+            {home ? (
+              <div className="conversation-viewport">
+                <HomeView />
+              </div>
+            ) : (
+              <ConversationViewport />
+            )}
             <Composer />
-          </>
+          </div>
         )}
       </main>
       <ContextDrawer />
-      {settingsOpen ? <SettingsDialog /> : null}
+      {settingsSection ? <SettingsDialog initialSection={settingsSection} /> : null}
       {worksOpen ? <WorksInbox /> : null}
       {approvalsOpen ? <ApprovalInbox /> : null}
       {toolsOpen ? <SkillsToolsDialog /> : null}
@@ -71,7 +82,7 @@ export function AppShell() {
       {notice ? (
         <div className="app-notice" role="status">
           <span>{notice}</span>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={clearNotice}>
+          <button type="button" className="btn btn-ghost btn-sm" aria-label={t("common.close")} onClick={clearNotice}>
             <Icon name="close" />
           </button>
         </div>

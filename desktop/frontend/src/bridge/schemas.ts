@@ -13,6 +13,7 @@ import type {
   RoleBinding,
   SessionSummary,
   Settings,
+  ToolInfo,
   TurnView,
   Whoami,
   WorkAction,
@@ -53,12 +54,45 @@ const settingsSchema = z
 
 const whoamiSchema = z
   .object({
+    supports_tool_approval_mode: z.boolean().optional(),
     tenant: z.string().optional(),
     subject: z.string().optional(),
     roles: z.array(z.string()).optional(),
+    scope: z.object({
+      resources: z.array(z.string()).optional(),
+      max_risk: z.string().optional(),
+      event_sources: z.array(z.string()).optional(),
+      event_types: z.array(z.string()).optional(),
+    }).optional(),
     method: z.string().optional(),
   })
   .passthrough();
+
+const toolCatalogSchema = z.object({
+  profile: z.string().optional(),
+  tools: z.array(z.object({
+    name: z.string().min(1),
+    description: z.string().optional(),
+    risk: z.string().optional(),
+    enabled: z.boolean(),
+    allowed_by_profile: z.boolean().optional(),
+  })),
+});
+
+export function parseToolCatalog(raw: unknown): { profile?: string; tools: ToolInfo[] } {
+  const result = toolCatalogSchema.safeParse(raw);
+  if (!result.success) {
+    throw new DataContractError(`tool catalog: ${firstIssue(result.error)}`);
+  }
+  const { profile, tools } = result.data;
+  return {
+    profile,
+    tools: tools.map((tool) => ({
+      ...tool,
+      enabled: tool.enabled && tool.allowed_by_profile !== false,
+    })),
+  };
+}
 
 const sessionSchema = z
   .object({

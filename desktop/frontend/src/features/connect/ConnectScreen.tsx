@@ -10,12 +10,14 @@ import { ErrorMessage } from "../../components/ui/ErrorState";
 import "./ConnectScreen.css";
 
 export type ConnectMode = "local" | "remote";
+export const remoteConnectionKey = ["connect", "remote"] as const;
 
 interface ConnectScreenProps {
   settings: Settings | null;
   initialError: DesktopError | null;
   initialMode: ConnectMode;
   onRetryBoot: () => void;
+  remoteOnly?: boolean;
 }
 
 export function ConnectScreen({
@@ -23,10 +25,11 @@ export function ConnectScreen({
   initialError,
   initialMode,
   onRetryBoot,
+  remoteOnly = false,
 }: ConnectScreenProps) {
   const { t } = useI18n();
   const [mode, setMode] = useState<ConnectMode>(initialMode);
-  const [serverURL, setServerURL] = useState(settings?.server_url ?? "");
+  const [serverURL, setServerURL] = useState(settings?.mode === "local" ? "" : settings?.server_url ?? "");
   const [authMode, setAuthMode] = useState<"bearer" | "dev" | "oidc">(
     settings?.oidc ? "oidc" : settings?.creds.mode === "dev" ? "dev" : "bearer",
   );
@@ -44,11 +47,13 @@ export function ConnectScreen({
   });
 
   const remoteMutation = useMutation({
+    mutationKey: remoteConnectionKey,
     mutationFn: (next: Settings) => bridge.connect(next),
     onSuccess: onRetryBoot,
   });
 
   const oidcMutation = useMutation({
+    mutationKey: remoteConnectionKey,
     mutationFn: (input: { url: string; issuer: string; clientID: string }) =>
       bridge.connectOIDC(input.url, input.issuer, input.clientID),
     onSuccess: onRetryBoot,
@@ -102,38 +107,42 @@ export function ConnectScreen({
   const busy = localMutation.isPending || remoteMutation.isPending || oidcMutation.isPending;
 
   return (
-    <div className="connect-screen">
+    <div className={remoteOnly ? "connect-inline" : "connect-screen"}>
       <div className="connect-card">
-        <header className="connect-header">
-          <img className="connect-logo" src={logo} alt="" />
-          <div>
-            <h1>{t("connection.signInTitle")}</h1>
-            <p>{t("connection.signInSubtitle")}</p>
-          </div>
-        </header>
+        {!remoteOnly && (
+          <>
+            <header className="connect-header">
+              <img className="connect-logo" src={logo} alt="" />
+              <div>
+                <h1>{t("connection.signInTitle")}</h1>
+                <p>{t("connection.signInSubtitle")}</p>
+              </div>
+            </header>
 
-        <div className="connect-tabs" role="tablist" aria-label={t("connection.mode")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "local"}
-            className="connect-tab"
-            onClick={() => setMode("local")}
-            disabled={busy}
-          >
-            {t("connection.local")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === "remote"}
-            className="connect-tab"
-            onClick={() => setMode("remote")}
-            disabled={busy}
-          >
-            {t("connection.remote")}
-          </button>
-        </div>
+            <div className="connect-tabs" role="tablist" aria-label={t("connection.mode")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "local"}
+                className="connect-tab"
+                onClick={() => setMode("local")}
+                disabled={busy}
+              >
+                {t("connection.local")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "remote"}
+                className="connect-tab"
+                onClick={() => setMode("remote")}
+                disabled={busy}
+              >
+                {t("connection.remote")}
+              </button>
+            </div>
+          </>
+        )}
 
         {mode === "local" ? (
           <section className="connect-panel" aria-label={t("connection.local")}>
@@ -152,7 +161,7 @@ export function ConnectScreen({
           </section>
         ) : (
           <form className="connect-panel" onSubmit={submitRemote} aria-label={t("connection.remote")}>
-            <p className="connect-hint">{t("connection.remoteHint")}</p>
+            <p className="connect-hint">{t(remoteOnly ? "connection.changeHint" : "connection.remoteHint")}</p>
             <label className="field">
               <span className="field-label">{t("connection.serverUrl")}</span>
               <input
