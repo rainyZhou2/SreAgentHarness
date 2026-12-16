@@ -199,11 +199,14 @@ func (RuleBased) Decide(_ context.Context, in ReasoningInput) (domain.Decision, 
 	d := domain.Decision{SchemaVersion: 1, ContextSnapshotID: in.ContextSnapshotID}
 
 	var metrics map[string]any
+	var metricsBlocked bool
 	restarted, restartBlocked := false, false
 	for _, o := range in.Observations {
 		switch {
 		case o.Tool == "demo.metrics" && o.Outcome == "ok":
 			_ = json.Unmarshal(o.Content, &metrics)
+		case o.Tool == "demo.metrics" && o.Outcome == "blocked":
+			metricsBlocked = true
 		case o.Tool == "demo.restart" && o.Outcome == "ok":
 			restarted = true
 		case o.Tool == "demo.restart":
@@ -217,6 +220,12 @@ func (RuleBased) Decide(_ context.Context, in ReasoningInput) (domain.Decision, 
 	}
 
 	if metrics == nil {
+		if metricsBlocked {
+			d.Kind = domain.DecisionFinal
+			d.ReasonSummary = "The metrics query was blocked."
+			d.Answer = "The metrics query did not run. There is no result to diagnose."
+			return d, nil
+		}
 		if !hasTool(in.Tools, "demo.metrics") {
 			d.Kind = domain.DecisionFinal
 			d.ReasonSummary = "No metrics tool is visible to this flow node."

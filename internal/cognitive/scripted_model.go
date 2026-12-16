@@ -41,10 +41,7 @@ func ParseRequest(req gw.Request) ReasoningInput {
 					body = inner
 				}
 				o := domain.Observation{StepSeq: seq, Tool: g[2], Outcome: g[3], TrustTag: g[4]}
-				if note, ok := cutNote(body); ok {
-					o.Note = note
-					body = strings.TrimSpace(body[:strings.LastIndex(body, "\nnote: ")])
-				}
+				body, o.Note = splitObservationNote(body)
 				if json.Valid([]byte(body)) {
 					o.Content = json.RawMessage(body)
 				}
@@ -69,15 +66,15 @@ func ParseRequest(req gw.Request) ReasoningInput {
 	return in
 }
 
-func cutNote(body string) (string, bool) {
-	i := strings.LastIndex(body, "\nnote: ")
-	if i < 0 {
-		if strings.HasPrefix(body, "note: ") {
-			return strings.TrimPrefix(body, "note: "), true
-		}
-		return "", false
+func splitObservationNote(body string) (string, string) {
+	if note, ok := strings.CutPrefix(body, "note: "); ok {
+		return "", note
 	}
-	return body[i+len("\nnote: "):], true
+	const marker = "\nnote: "
+	if i := strings.LastIndex(body, marker); i >= 0 {
+		return strings.TrimSpace(body[:i]), body[i+len(marker):]
+	}
+	return body, ""
 }
 
 // ScriptedModel adapts a Strategy into a scripted gateway provider: the
