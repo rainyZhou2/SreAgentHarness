@@ -1,6 +1,11 @@
 import type { ReactNode, SVGProps } from "react";
 
 export type IconName =
+  | "layout"
+  | "chat"
+  | "branch"
+  | "sun"
+  | "moon"
   | "plus"
   | "check-circle"
   | "pulse"
@@ -13,6 +18,12 @@ export type IconName =
   | "chevron-left"
   | "chevron-right"
   | "shield"
+  | "shield-check"
+  | "shield-question"
+  | "unlock"
+  | "shield-alert"
+  | "eye"
+  | "refresh"
   | "cpu"
   | "arrow-up"
   | "pencil"
@@ -32,6 +43,42 @@ export type IconName =
   | "lock";
 
 const paths: Record<IconName, ReactNode> = {
+  "shield-question": (
+    <>
+      <path d="M12 2.5 20 6v5c0 5.1-3.4 8.4-8 10.5C7.4 19.4 4 16.1 4 11V6z" />
+      <path d="M9.8 9a2.25 2.25 0 1 1 3.4 2c-.9.55-1.2.85-1.2 1.7m0 3v.1" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="4" y="10" width="16" height="11" rx="2.5" />
+      <path d="M8 10V7a4 4 0 0 1 7.9-1M12 14.5v2" />
+    </>
+  ),
+  "shield-check": (
+    <>
+      <path d="M12 2.5 20 6v5c0 5.1-3.4 8.4-8 10.5C7.4 19.4 4 16.1 4 11V6z" />
+      <path d="m8.6 11.5 2.2 2.2 4.7-4.8" />
+    </>
+  ),
+  "shield-alert": (
+    <>
+      <path d="M12 2.5 20 6v5c0 5.1-3.4 8.4-8 10.5C7.4 19.4 4 16.1 4 11V6z" />
+      <path d="M12 7.5V12m0 3.4v.1" />
+    </>
+  ),
+  eye: (
+    <>
+      <path d="M2 12c2.4-4.4 5.7-7 10-7s7.6 2.6 10 7c-2.4 4.4-5.7 7-10 7S4.4 16.4 2 12Z" />
+      <circle cx="12" cy="12" r="3" />
+    </>
+  ),
+  refresh: <path d="M20.5 4.5v5h-5m5-.5a9 9 0 0 0-16.9-.3M3.5 19.5v-5h5m-5 .5a9 9 0 0 0 16.9.3" />,
+  layout: <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z" />,
+  chat: <path d="M6 4h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H9l-6 3V7a3 3 0 0 1 3-3Z" />,
+  branch: <><circle cx="6" cy="6" r="2.5" /><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="6" r="2.5" /><path d="M6 9v6M18 9c0 6-7 3-10 7" /></>,
+  sun: <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5M17.5 17.5 19 19M5 19l1.5-1.5M17.5 6.5 19 5" /></>,
+  moon: <path d="M20.8 13.2A9 9 0 0 1 10.8 3.1 9 9 0 1 0 20.8 13.2Z" />,
   plus: <path d="M12 5v14M5 12h14" />,
   "check-circle": (
     <>
