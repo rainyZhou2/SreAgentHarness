@@ -1,30 +1,26 @@
-# SRE Harness desktop frontend (WP0–WP1)
+# SRE Harness desktop workspace
 
-React + TypeScript frontend for the desktop client, built as the WP0 vertical
-slice plus WP1 session management and approval inbox described in [`docs/AGENT_FIRST_DESKTOP_DESIGN.md`](../../docs/AGENT_FIRST_DESKTOP_DESIGN.md)
-(§2 information architecture, §3 architecture, §4.1 projections, §6 frontend
-engineering).
-
-The production build goes to `dist-next/`; the legacy `dist/` bundle is owned by
-the previous UI and is never written by these scripts.
+The default `desktop/build.sh` build runs npm CI and Vite, then embeds
+`dist-next/` with the Go `nextui` tag. The same binary can serve the classic
+`dist/` assets when started with `DESKTOP_UI=legacy`.
 
 ## Visual language
 
-The React shell keeps the existing desktop client language: monochrome surfaces,
-one blue accent, 7/10/12 px control/panel/shell radii, the same 24 px outline icon
-set and the logo mark. The sidebar, composer and overlays use the same translucent
-glass material over an ambient canvas; reading surfaces stay opaque.
+Light and dark themes share semantic colors, spacing and typography in
+`src/styles/tokens.css`. The workspace adapts to the available column width
+when the sidebar or detail drawer changes. The header shows connection status
+and theme controls. The home composer and four templates share one draft.
 
 ## Commands
 
 ```bash
-npm install
+npm ci
 npm run typecheck   # tsc --noEmit
 npm test            # Vitest + Testing Library
 npm run build       # typecheck + Vite production build -> dist-next/
 ```
 
-The package manager is npm. Node 20+ and npm 10+ are expected.
+The package manager is npm. Node 22 and npm 10+ are expected.
 
 ## Structure
 
@@ -43,7 +39,10 @@ src/
 │   ├── sessions/     Sidebar: server-side search/filter, rename/archive/delete/export
 │   ├── approvals/    Global approval inbox with server-authoritative decisions
 │   ├── works/        Works inbox, goal/stage view and safe command controls
-│   └── settings/     Language, theme and connection details
+│   ├── trace/        Run timeline and tool details
+│   ├── tools/        Skills, tools and enablement
+│   ├── memory/       Personal memory
+│   └── settings/     Account, language, theme, models, network and governance
 ├── hooks/            Query/event/watch hooks, theme, focus trap, connection health
 ├── i18n/             en/zh dictionaries and provider (system default + switch)
 ├── lib/              Query keys/client, formatting, status mappings, version checks
@@ -73,14 +72,23 @@ missing required fields to per-block error cards.
   the fallback when the stream is unavailable.
 - **Composer**: the goal bar above the input shows the current session title,
   latest-run status and jump-to-latest/rename/delete actions. The input card has
-  a `+` menu (skills/tools, context), a server-role chip, a read-only current
-  model chip, a circular send button and a metrics line (turns, tool steps,
+  a `+` menu (skills/tools, context), a tool approval menu, a model
+  selector, a send button and a metrics line (turns, tool steps,
   tokens and tokens/s when the latest run exposes them). `/` opens a skills/tools
   menu; picking a skill inserts `/name`, picking a tool inserts `use name {}`. The
-  permission chip opens the effective role/tool-profile summary; the model chip
-  opens the current model and tenant model routing.
+  tool switches, account permission details and slash picker share the same
+  scoped tool catalog. The model chip opens
+  the model catalog and links directly to model settings.
   A context panel pins environment, comma-separated services and a local time
   window; the turn is sent through `SendTurn` with those fields.
+- **Tool approvals**: `GET /api/whoami` advertises `supports_tool_approval_mode`.
+  When available, `SendTurn` sends `tool_approval_mode` alongside the text on
+  `POST /api/sessions/{session_id}/turns`. The server pins it to the turn,
+  including queued work and flow children. `ask` reviews every tool call,
+  `auto` adds review for writes, web tools, sandbox execution, T4 tools and
+  external connectors, and `full` adds no further review. Server and profile
+  rules always apply. Omitting the field preserves the legacy behavior.
+  Upgrade workers before advertising this capability on remote API servers.
 - **Sessions**: server-side `SearchSessions` (active/archived + title query); row
   actions rename, archive/unarchive, delete and Markdown export; the open session
   closes when it is archived or deleted.
@@ -126,16 +134,16 @@ only imported by tests, so no fixtures reach the production bundle.
 - `SessionMenu.test.tsx`: rename goes through the bridge with the new title.
 - `WorksInbox.test.tsx`: a safe Work command sends the Work version and command
   type through the bridge.
+- `Workspace.test.tsx` covers draft preservation, theme switching, collapsed navigation,
+  tool details, session activity, remote sign-in and modal focus restoration.
 - `Composer.test.tsx`: slash insertion and the pinned context payload.
 - `GovernanceDialog.test.tsx`: audit, role and revocation tables render parsed
   server records.
 
-## Known limitations (WP0–WP1)
+## Known limitations
 
-- No skills/memory, model or tool settings pages yet; those are WP2+ and the
-  shell is ready for them. Works and the approval inbox are implemented.
-- The model and permission chips expose server truth; changing tenant model
-  routing or policy remains an admin action in Settings/Web.
+- Use the classic interface for MCP registration, HTTP tool and skill editing,
+  plugin inventory, the gallery and the graph.
 - Metrics come from the latest run projection; cache-hit percentage is not
   exposed yet, and old sessions without a run show an idle goal bar.
 - OIDC tenant switching and multi-environment profiles are not implemented yet;
