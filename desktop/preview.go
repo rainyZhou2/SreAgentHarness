@@ -35,7 +35,7 @@ const previewShim = `"use strict";
 })();
 `
 
-func servePreview(addr string, app *App) error {
+func servePreview(addr string, app *App, dist fs.FS) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
 		return fmt.Errorf("preview address must be loopback (got %q)", addr)
@@ -55,7 +55,6 @@ func servePreview(addr string, app *App) error {
 	}
 	app.startup(context.Background())
 
-	dist, _ := fs.Sub(frontendAssets, frontendRoot)
 	files := http.FileServer(http.FS(dist))
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {

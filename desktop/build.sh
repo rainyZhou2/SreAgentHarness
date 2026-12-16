@@ -21,15 +21,13 @@ cd "$(dirname "$0")"
 out=build/bin
 mkdir -p "$out"
 tags="desktop,production"
-ui="${DESKTOP_UI:-legacy}"
+ui="${DESKTOP_UI:-next}"
 if [[ "$ui" == "next" ]]; then
-  if [[ -f frontend/package-lock.json ]]; then
-    (cd frontend && npm ci --no-audit --no-fund)
-  else
-    (cd frontend && npm install --no-audit --no-fund)
-  fi
-  (cd frontend && npm run build)
+  (cd frontend && npm ci --no-audit --no-fund && npm run build)
   tags="$tags,nextui"
+elif [[ "$ui" != "legacy" ]]; then
+  echo "DESKTOP_UI must be next or legacy" >&2
+  exit 1
 fi
 # DESKTOP_VERSION (set by the release workflow from the tag) overrides the
 # version in settings.go; it is shown in Settings > About and the app bundle.
