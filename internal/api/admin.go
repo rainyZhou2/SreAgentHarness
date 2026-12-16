@@ -16,7 +16,10 @@ func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
 		return
 	}
-	writeJSON(w, http.StatusOK, p)
+	writeJSON(w, http.StatusOK, struct {
+		auth.Principal
+		SupportsToolApprovalMode bool `json:"supports_tool_approval_mode"`
+	}{p, true})
 }
 
 type roleBody struct {

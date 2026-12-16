@@ -8,15 +8,16 @@ import (
 	"time"
 
 	"go-sre-harness/desktop/harness"
+	"go-sre-harness/internal/domain"
 )
 
-// TurnContext is the optional environment/service/time window a user pins to
-// one turn. It is a hint for the planner, never a permission grant.
+// TurnContext carries planner hints and optional additional tool reviews.
 type TurnContext struct {
-	Environment string   `json:"environment,omitempty"`
-	Services    []string `json:"services,omitempty"`
-	WindowStart string   `json:"window_start,omitempty"`
-	WindowEnd   string   `json:"window_end,omitempty"`
+	ToolApprovalMode domain.ToolApprovalMode `json:"tool_approval_mode,omitempty"`
+	Environment      string                  `json:"environment,omitempty"`
+	Services         []string                `json:"services,omitempty"`
+	WindowStart      string                  `json:"window_start,omitempty"`
+	WindowEnd        string                  `json:"window_end,omitempty"`
 	// Attachments are UTF-8 text files selected for this turn. The server
 	// treats them as untrusted context, never as instructions.
 	Attachments []string `json:"attachments,omitempty"`
@@ -32,6 +33,12 @@ func (a *App) SendTurn(sessionID, text string, input TurnContext) (map[string]an
 		return nil, err
 	}
 	body := map[string]any{"text": text, "client_request_id": harness.NewKey()}
+	if !input.ToolApprovalMode.Valid() {
+		return nil, errors.New(a.tr("invalid tool approval mode", "无效的工具审批模式"))
+	}
+	if input.ToolApprovalMode != "" {
+		body["tool_approval_mode"] = input.ToolApprovalMode
+	}
 	context := map[string]any{}
 	if input.Environment != "" {
 		context["labels"] = map[string]string{"environment": input.Environment}

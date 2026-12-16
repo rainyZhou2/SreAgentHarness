@@ -68,16 +68,22 @@ func (s *Server) prepareCommand(r *http.Request, id identity, req *domain.Comman
 			return http.StatusServiceUnavailable, "artifact store unavailable"
 		}
 		in := &domain.CommandInternal{InputRef: ref, InputHash: hash}
+		run, err := s.Store.GetRun(r.Context(), id.tenant, r.PathValue("run_id"))
+		if err != nil {
+			return http.StatusNotFound, "run not found"
+		}
+		var goal goalDoc
+		raw, err := s.Artifacts.Get(r.Context(), id.tenant, run.GoalRef)
+		if err != nil || json.Unmarshal(raw, &goal) != nil {
+			return http.StatusServiceUnavailable, "cannot read the run's tool approval mode"
+		}
 		rules := profile.Unrestricted()
 		if s.Rules != nil {
-			run, err := s.Store.GetRun(r.Context(), id.tenant, r.PathValue("run_id"))
-			if err != nil {
-				return http.StatusNotFound, "run not found"
-			}
 			if rules, err = s.Rules(r.Context(), id.tenant, run.ProfileID, run.ProfileVersion); err != nil {
 				return http.StatusServiceUnavailable, "cannot load the run profile"
 			}
 		}
+		rules = rules.WithToolApproval(goal.Context)
 		var reg *tools.Descriptor
 		if t, ok := s.Tools.LookupFor(id.tenant, call.Name); ok {
 			d := t.Descriptor()
