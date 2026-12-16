@@ -25,11 +25,12 @@ import (
 type Rules struct {
 	Ref string // profile@version, for messages
 
-	restricted    bool     // false: the spec has no "tools" field (legacy: every registered tool)
-	tools         []string // exact names or "prefix.*" / "*"
-	riskOverrides map[string]domain.RiskClass
-	minApprovals  map[string]int // tool name or risk class → minimum approvals
-	policyVersion string
+	restricted       bool     // false: the spec has no "tools" field (legacy: every registered tool)
+	tools            []string // exact names or "prefix.*" / "*"
+	riskOverrides    map[string]domain.RiskClass
+	minApprovals     map[string]int // tool name or risk class → minimum approvals
+	policyVersion    string
+	toolApprovalMode domain.ToolApprovalMode
 
 	MaxSteps      int
 	CompactEvery  int
@@ -172,6 +173,29 @@ func (r Rules) Visible(ds []tools.Descriptor) []tools.Descriptor {
 	return out
 }
 
+// WithToolApproval returns a per-run copy. Cached profile rules are shared by
+// concurrent turns and must never inherit a previous turn's preference.
+func (r Rules) WithToolApproval(gc *domain.GoalContext) Rules {
+	if gc != nil {
+		r.toolApprovalMode = gc.ToolApprovalMode
+	}
+	return r
+}
+
+// RequiresToolReview uses registry metadata only. Even read-only tools can
+// send data outside the workspace or execute untrusted code.
+func (r Rules) RequiresToolReview(d tools.Descriptor) bool {
+	switch r.toolApprovalMode {
+	case "", domain.ToolApprovalFull:
+		return false
+	case domain.ToolApprovalAuto:
+		return d.Risk != domain.RiskR0 || d.Trust == "T4" || (d.Source != "" && d.Source != "native") ||
+			d.Name == domain.SandboxExecToolName || strings.HasPrefix(d.Name, "web.")
+	default:
+		return true
+	}
+}
+
 // Call identifies a tool intent for DecideCall.
 type Call struct {
 	TenantID string
@@ -216,6 +240,10 @@ func (r Rules) DecideCall(ctx context.Context, g policy.Gate, c Call, desc *tool
 		pd.RequiredApprovals = need
 		pd.Verdict = policy.RequireApproval
 		pd.Reason = strings.TrimSpace(pd.Reason + fmt.Sprintf("; profile %s requires %d approval(s)", r.Ref, need))
+	}
+	if pd.Verdict == policy.Allow && r.RequiresToolReview(eff) {
+		pd.Verdict, pd.RequiredApprovals = policy.RequireApproval, max(1, pd.RequiredApprovals)
+		pd.Reason = fmt.Sprintf("turn approval mode %q requires review", r.toolApprovalMode)
 	}
 	return pd, &eff
 }

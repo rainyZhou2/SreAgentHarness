@@ -216,7 +216,7 @@ func (w *Worker) executeFlow(ctx context.Context, lease domain.Lease) (domain.St
 		return domain.StepSuccess{Flow: commit, Wait: domain.WaitChildren, Events: planEvents}, nil
 
 	case flow.ActionAgent, flow.ActionTool, flow.ActionSubflow, flow.ActionParallel:
-		children, err := w.flowChildren(ctx, lease, flowKey, g.Goal, action.Children)
+		children, err := w.flowChildren(ctx, lease, flowKey, g, action.Children)
 		if err != nil {
 			return domain.StepSuccess{}, err
 		}
@@ -329,7 +329,7 @@ func (w *Worker) flowOutput(ctx context.Context, tenantID, ref string) (any, err
 	return r.Answer, nil
 }
 
-func (w *Worker) flowChildren(ctx context.Context, lease domain.Lease, flowKey, parentGoal string, children []flow.ChildSpec) ([]domain.ChildRunSpec, error) {
+func (w *Worker) flowChildren(ctx context.Context, lease domain.Lease, flowKey string, parent goalDoc, children []flow.ChildSpec) ([]domain.ChildRunSpec, error) {
 	out := make([]domain.ChildRunSpec, 0, len(children))
 	for _, c := range children {
 		attempt := c.Attempt
@@ -339,7 +339,10 @@ func (w *Worker) flowChildren(ctx context.Context, lease domain.Lease, flowKey, 
 		fg := &flowNodeGoal{ID: c.NodeID, Type: string(c.Type), Role: c.Role, Prompt: c.Prompt,
 			Tools: c.Tools, ModelAlias: c.ModelAlias, MaxSteps: c.MaxSteps, Tool: c.Tool, Args: c.Args,
 			Input: c.Input, Subflow: c.Flow}
-		goal := goalDoc{Goal: flowNodeGoalText(parentGoal, c), Inputs: c.Input, Flow: fg}
+		goal := goalDoc{Goal: flowNodeGoalText(parent.Goal, c), Inputs: c.Input, Flow: fg}
+		if gc := parent.Context; gc != nil && gc.ToolApprovalMode != "" {
+			goal.Context = &domain.GoalContext{ReceivedAt: gc.ReceivedAt, ToolApprovalMode: gc.ToolApprovalMode}
+		}
 		ref, hash, err := w.put(ctx, lease.TenantID, "flow-node", goal)
 		if err != nil {
 			return nil, err

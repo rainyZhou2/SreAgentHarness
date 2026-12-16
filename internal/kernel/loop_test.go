@@ -90,15 +90,15 @@ type loopEnv struct {
 
 func newLoopEnvWith(t *testing.T, cfg kernel.Config, agent cognitive.Strategy, ts []tools.Tool, loader bool) *loopEnv {
 	t.Helper()
-	return newLoopEnvFull(t, cfg, agent, "", nil, loader, ts...)
+	return newLoopEnvFull(t, cfg, agent, "", nil, loader, nil, ts...)
 }
 
 func newLoopEnv(t *testing.T, cfg kernel.Config, agent cognitive.Strategy, profileJSON string, usage *domain.RunUsage, ts ...tools.Tool) *loopEnv {
 	t.Helper()
-	return newLoopEnvFull(t, cfg, agent, profileJSON, usage, false, ts...)
+	return newLoopEnvFull(t, cfg, agent, profileJSON, usage, false, nil, ts...)
 }
 
-func newLoopEnvFull(t *testing.T, cfg kernel.Config, agent cognitive.Strategy, profileJSON string, usage *domain.RunUsage, loader bool, ts ...tools.Tool) *loopEnv {
+func newLoopEnvFull(t *testing.T, cfg kernel.Config, agent cognitive.Strategy, profileJSON string, usage *domain.RunUsage, loader bool, gc *domain.GoalContext, ts ...tools.Tool) *loopEnv {
 	t.Helper()
 	ctx := context.Background()
 	st, err := localstore.Open(filepath.Join(t.TempDir(), "harness.db"))
@@ -126,7 +126,7 @@ func newLoopEnvFull(t *testing.T, cfg kernel.Config, agent cognitive.Strategy, p
 	if _, err := st.RegisterProfile(ctx, "t1", "p", 1, json.RawMessage(profileJSON)); err != nil {
 		t.Fatal(err)
 	}
-	goal, _ := json.Marshal(map[string]string{"goal": "checkout is slow"})
+	goal, _ := json.Marshal(map[string]any{"goal": "checkout is slow", "context": gc})
 	ref, hash, _ := arts.Put(ctx, "t1", "goal", goal)
 	run, _, err := st.CreateRun(ctx, domain.CreateRunRequest{TenantID: "t1", ProfileID: "p", ProfileVersion: 1,
 		GoalRef: ref, GoalHash: hash, IdempotencyKey: "r1", InitiatorType: "user",
