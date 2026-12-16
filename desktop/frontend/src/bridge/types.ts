@@ -44,6 +44,13 @@ export interface Settings {
 }
 
 export interface Whoami {
+  supports_tool_approval_mode?: boolean;
+  scope?: {
+    resources?: string[];
+    max_risk?: string;
+    event_sources?: string[];
+    event_types?: string[];
+  };
   tenant?: string;
   subject?: string;
   roles?: string[];
@@ -243,7 +250,7 @@ export interface ToolInfo {
   name: string;
   description?: string;
   risk?: string;
-  enabled?: boolean;
+  enabled: boolean;
   allowed_by_profile?: boolean;
 }
 
@@ -289,7 +296,10 @@ export interface PickedFile {
   text: string;
 }
 
+export type ToolApprovalMode = "ask" | "auto" | "full";
+
 export interface TurnContext {
+  tool_approval_mode?: ToolApprovalMode;
   environment: string;
   services: string[];
   window_start?: string;

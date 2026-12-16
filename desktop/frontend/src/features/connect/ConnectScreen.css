@@ -9,9 +9,9 @@
 .connect-card {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
-  width: min(490px, 100%);
-  padding: var(--space-6);
+  gap: var(--space-5);
+  width: min(510px, 100%);
+  padding: var(--space-7);
   border: 1px solid var(--glass-line);
   border-radius: var(--radius-shell);
   background: var(--glass-strong);
@@ -20,6 +20,14 @@
     var(--shadow-float);
   -webkit-backdrop-filter: var(--blur-lg);
   backdrop-filter: var(--blur-lg);
+}
+
+.connect-inline .connect-card {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .connect-header {

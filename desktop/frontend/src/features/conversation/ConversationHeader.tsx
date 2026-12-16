@@ -1,8 +1,6 @@
 import { Icon } from "../../components/ui/Icon";
-import { StatusBadge } from "../../components/ui/StatusBadge";
-import { useApprovalsQuery } from "../../hooks/useApprovalsQuery";
 import { useSessionsQuery } from "../../hooks/useSessionsQuery";
-import { useWorksQuery } from "../../hooks/useWorksQuery";
+import { applyTheme, useTheme } from "../../hooks/useTheme";
 import { useI18n } from "../../i18n/I18nProvider";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
@@ -10,91 +8,68 @@ import "./ConversationHeader.css";
 
 export function ConversationHeader() {
   const { t } = useI18n();
-  const { scope, mode, offline, whoami } = useConnection();
+  const { scope, mode, offline } = useConnection();
+  const { resolved } = useTheme();
+  const dark = resolved === "dark";
   const currentSessionId = useUiStore((state) => state.currentSessionId);
   const workspaceView = useUiStore((state) => state.workspaceView);
   const setWorkspaceView = useUiStore((state) => state.setWorkspaceView);
-  const openWorks = useUiStore((state) => state.openWorks);
-  const openApprovals = useUiStore((state) => state.openApprovals);
+  const setCurrentSession = useUiStore((state) => state.setCurrentSession);
   const sessions = useSessionsQuery(scope, true);
-  const works = useWorksQuery(scope, true, "active");
-  const approvals = useApprovalsQuery(scope, true);
-
   const current = sessions.data?.sessions.find((session) => session.id === currentSessionId);
-  const title = current?.title && current.title.trim() !== "" ? current.title : t("session.untitled");
-  const subject = whoami?.subject ?? "";
-  const roles = whoami?.roles?.length ? whoami.roles.join(", ") : "";
-  const account = mode === "remote" ? subject : "";
-  const worksCount = works.data?.items.length ?? 0;
-  const approvalsCount = approvals.data?.approvals.length ?? 0;
+  const title = currentSessionId ? current?.title?.trim() || t("session.untitled") : t("sidebar.newChat");
+  const switchLabel = t(dark ? "settings.themeLight" : "settings.themeDark");
 
   return (
     <header className="conversation-header">
-      <div className="conversation-header__row">
-        <div className="conversation-header__title">
-          <h1>{currentSessionId === null ? t("sidebar.newChat") : title}</h1>
-          {current?.active_turns ? (
-            <StatusBadge tone="info" label={t("session.active")} />
-          ) : null}
-        </div>
-
-        {currentSessionId !== null ? (
-          <nav className="conversation-tabs" role="tablist" aria-label={t("sidebar.conversations")}>
+      <div className="conversation-header__title">
+        {currentSessionId && (
+          <>
             <button
+              type="button"
+              className="conversation-header__home"
+              onClick={() => setCurrentSession(null)}
+              title={t("home.workspace")}
+            >
+              <Icon name="layout" />
+              <span>{t("home.workspace")}</span>
+            </button>
+            <Icon name="chevron-right" size={13} />
+          </>
+        )}
+        <strong title={title}>{title}</strong>
+      </div>
+      {currentSessionId && (
+        <nav className="conversation-tabs" role="tablist" aria-label={t("sidebar.conversations")}>
+          {(["conversation", "trace"] as const).map((tab) => (
+            <button
+              key={tab}
               type="button"
               role="tab"
-              aria-selected={workspaceView === "conversation"}
+              aria-selected={workspaceView === tab}
               className="conversation-tab"
-              onClick={() => setWorkspaceView("conversation")}
+              onClick={() => setWorkspaceView(tab)}
             >
-              {t("tabs.conversation")}
+              <Icon name={tab === "trace" ? "branch" : "chat"} size={14} />
+              {t(`tabs.${tab}`)}
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={workspaceView === "trace"}
-              className="conversation-tab"
-              onClick={() => setWorkspaceView("trace")}
-            >
-              {t("tabs.trace")}
-            </button>
-          </nav>
-        ) : null}
-
-        <div className="conversation-header__meta">
-          {worksCount > 0 ? (
-            <button
-              type="button"
-              className="header-ops-pill"
-              onClick={openWorks}
-              title={t("works.open")}
-            >
-              <Icon name="pulse" size={13} />
-              <span>{worksCount}</span>
-            </button>
-          ) : null}
-          {approvalsCount > 0 ? (
-            <button
-              type="button"
-              className="header-ops-pill header-ops-pill--alert"
-              onClick={openApprovals}
-              title={t("approvals.open")}
-            >
-              <Icon name="check-circle" size={13} />
-              <span>{approvalsCount}</span>
-            </button>
-          ) : null}
-          {account ? (
-            <span className="conversation-header__account" title={roles}>
-              {account}
-            </span>
-          ) : null}
-          <span className="chip">{mode === "remote" ? t("connection.remote") : t("connection.local")}</span>
-          <StatusBadge
-            tone={offline ? "warning" : "positive"}
-            label={offline ? t("connection.offline") : t("connection.connected")}
-          />
-        </div>
+          ))}
+        </nav>
+      )}
+      <div className="conversation-header__meta">
+        <span className="connection-status" data-offline={offline} role="status">
+          {offline ? t("connection.offline") : t("connection.connected")}
+          <span>{mode === "remote" ? t("connection.remote") : t("connection.local")}</span>
+        </span>
+        <button
+          className="btn btn-sm btn-ghost"
+          type="button"
+          aria-label={switchLabel}
+          title={switchLabel}
+          onClick={() => applyTheme(dark ? "light" : "dark")}
+        >
+          <Icon name={dark ? "sun" : "moon"} size={17} />
+        </button>
       </div>
     </header>
   );

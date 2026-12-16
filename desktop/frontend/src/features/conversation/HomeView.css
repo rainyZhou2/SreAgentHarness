@@ -183,7 +183,31 @@
   font-size: 12px;
 }
 
-@media (max-width: 720px) {
+@media (max-height: 760px) {
+  .home-view { gap: 14px; padding-block: 14px; }
+  .home-view__hero { gap: 10px; }
+  .home-view__logo { width: 42px; height: 42px; border-radius: 11px; }
+  .home-view__mark-wrap { border-radius: 15px; }
+  .home-view__intro h1 { font-size: 24px; }
+  .home-view__intro p { font-size: 13px; margin-top: 4px; max-width: none; }
+  .home-view__grid { gap: 9px; }
+  .home-card { gap: 6px; padding: 10px 12px; }
+  .home-card__icon { width: 24px; height: 24px; border-radius: 7px; }
+  .home-card__prompt { font-size: 12px; }
+}
+
+@media (max-height: 650px) {
+  .home-view { gap: 10px; padding-block: 10px; }
+  .home-view__hero {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 6px 12px;
+  }
+  .home-view__intro { grid-column: 1 / -1; }
+}
+
+@container (max-width: 600px) {
   .home-view {
     justify-content: flex-start;
     padding-top: var(--space-6);

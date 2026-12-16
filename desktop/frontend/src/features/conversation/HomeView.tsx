@@ -29,8 +29,12 @@ export function HomeView() {
   const approvalsCount = approvals.data?.approvals.length ?? 0;
 
   function prefill(prompt: string) {
-    setDraft("home", prompt);
-    window.setTimeout(() => document.getElementById("composer-input")?.focus(), 0);
+    const input = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+    if (!input || input.disabled) return;
+    const draft = useUiStore.getState().drafts.home ?? "";
+    const separator = draft && !draft.endsWith("\n") ? "\n" : "";
+    setDraft("home", draft + separator + prompt);
+    input.focus();
   }
 
   return (

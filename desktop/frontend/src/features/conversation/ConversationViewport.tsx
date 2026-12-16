@@ -14,14 +14,13 @@ import { useStreamStore } from "../../state/streamStore";
 import { useUiStore } from "../../state/uiStore";
 import { RunView } from "../agent-run/RunView";
 import { useConnection } from "../connect/ConnectionContext";
-import { HomeView } from "./HomeView";
 import "./ConversationViewport.css";
 
 function UserTurn({ turn }: { turn: TurnView }) {
   const { t } = useI18n();
   return (
     <article className="turn turn--user">
-      <header className="turn__role">{t("conversation.you")}</header>
+      <header className="visually-hidden">{t("conversation.you")}</header>
       <p className="turn__user-text">{turn.text}</p>
     </article>
   );
@@ -79,14 +78,6 @@ export function ConversationViewport() {
       useStreamStore.getState().setStreamError(latestRunId, "");
     }
     watch.reconnect();
-  }
-
-  if (currentSessionId === null) {
-    return (
-      <div className="conversation-viewport" ref={scrollRef}>
-        <HomeView />
-      </div>
-    );
   }
 
   const showStale = transcript.data !== undefined && transcript.isRefetchError;
@@ -166,7 +157,7 @@ export function ConversationViewport() {
             {turn.text ? <UserTurn turn={turn} /> : null}
             {turn.run_id ? (
               <article className="turn turn--assistant">
-                <header className="turn__role">{t("conversation.agent")}</header>
+                <header className="turn__role">{t("app.title")}</header>
                 <RunView
                   runId={turn.run_id}
                   scope={scope}

@@ -42,7 +42,6 @@ export function SessionSidebar() {
   const approvalsOpen = useUiStore((state) => state.approvalsOpen);
   const toolsOpen = useUiStore((state) => state.toolsOpen);
   const memoryOpen = useUiStore((state) => state.memoryOpen);
-  const settingsOpen = useUiStore((state) => state.settingsOpen);
   const showNotice = useUiStore((state) => state.showNotice);
   const deferredSearch = useDeferredValue(search);
   const sessionsQuery = useSessionsQuery(scope, true, { status, q: deferredSearch });
@@ -52,13 +51,19 @@ export function SessionSidebar() {
   const sessions = sessionsQuery.data?.sessions ?? [];
   const error = sessionsQuery.error ? toDesktopError(sessionsQuery.error) : null;
   const subject = whoami?.subject ?? "";
-  const accountMode = mode === "remote" ? t("connection.remoteMode") : t("connection.localMode");
   const accountName =
     mode === "remote" ? subject || whoami?.tenant || t("common.notAvailable") : t("connection.localWorkspace");
-  const accountInitial = accountName.slice(0, 1).toUpperCase();
+  const accountInitial = Array.from(accountName)[0]?.toUpperCase();
   const roles = whoami?.roles?.join(", ") ?? "";
   const approvalsCount = approvals.data?.approvals.length ?? 0;
   const worksCount = works.data?.items.length ?? 0;
+  const destinations = [
+    { icon: "pulse", title: t("works.title"), open: openWorks, active: worksOpen, count: worksCount },
+    { icon: "check-circle", title: t("approvals.title"), open: openApprovals, active: approvalsOpen, count: approvalsCount },
+    { icon: "sparkles", title: t("sidebar.skillsTools"), open: openTools, active: toolsOpen, count: 0 },
+    { icon: "book", title: t("sidebar.memory"), open: openMemory, active: memoryOpen, count: 0 },
+  ] as const;
+
   const groups = useMemo(() => {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -111,7 +116,8 @@ export function SessionSidebar() {
           className="session-item"
           data-active={active}
           aria-current={active ? "true" : undefined}
-          title={collapsed ? title : undefined}
+          title={title}
+          aria-label={title}
           onClick={() => setCurrentSession(session.id)}
         >
           {collapsed ? (
@@ -173,14 +179,42 @@ export function SessionSidebar() {
             setCurrentSession(null);
             setSearch("");
             setStatus("active");
+            requestAnimationFrame(() => document.getElementById("composer-input")?.focus());
           }}
           aria-label={t("sidebar.newChat")}
           title={collapsed ? t("sidebar.newChat") : undefined}
         >
           <Icon name="plus" />
-          {collapsed ? null : <span>{t("sidebar.newChat")}</span>}
+          {!collapsed && (
+            <>
+              <span>{t("sidebar.newChat")}</span>
+              <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl K"}</kbd>
+            </>
+          )}
         </button>
       </div>
+
+      <nav className="session-sidebar__nav" aria-label={t("sidebar.toolsGroup")}>
+        {destinations.map(({ icon, title, open, active, count }) => (
+          <button
+            key={icon}
+            type="button"
+            className="session-sidebar__link"
+            data-active={active}
+            onClick={open}
+            aria-label={title}
+            title={collapsed ? title : undefined}
+          >
+            <span className="session-sidebar__nav-icon"><Icon name={icon} size={15} /></span>
+            {!collapsed && <span>{title}</span>}
+            {count > 0 && (
+              <span className="session-sidebar__badge" data-attention={icon === "check-circle"}>
+                {count}
+              </span>
+            )}
+          </button>
+        ))}
+      </nav>
 
       {collapsed ? null : (
         <>
@@ -262,6 +296,7 @@ export function SessionSidebar() {
 
         {!sessionsQuery.isPending && !error && sessions.length === 0 ? (
           <div className="session-sidebar__empty">
+            <Icon name={deferredSearch ? "search" : "chat"} size={20} />
             {deferredSearch.trim() !== "" ? (
               <p>{t("sidebar.noMatches", { query: deferredSearch.trim() })}</p>
             ) : status === "archived" ? (
@@ -288,112 +323,22 @@ export function SessionSidebar() {
       </nav>
 
       <div className="session-sidebar__footer">
-        {collapsed ? null : (
-          <div className="session-sidebar__nav-label">{t("sidebar.toolsGroup")}</div>
-        )}
-        <div className="session-sidebar__nav">
-          <button
-            type="button"
-            className="session-sidebar__approvals"
-            data-active={worksOpen}
-            onClick={openWorks}
-            aria-label={t("works.open")}
-            title={collapsed ? t("works.open") : undefined}
-          >
-            <span className="session-sidebar__nav-icon" aria-hidden="true">
-              <Icon name="pulse" size={15} />
-            </span>
-            {collapsed ? null : <span>{t("works.title")}</span>}
-            {!collapsed && worksCount > 0 ? (
-              <span className="session-sidebar__badge session-sidebar__badge--muted">
-                {worksCount}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            className="session-sidebar__approvals"
-            data-active={approvalsOpen}
-            onClick={openApprovals}
-            aria-label={t("approvals.open")}
-            title={collapsed ? t("approvals.open") : undefined}
-          >
-            <span className="session-sidebar__nav-icon" aria-hidden="true">
-              <Icon name="check-circle" size={15} />
-            </span>
-            {collapsed ? null : <span>{t("approvals.title")}</span>}
-            {approvalsCount > 0 ? (
-              <span
-                className="session-sidebar__badge"
-                aria-label={t("approvals.count", { count: approvalsCount })}
-              >
-                {approvalsCount}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            className="session-sidebar__approvals"
-            data-active={toolsOpen}
-            onClick={openTools}
-            aria-label={t("sidebar.skillsTools")}
-            title={collapsed ? t("sidebar.skillsTools") : undefined}
-          >
-            <span className="session-sidebar__nav-icon" aria-hidden="true">
-              <Icon name="sparkles" size={15} />
-            </span>
-            {collapsed ? null : <span>{t("sidebar.skillsTools")}</span>}
-          </button>
-          <button
-            type="button"
-            className="session-sidebar__approvals"
-            data-active={memoryOpen}
-            onClick={openMemory}
-            aria-label={t("sidebar.memory")}
-            title={collapsed ? t("sidebar.memory") : undefined}
-          >
-            <span className="session-sidebar__nav-icon" aria-hidden="true">
-              <Icon name="book" size={15} />
-            </span>
-            {collapsed ? null : <span>{t("sidebar.memory")}</span>}
-          </button>
-          <button
-            type="button"
-            className="session-sidebar__approvals"
-            data-active={settingsOpen}
-            onClick={openSettings}
-            aria-label={t("sidebar.settings")}
-            title={collapsed ? t("sidebar.settings") : undefined}
-          >
-            <span className="session-sidebar__nav-icon" aria-hidden="true">
-              <Icon name="settings" size={15} />
-            </span>
-            {collapsed ? null : <span>{t("sidebar.settings")}</span>}
-          </button>
-        </div>
-
         <button
           type="button"
-          className="session-sidebar__account-card"
-          onClick={openSettings}
-          title={roles || accountName}
+          className="session-sidebar__account"
+          onClick={() => openSettings()}
+          aria-label={t("sidebar.settings")}
+          title={t("sidebar.settings")}
         >
           <span className="session-sidebar__avatar" aria-hidden="true">
-            {accountInitial}
+            {collapsed ? <Icon name="settings" size={18} /> : accountInitial}
           </span>
-          {collapsed ? null : (
-            <div className="session-sidebar__account-main">
-              <span className="session-sidebar__account-name">{accountName}</span>
-              <span className="session-sidebar__account-mode">
-                {offline ? t("connection.offline") : accountMode}
-              </span>
-            </div>
+          {!collapsed && (
+            <>
+              <span className="session-sidebar__account-name" title={roles || accountName}>{accountName}</span>
+              <Icon name="settings" size={17} />
+            </>
           )}
-          <span
-            className="session-sidebar__account-status"
-            data-online={!offline}
-            aria-hidden="true"
-          />
         </button>
       </div>
     </aside>
