@@ -6,12 +6,15 @@
   place-items: center;
   padding: var(--space-5);
   background: var(--color-overlay);
-  -webkit-backdrop-filter: blur(10px) saturate(140%);
-  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
   animation: dialog-fade 150ms var(--ease-out);
 }
 
 .dialog {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   width: min(540px, 100%);
   max-height: min(86vh, 780px);
   overflow: auto;
@@ -30,8 +33,7 @@
 }
 
 .dialog-header {
-  position: sticky;
-  top: 0;
+  flex: none;
   z-index: 2;
   display: flex;
   align-items: center;
@@ -43,9 +45,16 @@
 }
 
 .dialog-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   font-size: 15.5px;
   font-weight: 660;
   letter-spacing: -0.015em;
+}
+
+.dialog-header h2 svg {
+  color: var(--color-accent);
 }
 
 .dialog-close {
@@ -59,6 +68,9 @@
 }
 
 .dialog-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 20px 22px;
   background: var(--color-dialog);
 }

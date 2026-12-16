@@ -55,7 +55,11 @@ export function useTheme() {
         }
       };
       window.addEventListener("storage", handler);
-      return () => window.removeEventListener("storage", handler);
+      window.addEventListener(STORAGE_KEY, onChange);
+      return () => {
+        window.removeEventListener("storage", handler);
+        window.removeEventListener(STORAGE_KEY, onChange);
+      };
     },
     readStoredTheme,
     () => "system",
@@ -81,6 +85,7 @@ export function applyTheme(preference: ThemePreference): void {
   } catch {
     // Storage is best effort.
   }
+  window.dispatchEvent(new Event(STORAGE_KEY));
   const resolved = preference === "system" ? getSystemTheme() : preference;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.style.colorScheme = resolved;

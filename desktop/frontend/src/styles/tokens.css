@@ -90,7 +90,7 @@
   --normal: 220ms;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
-  --sidebar-width: 278px;
+  --sidebar-width: clamp(230px, 20vw, 278px);
   --sidebar-collapsed-width: 68px;
   --drawer-width: 372px;
   --content-max-width: 880px;
