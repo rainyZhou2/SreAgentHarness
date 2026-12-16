@@ -799,6 +799,7 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	if err != nil {
 		return domain.StepSuccess{}, err
 	}
+	rules = rules.WithToolApproval(in.Time)
 	limits := w.loopLimits(rules)
 	loops := newLoopState(in.Calls)
 	bud := w.budget(ctx, lease, limits)
@@ -1431,7 +1432,10 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 	if err != nil {
 		return domain.StepSuccess{}, domain.Retryable(err, 0)
 	}
-	_ = json.Unmarshal(goalData, &goal)
+	if err := json.Unmarshal(goalData, &goal); err != nil {
+		return domain.StepSuccess{}, fmt.Errorf("decode tool goal: %w: %w", err, domain.ErrNotDispatched)
+	}
+	rules = rules.WithToolApproval(goal.Context)
 	next := domain.PlannedStep{Kind: domain.StepReason, Executor: "reasoner", InputRef: lease.GoalRef,
 		InputHash: artifact.Hash(goalData), Status: domain.StepPending}
 	plan := []domain.PlannedStep{next}

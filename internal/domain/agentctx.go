@@ -15,9 +15,26 @@ type TriggerClaim struct {
 	ExpiresAt time.Time
 }
 
-// GoalContext is run context pinned in the goal artifact at creation time.
-// Everything in it is data: it reaches the prompt and tool defaults, never
-// policy decisions.
+// ToolApprovalMode can require extra reviews, never waive a server requirement.
+type ToolApprovalMode string
+
+const (
+	ToolApprovalAsk  ToolApprovalMode = "ask"
+	ToolApprovalAuto ToolApprovalMode = "auto"
+	ToolApprovalFull ToolApprovalMode = "full"
+)
+
+func (m ToolApprovalMode) Valid() bool {
+	switch m {
+	case "", ToolApprovalAsk, ToolApprovalAuto, ToolApprovalFull:
+		return true
+	default:
+		return false
+	}
+}
+
+// GoalContext is pinned at creation. Only explicit restrictions can tighten
+// execution. Labels, attachments and other prompt data grant no authority.
 type GoalContext struct {
 	// ReceivedAt is when the run (or turn) was created; prompts use it as
 	// "now" so retries and offline replays see the same time.
@@ -33,6 +50,8 @@ type GoalContext struct {
 	Source string `json:"source,omitempty"`
 	// Mode is an optional routing hint for auto runs: "react" or "flow".
 	Mode string `json:"mode,omitempty"`
+	// Empty preserves the original server-only behavior for older clients.
+	ToolApprovalMode ToolApprovalMode `json:"tool_approval_mode,omitempty"`
 	// DataClass records the Work's data sensitivity ceiling for model egress.
 	DataClass string `json:"data_class,omitempty"`
 	// ReadOnly restricts this run to side-effect-free (R0) tools.

@@ -387,6 +387,8 @@ func (w *Worker) executeBatch(ctx context.Context, lease domain.Lease, rules pro
 			problem = "tool is no longer registered"
 		case !rules.AllowsTool(bc.Name) || off[bc.Name]:
 			problem = "tool is no longer allowed"
+		case rules.RequiresToolReview(desc):
+			problem = "tool requires individual approval"
 		case desc.Version != bc.ToolVersion || desc.Risk != bc.Risk || desc.Risk.HasSideEffects():
 			problem = "tool changed since the batch was planned"
 		}
