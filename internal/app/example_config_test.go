@@ -153,3 +153,15 @@ func TestLoadFileKeepsWorkSection(t *testing.T) {
 		t.Fatalf("title: %q", got)
 	}
 }
+
+func TestEventPoliciesSurviveConfigMerge(t *testing.T) {
+	path := t.TempDir() + "/config.yaml"
+	body := "work:\n  require_source_policy: true\n  event_sources:\n    am:\n      require_signed: true\n      secret_env: AM_KEY\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := LoadFile(path, File{})
+	if err != nil || !f.Work.RequireSourcePolicy || !f.Work.EventSources["am"].RequireSigned || f.Work.EventSources["am"].SecretEnv != "AM_KEY" {
+		t.Fatalf("lost source policy: %+v %v", f.Work.EventSources, err)
+	}
+}

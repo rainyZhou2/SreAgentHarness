@@ -88,6 +88,7 @@ type ActionRecovery interface {
 type API struct {
 	IncidentObservations func(context.Context, string, string) ([]experience.Observation, bool, error)
 	Store                *cpsql.Store
+	RequireSourcePolicy  bool
 	Service              *orchestration.Service
 	Ingestor             *orchestration.Ingestor // nil: event ingestion disabled
 	Actions              *action.Runtime
@@ -630,6 +631,19 @@ func (a *API) assignments(ctx context.Context, tenantID, workID string) ([]Assig
 
 // ---- events ----
 
+func (a *API) verifySource(w http.ResponseWriter, r *http.Request, p auth.Principal, source string, body []byte) bool {
+	pol, ok := a.Ingestor.Sources[source]
+	if !ok && a.RequireSourcePolicy {
+		a.outOfScope(w, r, p, "event.ingest", "source", source, "event source has no registered source policy")
+		return false
+	}
+	if err := pol.Verify(p.Tenant, r.Header, body); err != nil {
+		a.outOfScope(w, r, p, "event.ingest", "source", source, err.Error())
+		return false
+	}
+	return true
+}
+
 // sourceEvents accepts a source-native webhook (Alertmanager, Kubernetes
 // events, Argo CD, ...), normalizes it with the source's domain capability
 // and ingests every envelope. All envelopes must be within the caller's
@@ -658,13 +672,8 @@ func (a *API) sourceEvents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "too_large", "body exceeds 1 MiB")
 		return
 	}
-	// Source attestation: an operator-declared source must be enabled for
-	// the tenant and, when it signs its requests, prove the body is its own.
-	if pol, ok := a.Ingestor.Sources[source]; ok {
-		if err := pol.Verify(p.Tenant, r.Header, body); err != nil {
-			a.outOfScope(w, r, p, "event.ingest", "source", source, err.Error())
-			return
-		}
+	if !a.verifySource(w, r, p, source, body) {
+		return
 	}
 	envs, err := norm(r.Context(), p.Tenant, r.Header, body, a.Clock.Now())
 	if err != nil {
@@ -677,7 +686,7 @@ func (a *API) sourceEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range envs {
 		envs[i].TenantID = p.Tenant
-		if !p.AllowsEvent(envs[i].Source, envs[i].Type, envs[i].SubjectRef) {
+		if envs[i].Source != source || !p.AllowsEvent(envs[i].Source, envs[i].Type, envs[i].SubjectRef) {
 			a.outOfScope(w, r, p, "event.ingest", "event", envs[i].Source+"/"+envs[i].Type,
 				"event source, type or subject is outside the caller's scope")
 			return
@@ -727,11 +736,8 @@ func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	if pol, ok := a.Ingestor.Sources[env.Source]; ok {
-		if err := pol.Verify(p.Tenant, r.Header, body); err != nil {
-			a.outOfScope(w, r, p, "event.ingest", "source", env.Source, err.Error())
-			return
-		}
+	if !a.verifySource(w, r, p, env.Source, body) {
+		return
 	}
 	if env.TenantID != "" && env.TenantID != p.Tenant {
 		writeErr(w, http.StatusForbidden, "forbidden", "tenant_id does not match the caller")

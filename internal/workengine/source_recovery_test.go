@@ -71,7 +71,7 @@ func TestSourceRecoveryAssembly(t *testing.T) {
 			values[i] = extensions[i]
 		}
 		return New(Options{Store: store, Server: &api.Server{Store: kernelStore}, Extensions: values,
-			Flags: Flags{Engine: true, Actions: false}, Config: Config{EventSources: map[string]eventing.SourcePolicy{
+			Flags: Flags{Engine: true, Actions: false}, Config: Config{RequireSourcePolicy: true, EventSources: map[string]eventing.SourcePolicy{
 				"alerts":       {Tenants: []string{"t2", "t1"}},
 				"disabled":     {Tenants: []string{"t1"}, Disabled: true},
 				"webhook-only": {Tenants: []string{"t1"}},
@@ -80,6 +80,9 @@ func TestSourceRecoveryAssembly(t *testing.T) {
 	eng, err := newEngine(recoveryExtension{source: "alerts"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !eng.API.RequireSourcePolicy {
+		t.Fatal("source policy not enabled on HTTP API")
 	}
 	if eng.SourceRecovery == nil {
 		t.Fatal("source recovery was not assembled")
@@ -146,4 +149,10 @@ func TestHistoryCoverageRequiresTheCurrentSourceAuthority(t *testing.T) {
 	check(false)
 	reader = newEventWindows(store, nil, policies)
 	check(false)
+}
+
+func TestEventSourceRequiresSigningKeyName(t *testing.T) {
+	if err := (Config{EventSources: map[string]eventing.SourcePolicy{"am": {RequireSigned: true}}}).ValidateEventSources(); err == nil {
+		t.Fatal("missing signing key name accepted")
+	}
 }

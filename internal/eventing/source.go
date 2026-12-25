@@ -23,8 +23,10 @@ type SourcePolicy struct {
 	EventTypes []string `json:"event_types,omitempty"`
 	// SecretEnv names the environment variable holding the HMAC-SHA256 key
 	// that signs request bodies (header X-Harness-Signature: sha256=<hex>).
-	// Empty: the source is authenticated by its API credential only.
-	SecretEnv string `json:"secret_env,omitempty"`
+	// Empty: the source is authenticated by its API credential only unless
+	// RequireSigned is true.
+	SecretEnv     string `json:"secret_env,omitempty"`
+	RequireSigned bool   `json:"require_signed,omitempty"`
 	// MaxLateness is how old an event may be and still create a Work. An
 	// older event is kept and attached to the open Work of its group, but
 	// never opens a new one and never restarts a closed generation.
@@ -74,6 +76,9 @@ func (p SourcePolicy) Verify(tenantID string, h http.Header, body []byte) error 
 		}
 	}
 	if p.SecretEnv == "" {
+		if p.RequireSigned {
+			return fmt.Errorf("%w: source requires a signing key", ErrUnattested)
+		}
 		return nil
 	}
 	key := os.Getenv(p.SecretEnv)

@@ -116,6 +116,7 @@ func checkConfig(cfg File) []governance.Check {
 		}
 		out = append(out, c)
 	}
+	add("config.event_sources", cfg.Work.ValidateEventSources(), "fix the work.event_sources section")
 	_, err := orchestration.NewCatalog(cfg.Work.Templates)
 	add("config.templates", err, "fix the work.templates section")
 	_, err = eventing.NewRouter(cfg.Work.CorrelationRules)
@@ -261,14 +262,11 @@ func Govern(ctx context.Context, cmd string, args []string, getenv func(string) 
 		fmt.Fprintln(stderr, cmd+":", err)
 		return 2
 	}
-	cfg, err := FromEnv(e)
-	if err == nil {
-		path := *config
-		if path == "" {
-			path = e("HARNESS_CONFIG")
-		}
-		cfg, err = LoadFile(path, cfg)
+	path := *config
+	if path == "" {
+		path = e("HARNESS_CONFIG")
 	}
+	cfg, err := loadConfig(e, path)
 	if err != nil {
 		fmt.Fprintln(stderr, cmd+": configuration:", err)
 		return 1

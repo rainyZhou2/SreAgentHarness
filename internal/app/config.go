@@ -14,6 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/tools/toolconfig"
@@ -263,6 +264,10 @@ func merge(base, f File) (File, error) {
 	if f.Work.Pools != nil {
 		out.Work.Pools = f.Work.Pools
 	}
+	if f.Work.EventSources != nil {
+		out.Work.EventSources = f.Work.EventSources
+	}
+	out.Work.RequireSourcePolicy = base.Work.RequireSourcePolicy || f.Work.RequireSourcePolicy
 	if f.Security.Constraints != nil {
 		out.Security.Constraints = f.Security.Constraints
 	}
@@ -319,6 +324,32 @@ func one(name string, cfg any) plugin.Specs { return plugin.Specs{plugin.NewSpec
 // FromEnv derives the plugin configuration from the legacy environment
 // variables, so existing deployments keep working without a config file.
 func FromEnv(e Env) (File, error) {
+	return loadConfig(e, "")
+}
+
+func loadConfig(e Env, path string) (File, error) {
+	base, err := envDefaults(e)
+	if err != nil {
+		return File{}, err
+	}
+	cfg, err := LoadFile(path, base)
+	if err != nil {
+		return File{}, err
+	}
+	// A file replaces the entire authenticator chain, including the dev default.
+	legacy := strings.ToLower(strings.TrimSpace(e("HARNESS_ENV")))
+	if workengine.FlagsFromEnv(e).Tier == governance.TierProduction ||
+		((legacy == "production" || legacy == "prod") && !e.bool("HARNESS_ALLOW_DEV_AUTH", false)) {
+		for _, spec := range cfg.Plugins["authenticator"].Enabled() {
+			if spec.Name == "dev" {
+				return File{}, fmt.Errorf("dev auth mode is forbidden in production")
+			}
+		}
+	}
+	return cfg, nil
+}
+
+func envDefaults(e Env) (File, error) {
 	if _, err := securityMode(e); err != nil {
 		return File{}, err
 	}

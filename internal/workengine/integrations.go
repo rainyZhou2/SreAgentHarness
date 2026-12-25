@@ -4,26 +4,29 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"go-sre-harness/internal/cpkit"
-	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/impact"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/world"
 )
 
-// eventSources validates the operator's event source policies.
-func eventSources(m map[string]eventing.SourcePolicy) (map[string]eventing.SourcePolicy, error) {
-	for name, p := range m {
+// ValidateEventSources checks policy declarations without reading signing secrets.
+func (c Config) ValidateEventSources() error {
+	for name, p := range c.EventSources {
+		if p.RequireSigned && strings.TrimSpace(p.SecretEnv) == "" {
+			return fmt.Errorf("work.event_sources.%s: require_signed requires secret_env", name)
+		}
 		if name == "" || len(name) > 128 {
-			return nil, fmt.Errorf("work.event_sources: invalid source name %q", name)
+			return fmt.Errorf("work.event_sources: invalid source name %q", name)
 		}
 		if p.MaxLateness < 0 {
-			return nil, fmt.Errorf("work.event_sources.%s: max_lateness must not be negative", name)
+			return fmt.Errorf("work.event_sources.%s: max_lateness must not be negative", name)
 		}
 	}
-	return m, nil
+	return nil
 }
 
 // neighbors adapts the world's neighborhood to the ingestor.

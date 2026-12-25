@@ -26,6 +26,7 @@ import (
 )
 
 type env struct {
+	api   *API
 	t     *testing.T
 	mux   http.Handler
 	store *cpsql.Store
@@ -61,7 +62,7 @@ func newEnv(t *testing.T) *env {
 		}
 		mux.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
 	})
-	return &env{t: t, mux: h, store: s}
+	return &env{api: a, t: t, mux: h, store: s}
 }
 
 func (e *env) do(method, path, tenant, roles string, body any, hdr map[string]string) (int, map[string]any, http.Header) {
@@ -461,5 +462,45 @@ func TestDecisionContractAcrossAPIViewsAndGenerations(t *testing.T) {
 	hdecision = hitems[0].(map[string]any)["decision"].(map[string]any)
 	if hdecision["input_digest"] != want.InputDigest || hdecision["generation"] != float64(next-1) {
 		t.Fatalf("historical decision rewritten: %v", hdecision)
+	}
+}
+
+func TestEventIngressSourcePolicy(t *testing.T) {
+	e := newEnv(t)
+	e.api.RequireSourcePolicy = true
+	ev := eventing.Envelope{ID: "a1", Source: "am", Type: "alert.firing", SubjectRef: "service://prod/checkout", DedupKey: "fp"}
+	source := "am"
+	e.api.Sources = map[string]Normalizer{"am": func(context.Context, string, http.Header, []byte, time.Time) ([]eventing.Envelope, error) {
+		item := ev
+		item.Source = source
+		return []eventing.Envelope{item}, nil
+	}}
+	t.Setenv("TEST_AM_SECRET", "test-key")
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := map[string]string{eventing.SignatureHeader: eventing.Sign([]byte("test-key"), raw)}
+	for _, path := range []string{"/api/events", "/api/sources/am/events"} {
+		e.api.Ingestor.Sources = nil
+		if code, _, _ := e.do("POST", path, "t1", "operator,service", ev, nil); code != http.StatusForbidden {
+			t.Errorf("%s unregistered: %d", path, code)
+		}
+		e.api.Ingestor.Sources = map[string]eventing.SourcePolicy{"am": {RequireSigned: true, SecretEnv: "TEST_AM_SECRET", Tenants: []string{"t1"}}}
+		for _, tc := range []struct {
+			tenant  string
+			headers map[string]string
+		}{{"t1", nil}, {"t1", map[string]string{eventing.SignatureHeader: "invalid"}}, {"t2", sig}} {
+			if code, _, _ := e.do("POST", path, tc.tenant, "operator,service", ev, tc.headers); code != http.StatusForbidden {
+				t.Errorf("%s invalid credentials: %d", path, code)
+			}
+		}
+		if code, _, _ := e.do("POST", path, "t1", "operator,service", ev, sig); code != http.StatusAccepted {
+			t.Errorf("%s signed: %d", path, code)
+		}
+	}
+	source = "another"
+	if code, _, _ := e.do("POST", "/api/sources/am/events", "t1", "operator,service", ev, sig); code != http.StatusForbidden {
+		t.Errorf("unexpected normalized source: %d", code)
 	}
 }

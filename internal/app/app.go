@@ -232,11 +232,8 @@ type App struct {
 
 // Build assembles the core and all enabled plugins without starting anything.
 func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slog.Logger) (a *App, err error) {
-	cfgFile, err := FromEnv(e)
+	cfgFile, err := loadConfig(e, e("HARNESS_CONFIG"))
 	if err != nil {
-		return nil, err
-	}
-	if cfgFile, err = LoadFile(e("HARNESS_CONFIG"), cfgFile); err != nil {
 		return nil, err
 	}
 	specs := cfgFile.Plugins

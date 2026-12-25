@@ -71,6 +71,8 @@ type Config struct {
 	// EventSources declares event sources: allowed types, signing key,
 	// lateness.
 	EventSources map[string]eventing.SourcePolicy `json:"event_sources,omitempty"`
+	// RequireSourcePolicy restricts external HTTP ingestion to declared sources.
+	RequireSourcePolicy bool `json:"require_source_policy,omitempty"`
 	// Authority names the authoritative sources per world predicate (adds
 	// to and overrides the defaults).
 	Authority provenance.Authority `json:"authority,omitempty"`
@@ -348,8 +350,7 @@ func New(o Options) (*Engine, error) {
 			"tier", att.Tier, "requested_stage", att.RequestedStage, "stage", att.Stage, "reasons", att.Reasons)
 		o.Flags.Actions, o.Flags.ActionDryRun, o.Flags.Preauthorized, o.Flags.ReviewedActions = false, false, nil, nil
 	}
-	sources2, err := eventSources(o.Config.EventSources)
-	if err != nil {
+	if err := o.Config.ValidateEventSources(); err != nil {
 		return nil, err
 	}
 	authority := provenance.DefaultAuthority()
@@ -389,7 +390,7 @@ func New(o Options) (*Engine, error) {
 	}
 	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Shadow: o.Flags.Shadow, Clock: clock,
-		Log: log, Metrics: m, Sources: sources2, Changes: o.Store, Neighbors: neighbors(ws)}
+		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws)}
 	svc := &orchestration.Service{Store: o.Store, Runs: runs, Actions: recovery, Catalog: cat, Clock: clock, Log: log,
 		AllowInlineTemplates: o.Flags.InlineTemplates, Queues: queues}
 	sourceRecovery, err := newSourceRecovery(o, ing)
@@ -400,7 +401,7 @@ func New(o Options) (*Engine, error) {
 	if sourceRecovery != nil {
 		recoveryTargets = sourceRecovery.Targets
 	}
-	ev.Events = newEventWindows(o.Store, recoveryTargets, sources2)
+	ev.Events = newEventWindows(o.Store, recoveryTargets, o.Config.EventSources)
 	e := &Engine{
 		Service:        svc,
 		Ingestor:       ing,
@@ -417,7 +418,7 @@ func New(o Options) (*Engine, error) {
 		Reconciler: &orchestration.Reconciler{Store: o.Store, Ingestor: ing, Actions: recovery, Clock: clock, Log: log, Metrics: m, Runs: runs, Inventory: runs,
 			Retention: inboxRetention(o.Flags)},
 		API: &workapi.API{Store: o.Store, Service: svc, Ingestor: ing, Actions: rt, World: ws, Clock: clock, Log: log,
-			Audit: o.Server.Audit, Sources: sources},
+			Audit: o.Server.Audit, Sources: sources, RequireSourcePolicy: o.Config.RequireSourcePolicy},
 	}
 	if recovery != nil {
 		e.API.Recovery = recovery
