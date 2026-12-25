@@ -140,6 +140,8 @@ type Segment struct {
 	ExpiresAt      time.Time
 }
 
+const defaultMaxConcurrentFlushes = 16
+
 // Recorder implements cognitive.DeltaPublisher: it numbers deltas, forwards
 // them to the bus and writes bounded segments (never one row per token).
 type Recorder struct {
@@ -148,37 +150,38 @@ type Recorder struct {
 	Artifacts   artifact.Store
 	SegmentSize int
 	Retention   time.Duration
+	MaxFlushes  int
 	Log         *slog.Logger
 	mu          sync.Mutex
-	open        map[string]*segBuf // by step id (one model request in flight per step)
+	open        map[stepKey]*segBuf
+	flushSem    chan struct{}
 }
 
+type stepKey struct{ tenant, run, step string }
+
 type segBuf struct {
-	tenant, run, reqID string
-	seq                int64
-	no                 int
-	first              int64
-	buf                []Delta
+	reqID string
+	seq   int64
+	no    int
+	buf   []Delta
 }
 
 func (r *Recorder) PublishDelta(tenantID, runID, stepID, modelRequestID string, ev gw.Event) {
 	r.mu.Lock()
 	if r.open == nil {
-		r.open = map[string]*segBuf{}
+		r.open = map[stepKey]*segBuf{}
 	}
-	sb := r.open[stepID]
+	key := stepKey{tenantID, runID, stepID}
+	sb := r.open[key]
 	if sb == nil || (modelRequestID != "" && sb.reqID != "" && sb.reqID != modelRequestID) {
-		sb = &segBuf{tenant: tenantID, run: runID, reqID: modelRequestID}
-		r.open[stepID] = sb
+		sb = &segBuf{reqID: modelRequestID}
+		r.open[key] = sb
 	}
 	if sb.reqID == "" {
 		sb.reqID = modelRequestID
 	}
 	sb.seq++
 	d := Delta{TenantID: tenantID, RunID: runID, StepID: stepID, ModelRequestID: sb.reqID, Seq: sb.seq, Event: ev, At: time.Now()}
-	if len(sb.buf) == 0 {
-		sb.first = sb.seq
-	}
 	sb.buf = append(sb.buf, d)
 	var flush []Delta
 	var no int
@@ -192,33 +195,57 @@ func (r *Recorder) PublishDelta(tenantID, runID, stepID, modelRequestID string, 
 		sb.buf, sb.no = nil, sb.no+1
 	}
 	if final {
-		delete(r.open, stepID)
+		delete(r.open, key)
 	}
-	first := sb.first
+	if len(flush) > 0 && r.Store != nil && r.Artifacts != nil && d.ModelRequestID != "" && r.flushSem == nil {
+		n := r.MaxFlushes
+		if n <= 0 {
+			n = defaultMaxConcurrentFlushes
+		}
+		r.flushSem = make(chan struct{}, n)
+	}
+	sem := r.flushSem
 	r.mu.Unlock()
 
 	if r.Bus != nil {
 		r.Bus.Publish(d)
 	}
-	if len(flush) > 0 && r.Store != nil && r.Artifacts != nil && sb.reqID != "" {
-		go r.flush(sb, no, first, flush)
+	if len(flush) > 0 && sem != nil && d.ModelRequestID != "" {
+		select {
+		case sem <- struct{}{}:
+			go func() {
+				defer func() { <-sem }()
+				r.flush(no, flush)
+			}()
+		default:
+			if r.Log != nil {
+				r.Log.Warn("stream segment flush dropped: flush queue saturated", "model_request_id", d.ModelRequestID, "segment", no)
+			}
+		}
 	}
 }
 
-func (r *Recorder) flush(sb *segBuf, no int, first int64, ds []Delta) {
+func (r *Recorder) flush(no int, ds []Delta) {
+	d := ds[len(ds)-1]
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	b, _ := json.Marshal(ds)
-	ref, hash, err := r.Artifacts.Put(ctx, sb.tenant, "stream-segment", b)
+	b, err := json.Marshal(ds)
+	if err != nil {
+		if r.Log != nil {
+			r.Log.Warn("stream segment marshal failed", "model_request_id", d.ModelRequestID, "err", err)
+		}
+		return
+	}
+	ref, hash, err := r.Artifacts.Put(ctx, d.TenantID, "stream-segment", b)
 	if err == nil {
 		ret := r.Retention
 		if ret == 0 {
 			ret = 7 * 24 * time.Hour
 		}
-		err = r.Store.InsertStreamSegment(ctx, Segment{TenantID: sb.tenant, RunID: sb.run, ModelRequestID: sb.reqID, No: no,
-			FirstSeq: first, LastSeq: ds[len(ds)-1].Seq, Ref: ref, Hash: hash, ExpiresAt: time.Now().Add(ret)})
+		err = r.Store.InsertStreamSegment(ctx, Segment{TenantID: d.TenantID, RunID: d.RunID, ModelRequestID: d.ModelRequestID, No: no,
+			FirstSeq: ds[0].Seq, LastSeq: d.Seq, Ref: ref, Hash: hash, ExpiresAt: time.Now().Add(ret)})
 	}
 	if err != nil && r.Log != nil {
-		r.Log.Warn("stream segment not stored", "model_request_id", sb.reqID, "err", err)
+		r.Log.Warn("stream segment not stored", "model_request_id", d.ModelRequestID, "err", err)
 	}
 }

@@ -3,14 +3,18 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"go-sre-harness/internal/obs"
 )
 
 // Handler receives a wake-up. It may block to apply backpressure (e.g. until
@@ -39,18 +43,78 @@ func runIDOf(payload []byte) (string, error) {
 
 // ---------- in-process (single binary / tests) ----------
 
+const defaultMaxPendingRedeliveries = 1024
+
 // Local is an in-memory broker. Messages that do not fit are dropped: the
 // reconciler re-wakes idle runs, so loss only adds latency.
 type Local struct {
-	ch     chan []byte
-	workCh chan []byte
+	ch              chan []byte
+	workCh          chan []byte
+	redeliverSem    chan struct{}
+	drops           atomic.Int64
+	redeliveryDrops atomic.Int64
+	dropMetric      *obs.Counter
 }
 
 func NewLocal(buffer int) *Local {
-	return &Local{ch: make(chan []byte, buffer), workCh: make(chan []byte, buffer)}
+	semCap := max(buffer, defaultMaxPendingRedeliveries)
+	return &Local{
+		ch:           make(chan []byte, buffer),
+		workCh:       make(chan []byte, buffer),
+		redeliverSem: make(chan struct{}, semCap),
+	}
 }
 
-func (l *Local) Publish(_ context.Context, subject, _ string, payload []byte) error {
+// RegisterMetrics attaches the local broker to the process registry before use.
+func (l *Local) RegisterMetrics(reg *obs.Registry) {
+	c := reg.Counter("harness_local_wakeup_drops_total", "Local wake-ups dropped while waiting for reconciliation.", "reason")
+	l.dropMetric = &c
+}
+
+// Drops reports how many wake-up messages were dropped because the in-memory
+// buffer was full.
+func (l *Local) Drops() int64 { return l.drops.Load() }
+
+// RedeliveryDrops reports how many delayed nack redeliveries were dropped
+// because the bounded redelivery pool was saturated.
+func (l *Local) RedeliveryDrops() int64 { return l.redeliveryDrops.Load() }
+
+func (l *Local) scheduleRedeliver(ctx context.Context, subject string, payload []byte, after time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case l.redeliverSem <- struct{}{}:
+	default:
+		l.redeliveryDrops.Add(1)
+		if l.dropMetric != nil {
+			l.dropMetric.Inc("redelivery_full")
+		}
+		return
+	}
+	go func() {
+		defer func() { <-l.redeliverSem }()
+		t := time.NewTimer(max(after, 100*time.Millisecond))
+		defer t.Stop()
+		select {
+		case <-t.C:
+			if ctx.Err() == nil {
+				l.enqueue(subject, payload)
+			}
+		case <-ctx.Done():
+		}
+	}()
+}
+
+func (l *Local) Publish(ctx context.Context, subject, _ string, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.enqueue(subject, bytes.Clone(payload))
+	return nil
+}
+
+func (l *Local) enqueue(subject string, payload []byte) {
 	ch := l.ch
 	if subject == WorkSubject {
 		ch = l.workCh
@@ -58,8 +122,11 @@ func (l *Local) Publish(_ context.Context, subject, _ string, payload []byte) er
 	select {
 	case ch <- payload:
 	default:
+		l.drops.Add(1)
+		if l.dropMetric != nil {
+			l.dropMetric.Inc("buffer_full")
+		}
 	}
-	return nil
 }
 
 func (l *Local) Run(ctx context.Context, h Handler) error {
@@ -76,13 +143,7 @@ func (l *Local) Run(ctx context.Context, h Handler) error {
 				if ack {
 					return
 				}
-				go func() {
-					select {
-					case <-time.After(max(after, 100*time.Millisecond)):
-						_ = l.Publish(context.Background(), "", "", p)
-					case <-ctx.Done():
-					}
-				}()
+				l.scheduleRedeliver(ctx, "", p, after)
 			})
 		}
 	}

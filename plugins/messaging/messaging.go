@@ -40,7 +40,14 @@ func init() {
 			if h.Mode != "all" {
 				return nil, errors.New("the local broker only works in mode 'all'; configure the nats broker")
 			}
-			return localBroker{notify.NewLocal(cfg.Buffer)}, nil
+			if cfg.Buffer < 0 {
+				return nil, errors.New("local broker buffer must not be negative")
+			}
+			b := notify.NewLocal(cfg.Buffer)
+			if h.Metrics != nil {
+				b.RegisterMetrics(h.Metrics.Reg)
+			}
+			return localBroker{b}, nil
 		}))
 	plugin.Register(plugin.Broker, plugin.Define("nats", "v1.0.0", "NATS JetStream work queue",
 		plugin.StrictConfig[NATSConfig](),

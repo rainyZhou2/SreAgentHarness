@@ -46,13 +46,7 @@ func (l *Local) RunWork(ctx context.Context, h WorkHandler) error {
 				if ack {
 					return
 				}
-				go func() {
-					select {
-					case <-time.After(max(after, 100*time.Millisecond)):
-						_ = l.Publish(context.Background(), WorkSubject, "", p)
-					case <-ctx.Done():
-					}
-				}()
+				l.scheduleRedeliver(ctx, WorkSubject, p, after)
 			})
 		}
 	}

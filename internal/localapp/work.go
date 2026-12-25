@@ -57,6 +57,7 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 		return nil, err
 	}
 	broker := notify.NewLocal(1024)
+	broker.RegisterMetrics(metrics.Reg)
 	eng, err := workengine.New(workengine.Options{Store: store, Server: server, Policy: pol, Extensions: exts,
 		Config: local.Work, Flags: flags, Metrics: metrics.Reg, Log: cfg.Log, Owner: workengine.Owner("local"), Embedder: embedder,
 		WorkBroker: broker})
