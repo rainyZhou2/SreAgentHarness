@@ -471,6 +471,8 @@ type Store interface {
 	// time (re-entrant for the same action); false when another unexpired
 	// action holds it.
 	LockTarget(ctx context.Context, tenantID, targetRef, actionID string, until, now time.Time) (bool, string, error)
+	// ExtendTarget never acquires a new lock or shortens the current lease.
+	ExtendTarget(ctx context.Context, tenantID, targetRef, actionID string, until time.Time) (bool, error)
 	UnlockTarget(ctx context.Context, tenantID, targetRef, actionID string) error
 }
 

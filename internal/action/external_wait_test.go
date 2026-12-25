@@ -3,6 +3,7 @@ package action_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -16,12 +17,13 @@ import (
 )
 
 type delegatedApprovalExec struct {
-	mu          sync.Mutex
-	phase       string
-	applied     bool
-	cancelled   bool
-	execCalls   int
-	cancelCalls int
+	mu           sync.Mutex
+	phase        string
+	applied      bool
+	cancelled    bool
+	execCalls    int
+	cancelCalls  int
+	afterInspect func()
 }
 
 func (e *delegatedApprovalExec) Descriptor() action.Descriptor {
@@ -56,6 +58,9 @@ func (e *delegatedApprovalExec) Execute(_ context.Context, _ action.Plan, _ stri
 }
 
 func (e *delegatedApprovalExec) Inspect(_ context.Context, _ action.Plan) (action.InspectResult, error) {
+	if e.afterInspect != nil {
+		defer e.afterInspect()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	detail, _ := json.Marshal(map[string]any{"phase": e.phase, "cancelled": e.cancelled})
@@ -182,6 +187,12 @@ func TestDurableExternalApprovalWaitSurvivesRestartAndAppliesWithoutDoubleDispat
 		t.Fatalf("expected still waiting in DISPATCHED with 1 execute call, got state=%s calls=%d", polled.State, exec.execCalls)
 	}
 
+	// A short external approval window must not shorten the original one-hour lock.
+	later := now.Add(15 * time.Minute)
+	if acquired, holder, err := store.LockTarget(ctx, "t1", polled.LockKey(), "other", later.Add(time.Minute), later); err != nil || acquired || holder != rec.ID {
+		t.Fatalf("target protection shortened: acquired=%v holder=%q err=%v", acquired, holder, err)
+	}
+
 	// External operator approves and applies; next poll advances to APPLIED -> VERIFIED without re-executing.
 	exec.mu.Lock()
 	exec.phase = "Applied"
@@ -252,4 +263,78 @@ func TestDurableExternalApprovalSupportsCancellationAndTimeoutGuard(t *testing.T
 				timedOut.State, exec.execCalls)
 		}
 	})
+}
+
+type failingApprovalLock struct {
+	*cpsql.Store
+	failed    int
+	unbounded bool
+}
+
+func (s *failingApprovalLock) ExtendTarget(ctx context.Context, tenantID, key, id string, until time.Time) (bool, error) {
+	s.failed++
+	if _, ok := ctx.Deadline(); !ok {
+		s.unbounded = true
+	}
+	if s.failed == 1 {
+		return false, errors.New("storage unavailable")
+	}
+	return false, nil
+}
+
+func TestDurableExternalApprovalLockFailureOnlyRetriesInspection(t *testing.T) {
+	store, rt, exec, now, w := newExternalWaitEnv(t)
+	failure := &failingApprovalLock{Store: store}
+	rt.Store = failure
+	ctx := context.Background()
+	r, err := rt.Propose(ctx, action.ProposeRequest{
+		TenantID: "t1", WorkID: w.ID, Generation: w.Generation, StageID: "mitigate",
+		Name: exec.Descriptor().Name, Target: w.Goal.SubjectRefs[0], AllowedTargets: w.Goal.SubjectRefs,
+		Args: json.RawMessage(`{"replicas":5}`), ProposedBy: "work:" + w.ID, WritesMode: work.WritesPreauthorized,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err = rt.Execute(ctx, "t1", r.ID)
+	for i := 0; i < 2; i++ {
+		if err != nil || r.State != action.StateDispatched || r.ExternalWait == nil || !r.ReconcileAfter().Equal(now.Add(5*time.Second)) {
+			t.Fatalf("lost wait after renewal failure %d: %+v %v", i, r, err)
+		}
+		if i == 0 {
+			*now = r.ReconcileAfter()
+			r, err = rt.Reconcile(ctx, "t1", r.ID)
+		}
+	}
+	if failure.unbounded || failure.failed != 2 || exec.execCalls != 1 {
+		t.Fatalf("unbounded=%v renewals=%d executions=%d", failure.unbounded, failure.failed, exec.execCalls)
+	}
+}
+
+func TestDurableExternalApprovalLatePollCannotRecreateReleasedLock(t *testing.T) {
+	store, rt, exec, now, w := newExternalWaitEnv(t)
+	ctx := t.Context()
+	rec, err := rt.Propose(ctx, action.ProposeRequest{
+		TenantID: "t1", WorkID: w.ID, Generation: w.Generation, StageID: "mitigate",
+		Name: exec.Descriptor().Name, Target: w.Goal.SubjectRefs[0], AllowedTargets: w.Goal.SubjectRefs,
+		Args: json.RawMessage(`{"replicas":5}`), ProposedBy: "work:" + w.ID, WritesMode: work.WritesPreauthorized,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err = rt.Execute(ctx, "t1", rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*now = rec.ReconcileAfter()
+	exec.afterInspect = func() {
+		if _, err := rt.CancelExternal(ctx, "t1", rec.ID, "cancel while pending poll is in flight"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rt.Reconcile(ctx, "t1", rec.ID); !errors.Is(err, action.ErrVersionConflict) {
+		t.Fatalf("expected stale poll: %v", err)
+	}
+	if got, holder, err := store.LockTarget(ctx, "t1", rec.LockKey(), "next", now.Add(time.Minute), *now); err != nil || !got {
+		t.Fatalf("late poll recreated released lock: holder=%q err=%v", holder, err)
+	}
 }

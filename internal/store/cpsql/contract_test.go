@@ -522,9 +522,23 @@ func TestActionStore(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatal(err)
 		}
+		s.Clock = func() time.Time { return t0 }
+		if renewed, err := s.ExtendTarget(ctx, tn, p.TargetRef, p.ID, t0.Add(90*time.Second)); err != nil || !renewed {
+			t.Fatalf("owner could not renew the lock: %v %v", renewed, err)
+		}
+		if renewed, err := s.ExtendTarget(ctx, tn, p.TargetRef, other, t0.Add(time.Hour)); err != nil || renewed {
+			t.Fatalf("another action renewed the lock: %v %v", renewed, err)
+		}
 		ok, holder, _ := s.LockTarget(ctx, tn, p.TargetRef, other, t0.Add(time.Minute), t0.Add(time.Second))
 		if ok || holder != p.ID {
 			t.Fatalf("lock must be exclusive: %v %s", ok, holder)
+		}
+		if ok, _, err = s.LockTarget(ctx, tn, p.TargetRef, other, t0.Add(2*time.Minute), t0.Add(75*time.Second)); err != nil || ok {
+			t.Fatalf("extended lock was not preserved: %v %v", ok, err)
+		}
+		s.Clock = func() time.Time { return t0.Add(2 * time.Minute) }
+		if renewed, err := s.ExtendTarget(ctx, tn, p.TargetRef, p.ID, t0.Add(time.Hour)); err != nil || renewed {
+			t.Fatalf("expired lock was renewed: %v %v", renewed, err)
 		}
 		ok, _, _ = s.LockTarget(ctx, tn, p.TargetRef, other, t0.Add(3*time.Minute), t0.Add(2*time.Minute))
 		if !ok {

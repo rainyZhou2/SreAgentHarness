@@ -367,6 +367,19 @@ func (s *Store) LockTarget(ctx context.Context, tenantID, targetRef, actionID st
 	return ok, holder, err
 }
 
+// ExtendTarget cannot recreate a lock released by a concurrent cancellation.
+func (s *Store) ExtendTarget(ctx context.Context, tenantID, targetRef, actionID string, until time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, s.q(`UPDATE action_target_locks
+		SET expires_at=CASE WHEN expires_at < ? THEN ? ELSE expires_at END
+		WHERE tenant_id=? AND target_ref=? AND action_id=? AND expires_at > ?`),
+		s.t(until), s.t(until), tenantID, targetRef, actionID, s.t(s.now()))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // UnlockTarget releases the lock if actionID holds it.
 func (s *Store) UnlockTarget(ctx context.Context, tenantID, targetRef, actionID string) error {
 	_, err := s.db.ExecContext(ctx, s.q(`DELETE FROM action_target_locks WHERE tenant_id=? AND target_ref=? AND action_id=?`),

@@ -918,7 +918,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 			// refusal so an old generation cannot spin forever as READY.
 			out, rejectErr := rt.reject(ctx, ready, "precondition failed: "+err.Error())
 			if errors.Is(rejectErr, ErrPrecondition) {
-				_ = rt.Store.UnlockTarget(ctx, tenantID, lockKey, ready.ID)
+				rt.unlockTarget(ctx, tenantID, lockKey, ready.ID)
 			}
 			return out, rejectErr
 		}
@@ -986,8 +986,9 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 			WaitDeadline:  waitDeadline,
 			LastCheckedAt: done,
 		}
-		_, _, _ = rt.Store.LockTarget(context.WithoutCancel(ctx), tenantID, rec.LockKey(), rec.ID, waitDeadline.Add(actionResultTimeout), done)
-		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "external_approval_pending")
+		if rt.extendApprovalLock(context.WithoutCancel(ctx), &rec, done) {
+			rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "external_approval_pending")
+		}
 	case xerr == nil:
 		rec.State, rec.Result, rec.DispatchClass = StateApplied, boundJSON(result), ConfirmedApplied
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "applied")
@@ -1012,7 +1013,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		return rec, fmt.Errorf("record action result: %w", err)
 	}
 	if out.State == StateFailed {
-		_ = rt.Store.UnlockTarget(resultCtx, tenantID, out.LockKey(), out.ID)
+		rt.unlockTarget(resultCtx, tenantID, out.LockKey(), out.ID)
 	}
 	rt.log().Info("action dispatched", "tenant", tenantID, "work_id", out.WorkID, "action_id", out.ID,
 		"action", out.ActionName, "target", out.TargetRef, "state", out.State)
@@ -1132,6 +1133,24 @@ func matchesExecutor(rec Record, exec Executor) bool {
 	return d.Version == rec.ActionVersion && (rec.DescriptorHash == "" || d.ContractHash() == rec.DescriptorHash)
 }
 
+// An accepted external request must remain recorded even when renewal fails.
+// Only advance its next read-only inspection, never retry the dispatch.
+func (rt *Runtime) extendApprovalLock(ctx context.Context, rec *Record, now time.Time) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ok, err := rt.Store.ExtendTarget(ctx, rec.TenantID, rec.LockKey(), rec.ID, rec.ExternalWait.WaitDeadline.Add(actionResultTimeout))
+	if err == nil && ok {
+		return true
+	}
+	rt.log().Warn("failed to extend target lock for external approval wait",
+		"tenant", rec.TenantID, "action_id", rec.ID, "target", rec.TargetRef, "err", err)
+	rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "external_approval_lock_extend_failed")
+	if retry := now.Add(5 * time.Second); retry.Before(*rec.DispatchDeadline) {
+		rec.DispatchDeadline = &retry
+	}
+	return false
+}
+
 func (rt *Runtime) reconcileExternalWait(ctx context.Context, rec Record, now time.Time) (Record, error) {
 	exec, ok := rt.Registry.Lookup(rec.ActionName)
 	var ir InspectResult
@@ -1160,7 +1179,7 @@ func (rt *Runtime) reconcileExternalWait(ctx context.Context, rec Record, now ti
 		rec.LastError = rec.Reason
 		out, err := rt.Store.UpdateAction(ctx, rec, prev)
 		if err == nil {
-			_ = rt.Store.UnlockTarget(ctx, rec.TenantID, out.LockKey(), out.ID)
+			rt.unlockTarget(ctx, rec.TenantID, out.LockKey(), out.ID)
 		}
 		return out, err
 	case ierr == nil && ir.ExternalPending && rec.ExternalWait != nil && now.Before(rec.ExternalWait.WaitDeadline):
@@ -1174,7 +1193,7 @@ func (rt *Runtime) reconcileExternalWait(ctx context.Context, rec Record, now ti
 		}
 		rec.DispatchDeadline = &next
 		rec.Inspect = &ir
-		_, _, _ = rt.Store.LockTarget(ctx, rec.TenantID, rec.LockKey(), rec.ID, rec.ExternalWait.WaitDeadline.Add(actionResultTimeout), now)
+		rt.extendApprovalLock(ctx, &rec, now)
 		return rt.Store.UpdateAction(ctx, rec, prev)
 	default:
 		// Deadline elapsed or inspection became ambiguous: transition through
@@ -1231,7 +1250,7 @@ func (rt *Runtime) CancelExternal(ctx context.Context, tenantID, actionID, reaso
 		rec.LastError = rec.Reason
 		out, err := rt.Store.UpdateAction(ctx, rec, prev)
 		if err == nil {
-			_ = rt.Store.UnlockTarget(ctx, tenantID, out.LockKey(), out.ID)
+			rt.unlockTarget(ctx, tenantID, out.LockKey(), out.ID)
 		}
 		return out, err
 	case cerr == nil && ir.Applied != nil && *ir.Applied:
@@ -1280,7 +1299,7 @@ func (rt *Runtime) Resolve(ctx context.Context, tenantID, actionID, actor string
 	}
 	out, err := rt.Store.UpdateAction(ctx, rec, prev)
 	if err == nil && out.State == StateFailed {
-		_ = rt.Store.UnlockTarget(ctx, tenantID, out.LockKey(), out.ID)
+		rt.unlockTarget(ctx, tenantID, out.LockKey(), out.ID)
 	}
 	return out, err
 }
@@ -1375,12 +1394,20 @@ func (rt *Runtime) VerifyEffect(ctx context.Context, tenantID, actionID string, 
 	}
 	out, err = rt.Store.UpdateAction(ctx, rec, prev)
 	if err == nil && out.State.Settled() {
-		_ = rt.Store.UnlockTarget(ctx, tenantID, out.LockKey(), out.ID)
+		rt.unlockTarget(ctx, tenantID, out.LockKey(), out.ID)
 		if out.DispatchedAt != nil {
 			rt.obs().Verify(out.State, now.Sub(*out.DispatchedAt))
 		}
 	}
 	return out, err
+}
+
+func (rt *Runtime) unlockTarget(ctx context.Context, tenantID, lockKey, actionID string) {
+	ctx, cancel := context.WithTimeout(ctx, actionResultTimeout)
+	defer cancel()
+	if err := rt.Store.UnlockTarget(ctx, tenantID, lockKey, actionID); err != nil {
+		rt.log().Warn("failed to unlock action target", "tenant", tenantID, "action_id", actionID, "lock_key", lockKey, "err", err)
+	}
 }
 
 // RecoverStale reconciles interrupted dispatches and verifies orphaned results.
