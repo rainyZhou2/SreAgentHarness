@@ -83,7 +83,8 @@ spec:
             - {name: artifacts, mountPath: /data}
             - {name: secrets, mountPath: /secrets, readOnly: true}
             - {name: tools, mountPath: /config, readOnly: true}
-          readinessProbe: {httpGet: {path: /healthz, port: http}}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, timeoutSeconds: 3}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, timeoutSeconds: 3}
           securityContext: {runAsNonRoot: true, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false}
       volumes:
         - {name: artifacts, persistentVolumeClaim: {claimName: harness-artifacts}}
@@ -107,6 +108,9 @@ spec:
         - name: worker
           image: go-sre-harness:latest
           args: ["worker"]
+          ports: [{containerPort: 9090, name: http}]
+          livenessProbe: {httpGet: {path: /healthz, port: http}, timeoutSeconds: 3}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, timeoutSeconds: 3}
           env:
             - {name: HARNESS_DATABASE_URL, valueFrom: {secretKeyRef: {name: harness, key: database-url}}}
             - {name: HARNESS_NATS_URL, valueFrom: {secretKeyRef: {name: harness, key: nats-url}}}
@@ -146,6 +150,9 @@ spec:
         - name: scheduler
           image: go-sre-harness:latest
           args: ["scheduler"]
+          ports: [{containerPort: 9090, name: http}]
+          livenessProbe: {httpGet: {path: /healthz, port: http}, timeoutSeconds: 3}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, timeoutSeconds: 3}
           env:
             - {name: HARNESS_DATABASE_URL, valueFrom: {secretKeyRef: {name: harness, key: database-url}}}
             - {name: HARNESS_NATS_URL, valueFrom: {secretKeyRef: {name: harness, key: nats-url}}}

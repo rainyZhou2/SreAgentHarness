@@ -46,8 +46,11 @@ spec:
           ports:
             - name: http
               containerPort: {{ ternary 8080 9090 (eq $role "api") }}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            timeoutSeconds: 3
           readinessProbe:
-            httpGet: {path: {{ ternary "/healthz" "/metrics" (eq $role "api") }}, port: http}
+            httpGet: {path: /readyz, port: http}
             timeoutSeconds: 3
           env:
             - name: HARNESS_DATABASE_URL

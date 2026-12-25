@@ -119,6 +119,8 @@ type Server struct {
 	Admin AdminStore
 	// AuthConfig is public login metadata (issuer/client id); nil means token auth.
 	AuthConfig *AuthConfig
+	// ReadyCheck verifies backing dependencies for GET /readyz (optional).
+	ReadyCheck func(ctx context.Context) error
 
 	// Plugins, when set, backs GET /api/admin/plugins.
 	Plugins func() any
@@ -159,7 +161,7 @@ func (s *Server) Handler() http.Handler {
 		s.hub = newEventHub(s.Events, s.Log)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	RegisterProbes(mux, s.ReadyCheck, s.Log)
 	mux.HandleFunc("GET /api/service", s.service)
 	mux.HandleFunc("GET /api/auth/config", s.authConfig)
 	mux.HandleFunc("POST /api/runs", s.createRun)
@@ -596,4 +598,24 @@ func (s *Server) getCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, cmd)
+}
+
+// RegisterProbes serves the same health contract on the API and metrics listeners.
+func RegisterProbes(mux *http.ServeMux, check func(context.Context) error, log *slog.Logger) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if check != nil {
+			// Leave time for a response before the kubelet's three-second deadline.
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if err := check(ctx); err != nil {
+				if log != nil {
+					log.Warn("readiness check failed", "timeout", errors.Is(err, context.DeadlineExceeded))
+				}
+				writeErr(w, http.StatusServiceUnavailable, "not_ready", "service is not ready")
+				return
+			}
+		}
+		w.Write([]byte("ok"))
+	})
 }

@@ -3,6 +3,8 @@ package obs
 import (
 	"context"
 	"os"
+	"strconv"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -28,11 +30,29 @@ func SetupTracing(ctx context.Context, service string) (func(context.Context) er
 		return nil, false, err
 	}
 	res, _ := resource.Merge(resource.Default(), resource.NewSchemaless(attribute.String("service.name", service)))
+	ratio := traceSampleRatio(os.Getenv)
 	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp), sdktrace.WithResource(res),
-		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(1.0))))
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(ratio))))
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
 	return tp.Shutdown, true, nil
+}
+
+// traceSampleRatio reads OTEL_TRACES_SAMPLER_ARG or HARNESS_TRACE_SAMPLE_RATIO
+// in [0, 1], defaulting to 1.0 when unset or invalid.
+func traceSampleRatio(getenv func(string) string) float64 {
+	for _, key := range []string{"OTEL_TRACES_SAMPLER_ARG", "HARNESS_TRACE_SAMPLE_RATIO"} {
+		raw := strings.TrimSpace(getenv(key))
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !(v >= 0 && v <= 1) {
+			continue
+		}
+		return v
+	}
+	return 1.0
 }
 
 // TraceID returns the current trace ID (for audit rows), or "".

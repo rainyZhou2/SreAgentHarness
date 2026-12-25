@@ -217,6 +217,7 @@ type App struct {
 
 	env              Env
 	log              *slog.Logger
+	readyCheck       func(context.Context) error
 	broker           plugin.MessageBroker
 	worker           *kernel.Worker
 	sinks            []*eventsink.Dispatcher
@@ -287,6 +288,9 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		}
 	}()
 	a = &App{Mode: mode, Host: h, Store: store, Config: cfgFile, env: e, log: log, metrics: metrics, securityListener: listener}
+	if pool != nil {
+		a.readyCheck = pool.Ping
+	}
 
 	// telemetry
 	exporters, err := plugin.BuildAll(ctx, plugin.Telemetry, h, specs["telemetry"])
@@ -732,6 +736,7 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			PollInterval:   e.dur("HARNESS_SSE_POLL", 500*time.Millisecond),
 			ResolveProfile: h.Eval.ResolveProfile, Rules: rules.Rules, Auth: &auth.Chain{Authenticators: authns, Roles: store},
 			AuthConfig: authConfigFor(e),
+			ReadyCheck: a.readyCheck,
 			Audit:      store, Admin: store, Metrics: metrics, Plugins: func() any { return a.PluginReport() }}
 		h.Server = srv
 		exts, err := plugin.BuildAll(ctx, plugin.API, h, specs["api"])
@@ -896,6 +901,7 @@ func (a *App) Run(ctx context.Context) error {
 	} else if addr := e("HARNESS_METRICS_ADDR"); addr != "" {
 		mux := http.NewServeMux()
 		mux.Handle("GET /metrics", a.metrics.Reg.Handler())
+		api.RegisterProbes(mux, a.readyCheck, log)
 		msrv := &http.Server{Addr: addr, ReadHeaderTimeout: 5 * time.Second, Handler: mux}
 		g.Go(func() error {
 			if err := msrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

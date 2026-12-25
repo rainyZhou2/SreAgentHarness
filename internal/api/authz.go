@@ -39,7 +39,7 @@ var routeRoles = map[string]auth.Role{
 	"DELETE /api/graph/relations":              auth.Admin,
 }
 
-var publicRoutes = map[string]bool{"GET /healthz": true, "GET /metrics": true, "GET /api/auth/config": true}
+var publicRoutes = map[string]bool{"GET /healthz": true, "GET /readyz": true, "GET /metrics": true, "GET /api/auth/config": true}
 
 // RequiredRole returns the role a core route needs ("" = public).
 func RequiredRole(pattern string) (auth.Role, bool) { return (&Server{}).requiredRole(pattern) }
