@@ -2,7 +2,6 @@ package localapp
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"net"
 	"net/http"
@@ -87,7 +86,7 @@ func Doctor(ctx context.Context, o DoctorOptions) []Check {
 	// database
 	dbPath := filepath.Join(o.DataDir, "harness.db")
 	if _, err := os.Stat(dbPath); err == nil {
-		add(databaseCheck(dbPath))
+		add(databaseCheck(ctx, dbPath))
 	} else {
 		add(Check{"database", Info, "not created yet", ""})
 	}
@@ -165,30 +164,18 @@ func Doctor(ctx context.Context, o DoctorOptions) []Check {
 	return cs
 }
 
-// databaseCheck opens the database read-only: schema version and a quick
-// integrity check.
-func databaseCheck(path string) Check {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(3000)")
+func databaseCheck(ctx context.Context, path string) Check {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	v, err := localstore.InspectSQLite(ctx, path)
 	if err != nil {
 		return Check{"database", Fail, err.Error(), "restore a backup: harness local restore FILE"}
 	}
-	defer db.Close()
-	var res string
-	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&res); err != nil || res != "ok" {
-		return Check{"database", Fail, fmt.Sprintf("integrity check failed: %v %s", err, res), "restore a backup: harness local restore FILE"}
+	if v > localstore.SchemaVersion {
+		return Check{"database", Fail, fmt.Sprintf("schema v%d is newer than this build (v%d)", v, localstore.SchemaVersion), "upgrade the harness"}
 	}
-	ver := "1 (pre-versioning)"
-	var v string
-	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&v); err == nil {
-		ver = v
+	if v < localstore.SchemaVersion {
+		return Check{"database", Info, fmt.Sprintf("schema v%d will be upgraded to v%d on start (a backup copy is made first)", v, localstore.SchemaVersion), ""}
 	}
-	if v != "" && v != fmt.Sprint(localstore.SchemaVersion) {
-		var n int
-		fmt.Sscan(v, &n)
-		if n > localstore.SchemaVersion {
-			return Check{"database", Fail, fmt.Sprintf("schema v%s is newer than this build (v%d)", v, localstore.SchemaVersion), "upgrade the harness"}
-		}
-		return Check{"database", Info, fmt.Sprintf("schema v%s will be upgraded to v%d on start (a backup copy is made first)", v, localstore.SchemaVersion), ""}
-	}
-	return Check{"database", OK, "schema v" + ver + ", integrity ok", ""}
+	return Check{"database", OK, fmt.Sprintf("schema v%d, integrity ok", v), ""}
 }

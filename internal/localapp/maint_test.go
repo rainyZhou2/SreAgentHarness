@@ -3,6 +3,9 @@ package localapp
 import (
 	"archive/tar"
 	"compress/gzip"
+	"database/sql"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/localstore"
+	"go-sre-harness/internal/store/cpsql"
 )
 
 func seedDir(t *testing.T) string {
@@ -20,6 +24,14 @@ func seedDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	st.Close()
+	cp, err := cpsql.OpenSQLite(filepath.Join(dir, "controlplane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cp.DB().Exec("CREATE TABLE backup_marker(value INTEGER); INSERT INTO backup_marker VALUES (42)"); err != nil {
+		t.Fatal(err)
+	}
+	cp.Close()
 	if _, _, err := EnsureToken(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +57,7 @@ func TestBackupExcludesSecretsAndRestores(t *testing.T) {
 	dir := seedDir(t)
 	out := filepath.Join(t.TempDir(), "b.tar.gz")
 	m, err := Backup(dir, out)
-	if err != nil || m.Files < 5 {
+	if err != nil || m.Files < 6 || !m.HasControlPlane {
 		t.Fatalf("backup: %+v %v", m, err)
 	}
 	// the archive holds no credentials
@@ -66,16 +78,29 @@ func TestBackupExcludesSecretsAndRestores(t *testing.T) {
 		t.Fatal("must not overwrite an existing backup")
 	}
 
-	// Wipe an artifact, restore, and check it is back and the token survived.
+	// Wipe an artifact and controlplane.db, restore, and check both are back and the token survived.
 	_ = os.Remove(filepath.Join(dir, "artifacts/local/result/a"))
+	_ = os.Remove(filepath.Join(dir, "controlplane.db"))
 	_, tokBefore := readTok(t, dir)
-	prev, _, err := Restore(dir, out)
-	if err != nil || prev == "" {
-		t.Fatalf("restore: %q %v", prev, err)
+	prev, rm, err := Restore(dir, out)
+	if err != nil || prev == "" || !rm.HasControlPlane {
+		t.Fatalf("restore: %q %+v %v", prev, rm, err)
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "artifacts/local/result/a")); err != nil || string(b) != "answer" {
 		t.Fatalf("artifact not restored: %q %v", b, err)
 	}
+	if !fileExists(filepath.Join(dir, "controlplane.db")) {
+		t.Fatal("controlplane.db not restored")
+	}
+	cp, err := cpsql.OpenSQLite(filepath.Join(dir, "controlplane.db"))
+	if err != nil {
+		t.Fatalf("restored controlplane database must open: %v", err)
+	}
+	var value int
+	if err := cp.DB().QueryRow("SELECT value FROM backup_marker").Scan(&value); err != nil || value != 42 {
+		t.Fatalf("missing control plane data: %d %v", value, err)
+	}
+	cp.Close()
 	if _, tokAfter := readTok(t, dir); tokAfter != tokBefore {
 		t.Fatal("restore must keep the installation's token")
 	}
@@ -172,4 +197,179 @@ func TestLockRefusesSecondHolder(t *testing.T) {
 		t.Fatalf("lock must be free after release: %v", err)
 	}
 	rel2()
+}
+
+func TestRestoreChecksControlPlaneBeforeReplacingData(t *testing.T) {
+	dir := seedDir(t)
+	kernel, err := os.ReadFile(filepath.Join(dir, "harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err := os.ReadFile(filepath.Join(dir, "controlplane.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                     string
+		flag                     bool
+		kernel, payload          []byte
+		corrupt, missingArtifact bool
+	}{
+		{name: "missing", flag: true, kernel: kernel},
+		{name: "undeclared", kernel: kernel, payload: cp},
+		{name: "truncated", flag: true, kernel: kernel, payload: cp[:80]},
+		{name: "wrong database", flag: true, kernel: kernel, payload: kernel},
+		{name: "checksum", flag: true, kernel: kernel, payload: cp, corrupt: true},
+		{name: "swapped kernel", flag: true, kernel: cp, payload: cp},
+		{name: "broken kernel", kernel: kernel[:80]},
+		{name: "missing artifact", kernel: kernel, missingArtifact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := seedDir(t)
+			victim := filepath.Join(dir, "keep")
+			if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "test.tgz")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gz := gzip.NewWriter(f)
+			tw := tar.NewWriter(gz)
+			m := BackupManifest{Format: backupFormat, SchemaVersion: localstore.SchemaVersion, HasControlPlane: tc.flag, Files: 1, Bytes: int64(len(tc.kernel))}
+			if tc.missingArtifact {
+				m.Files++
+				m.Bytes++
+			}
+			put := func(name string, b []byte) {
+				if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Size: int64(len(b))}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tw.Write(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("harness.db", tc.kernel)
+			if tc.payload != nil {
+				put("controlplane.db", tc.payload)
+				m.Files++
+				m.Bytes += int64(len(tc.payload))
+			}
+			mb, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put("manifest.json", mb)
+			for _, w := range []io.Closer{tw, gz, f} {
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.corrupt {
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b[len(b)-8] ^= 1
+				if err := os.WriteFile(path, b, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := Restore(dir, path); err == nil || !fileExists(victim) {
+				t.Fatalf("accepted invalid backup or touched live directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestLegacyBackupWithoutControlPlane(t *testing.T) {
+	dir := seedDir(t)
+	if err := os.Remove(filepath.Join(dir, "controlplane.db")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "legacy.tgz")
+	if m, err := Backup(dir, path); err != nil || m.HasControlPlane {
+		t.Fatalf("backup: %+v %v", m, err)
+	}
+	dst := filepath.Join(t.TempDir(), "new")
+	if _, m, err := Restore(dst, path); err != nil || m.HasControlPlane || fileExists(filepath.Join(dst, "controlplane.db")) {
+		t.Fatalf("restore: %+v %v", m, err)
+	}
+}
+
+func TestRestorePreservesExistingControlPlaneOnly(t *testing.T) {
+	dir := seedDir(t)
+	path := filepath.Join(t.TempDir(), "backup.tgz")
+	if _, err := Backup(dir, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "harness.db")); err != nil {
+		t.Fatal(err)
+	}
+	prev, _, err := Restore(dir, path)
+	if err != nil || prev == "" || !fileExists(filepath.Join(prev, "controlplane.db")) {
+		t.Fatalf("previous database lost: %q %v", prev, err)
+	}
+}
+
+func TestRestoreKeepsLiveDataWhenCredentialCannotBeRead(t *testing.T) {
+	dir := seedDir(t)
+	path := filepath.Join(t.TempDir(), "backup.tgz")
+	if _, err := Backup(dir, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "local.env"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Restore(dir, path); err == nil || !fileExists(filepath.Join(dir, "local.env")) {
+		t.Fatalf("replaced installation despite unreadable credentials: %v", err)
+	}
+}
+
+func TestBackupRejectsWrongControlPlane(t *testing.T) {
+	dir := seedDir(t)
+	kernel, err := os.ReadFile(filepath.Join(dir, "harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "controlplane.db"), kernel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "backup.tgz")
+	if _, err := Backup(dir, path); err == nil || fileExists(path) {
+		t.Fatalf("produced an unusable backup: %v", err)
+	}
+}
+
+func TestBackupChecksActualKernelVersion(t *testing.T) {
+	for _, tc := range []struct {
+		change  string
+		allowed bool
+	}{
+		{"DROP TABLE meta", true},
+		{"UPDATE meta SET value='999' WHERE key='schema_version'", false},
+		{"UPDATE meta SET value='invalid' WHERE key='schema_version'", false},
+	} {
+		dir := seedDir(t)
+		db, err := sql.Open("sqlite", filepath.Join(dir, "harness.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(tc.change)
+		closeErr := db.Close()
+		if err != nil || closeErr != nil {
+			t.Fatal(err, closeErr)
+		}
+		path := filepath.Join(t.TempDir(), "backup.tgz")
+		_, err = Backup(dir, path)
+		if (err == nil) != tc.allowed {
+			t.Fatalf("backup after %s: %v", tc.change, err)
+		}
+		if tc.allowed {
+			if _, _, err := Restore(filepath.Join(t.TempDir(), "dst"), path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }

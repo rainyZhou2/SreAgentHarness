@@ -33,6 +33,56 @@ type Upgrade struct {
 	Backup   string
 }
 
+// InspectSQLite checks a kernel database without creating tables or running migrations.
+func InspectSQLite(ctx context.Context, path string) (int, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(3000)")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var result string
+	if err := db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&result); err != nil {
+		return 0, err
+	}
+	if result != "ok" {
+		return 0, errors.New("SQLite consistency check failed")
+	}
+	var kernel, meta bool
+	const tables = `SELECT count(*) = 2,
+		EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')
+		FROM sqlite_master WHERE type='table' AND name IN ('objects','event_index')`
+	if err := db.QueryRowContext(ctx, tables).Scan(&kernel, &meta); err != nil {
+		return 0, err
+	}
+	if !kernel {
+		return 0, errors.New("missing local kernel tables")
+	}
+	if !meta {
+		return 1, nil
+	}
+	version, _, err := readSchemaVersion(ctx, db)
+	return version, err
+}
+
+func readSchemaVersion(ctx context.Context, db *sql.DB) (int, bool, error) {
+	cur := 1
+	versioned := true
+	var raw string
+	switch err := db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='schema_version'`).Scan(&raw); {
+	case errors.Is(err, sql.ErrNoRows):
+		versioned = false
+	case err != nil:
+		return 0, false, err
+	default:
+		v, perr := strconv.Atoi(raw)
+		if perr != nil || v < 1 {
+			return 0, false, fmt.Errorf("local database has an invalid schema version %q", raw)
+		}
+		cur = v
+	}
+	return cur, versioned, nil
+}
+
 // ensureSchema records and checks the schema version. A database without a
 // version is a pre-versioning v1 database. A newer one is refused rather
 // than risk silently mangling data the old code cannot read.
@@ -42,20 +92,9 @@ func ensureSchema(db *sql.DB, path string) (*Upgrade, error) {
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		return nil, err
 	}
-	cur := 1
-	versioned := true
-	var raw string
-	switch err := db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='schema_version'`).Scan(&raw); {
-	case errors.Is(err, sql.ErrNoRows):
-		versioned = false
-	case err != nil:
+	cur, versioned, err := readSchemaVersion(ctx, db)
+	if err != nil {
 		return nil, err
-	default:
-		v, perr := strconv.Atoi(raw)
-		if perr != nil || v < 1 {
-			return nil, fmt.Errorf("local database has an invalid schema version %q", raw)
-		}
-		cur = v
 	}
 	if cur > currentSchema {
 		return nil, fmt.Errorf("%w (schema v%d, this build reads v%d): upgrade the harness or restore a backup",

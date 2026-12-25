@@ -64,6 +64,31 @@ func OpenPostgres(pool *pgxpool.Pool) *Store {
 //go:embed sqlite/*.sql
 var sqliteFiles embed.FS
 
+// ValidateSQLiteSnapshot checks a restored copy without creating tables or running migrations.
+func ValidateSQLiteSnapshot(ctx context.Context, path string) error {
+	db, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var result string
+	if err := db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&result); err != nil {
+		return err
+	}
+	if result != "ok" {
+		return errors.New("SQLite consistency check failed")
+	}
+	var version string
+	if err := db.QueryRowContext(ctx, "SELECT version FROM cp_schema_migrations ORDER BY version DESC LIMIT 1").Scan(&version); err != nil {
+		return err
+	}
+	if _, err := sqliteFiles.ReadFile("sqlite/" + version + ".sql"); err != nil {
+		return fmt.Errorf("unknown control plane schema %q", version)
+	}
+	var exists bool
+	return db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM agent_works)").Scan(&exists)
+}
+
 // OpenSQLite opens (creating if needed) a SQLite control-plane database and
 // applies its schema migrations.
 func OpenSQLite(path string) (*Store, error) {
