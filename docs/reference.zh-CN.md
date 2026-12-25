@@ -19,10 +19,12 @@
 | `harness memory curate \| suggestions \| apply ID \| dismiss ID` | 查找值得搁置的记忆并审核建议（见“记忆整理”）。`apply` 把它们置为 STALE，恢复需要新证据和重新机器验证；`dismiss` 保留它们，同一发现不会再次提出。 |
 | `harness compact-eval [-runs N]` | 用固定的排障历史衡量压缩器保留了什么：关键事实召回、模型看到的内容、引用保留、注入泄漏。未配置模型时只测确定性基线，并明确说明模型压缩器没有运行。 |
 | `harness local doctor` | 检查数据目录、token、数据库完整性与版本、端口、磁盘占用、模型密钥和 Prometheus；有失败项时退出码为 1。 |
-| `harness local backup [-out F]` | 运行中也能做一致性备份（数据库快照、事件日志、产物）；备份不含 token 和 API key。 |
+| `harness local backup [-out F]` | 为 `harness.db` 和存在的默认 `controlplane.db` 创建快照，并复制配置、事件归档和产物。令牌文件与 `local.env` 保留在本机。 |
 | `harness local restore FILE` | 恢复备份；原数据目录保留为 `<dir>.before-restore-<时间>`，凭据保留在本机安装上。 |
 | `harness local prune [-older-than 30d] [-yes]` | 删除过期的仅用于回放的产物（完整提示词、原始模型响应、清单）；运行结果、步骤、工具输出、记忆和事件日志保留。不加 `-yes` 只预览。 |
 | `harness version` | 构建版本。 |
+
+如果两次快照期间内核数据库发生变化，请暂停写入后重试。备份内容可能包含敏感数据，请妥善保管。通过 `HARNESS_CONTROLPLANE_DB` 指定的外部数据库需单独备份。恢复工具兼容没有控制平面的旧备份，此类备份不含 Work 和 Action 历史。备份和恢复都会检查两个数据库快照。清单声明的数据库缺失、文件数量或总大小与清单不符、现有凭据无法读取时，恢复会在替换目录前停止。
 
 同一数据目录同一时间只能有一个 harness（加锁，第二个会被拒绝）。数据库记录结构版本：升级前会先复制为 `harness.db.v<N>.bak`，由更新版本写入的数据库会被拒绝而不是被改写。配置了真实模型时，长时间诊断会用模型生成的摘要压缩历史（`HARNESS_LOCAL_LLM_COMPACT=off` 可保持确定性摘要）：`obs:stepN` 引用会保留，工具输出作为数据传入，模型失败会回退到确定性摘要；被拒绝、失败和已执行动作的事实仍由内核自己追加。模型看到的是每段长输出的“显著摘录”（罕见行和故障词行，加上头尾），而不是前几百字节，所以埋在日志深处的关键行也能到达模型。
 
@@ -105,6 +107,11 @@ docker compose -f deploy/docker-compose.yml up --build
 通过 `GET /api/works/{id}/experience` 读取事故记录。审批人通过 `POST /api/works/{id}/experience/review` 提交绑定证据的复核。租户级指标见 `GET /api/incident-metrics`。另见 [Go 客户端](../pkg/workclient/)和[复核流程](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐)。
 
 ## 生产部署基线
+
+- **健康检查** 使用 `GET /healthz` 检查进程存活，`GET /readyz` 检查就绪。团队模式下就绪检查给 PostgreSQL 两秒响应时间，失败返回 503。Worker 和 Scheduler 通过指标端口提供这两个接口。本地模式不检查 PostgreSQL。
+- **认证** 生产部署层级或 `HARNESS_ENVIRONMENT=production` 会在合并文件配置后拒绝启用 `dev` 认证，关闭 Work 引擎也生效。仅使用旧的 `HARNESS_ENV=prod` 或 `production` 时，仍允许显式设置 `HARNESS_ALLOW_DEV_AUTH=true`。升级前请配置 Token 或 OIDC。
+- **事件接入** 先在 `work.event_sources` 声明发送方，再将 `work.require_source_policy` 设为 `true`。此时 `POST /api/events` 和 `POST /api/sources/{source}/events` 都会拒绝未声明的来源。默认沿用 API 权限。需要签名时，设置 `require_signed` 并用 `secret_env` 指定密钥环境变量名。请求头 `X-Harness-Signature` 的值为 `sha256=` 加原始请求体的十六进制 HMAC-SHA256。已配置密钥的来源始终校验签名。回滚到旧版配置解析器前先移除新增字段。
+- **过载与追踪** 监控 `harness_local_wakeup_drops_total` 的 `buffer_full` 和 `redelivery_full`。对账流程可再次唤醒待处理任务。流式分段默认最多并发写入 16 段，满载时可能跳过分段并记录警告，最终结果以已提交的记录为准。OTLP 根采样比例依次检查 `OTEL_TRACES_SAMPLER_ARG` 和 `HARNESS_TRACE_SAMPLE_RATIO`，接受 0 到 1，默认值为 1。
 
 - **存储拓扑**：Local 使用 SQLite 与本地 Artifact；Team 使用 PostgreSQL、S3／MinIO 和 NATS JetStream，按 API、Worker、Scheduler 角色拆分进程并共享同一领域契约。
 - **Artifact 保留**：受管保留统一检查业务引用、`retain_until` 和 legal hold，并通过可恢复租约清理；相同前缀的外部 bucket lifecycle 自动到期保持关闭，由数据库引用与保留策略统一决定删除。
