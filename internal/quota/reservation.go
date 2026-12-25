@@ -128,7 +128,8 @@ func (b Budget) Free() int64 {
 
 // Errors.
 var (
-	ErrInvalid = errors.New("invalid quota request")
+	ErrInvalid  = errors.New("invalid quota request")
+	ErrRollback = errors.New("quota reservation rollback failed")
 	// ErrExhausted: the budget has no room for the request.
 	ErrExhausted = errors.New("admission budget exhausted")
 	// ErrFenced: the reservation is gone or belongs to a newer owner.
@@ -173,9 +174,14 @@ func Group(ctx context.Context, s Store, reqs ...LeaseRequest) ([]Reservation, e
 	for _, r := range reqs {
 		res, err := s.Reserve(ctx, r)
 		if err != nil {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
 			for _, h := range held {
-				if !h.Existing {
-					_ = s.Release(context.WithoutCancel(ctx), h.TenantID, h.ID, h.Token)
+				if h.Existing {
+					continue
+				}
+				if releaseErr := s.Release(rctx, h.TenantID, h.ID, h.Token); releaseErr != nil && !errors.Is(releaseErr, ErrFenced) {
+					err = errors.Join(err, fmt.Errorf("%w: %w", ErrRollback, releaseErr))
 				}
 			}
 			return nil, err

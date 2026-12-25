@@ -686,6 +686,9 @@ func (o *Orchestrator) admit(ctx context.Context, w *work.Work, stage work.Stage
 		reqs = append(reqs, r)
 	}
 	held, err := quota.Group(ctx, o.Store, reqs...)
+	if errors.Is(err, quota.ErrRollback) {
+		return nil, "", err
+	}
 	var ex *quota.ExhaustedError
 	switch {
 	case errors.As(err, &ex):

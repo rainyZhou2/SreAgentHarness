@@ -118,7 +118,9 @@ func ConfigureRLS(cfg *pgxpool.Config) {
 		return err == nil, nil
 	}
 	cfg.AfterRelease = func(c *pgx.Conn) bool {
-		_, err := c.Exec(context.Background(), `SELECT set_config('app.tenant_id', '', false)`)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := c.Exec(ctx, `SELECT set_config('app.tenant_id', '', false)`)
 		return err == nil
 	}
 }
