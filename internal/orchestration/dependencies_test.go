@@ -14,7 +14,7 @@ import (
 // import adapters to exercise integration contracts without reversing a runtime
 // dependency. Rules live in docs/architecture/PACKAGE_DEPENDENCY_RULES.md.
 func TestPackageDependencyBoundaries(t *testing.T) {
-	for _, pkg := range []string{"domain", "work", "evidence", "outcome", "orchestration", "kernel"} {
+	for _, pkg := range []string{"domain", "work", "evidence", "outcome", "orchestration", "kernel", "action", "policy", "security", "world"} {
 		t.Run(pkg, func(t *testing.T) {
 			err := filepath.WalkDir(filepath.Join("..", pkg), func(path string, entry fs.DirEntry, err error) error {
 				if err != nil {
@@ -55,6 +55,12 @@ func TestDependencyRules(t *testing.T) {
 		{"orchestration", "go-sre-harness/internal/workapi", true},
 		{"orchestration", "go-sre-harness/internal/workengine/adapters", true},
 		{"orchestration", "go-sre-harness/internal/store/cpsql", false}, // documented debt
+		{"action", "go.opentelemetry.io/otel/trace", false},
+		{"world", "go.opentelemetry.io/otel/attribute", false},
+		{"action", "github.com/jackc/pgx/v5", true},
+		{"world", "google.golang.org/grpc", true},
+		{"security", "go-sre-harness/internal/kernel", true},
+		{"policy", "go-sre-harness/internal/store/pg", true},
 		{"domain", "database/sql/driver", true},
 		{"domain", "net/http", true},
 		{"work", "go-sre-harness/internal/api", true},
@@ -96,7 +102,7 @@ func forbiddenDependency(pkg, imported string) bool {
 	switch pkg {
 	case "orchestration":
 		forbidden = []string{"internal/kernel", "internal/api", "internal/workapi", "internal/workengine"}
-	case "domain", "work", "evidence", "outcome", "kernel":
+	case "domain", "work", "evidence", "outcome", "kernel", "action", "policy", "security", "world":
 		forbidden = []string{
 			"internal/api", "internal/workapi", "internal/store", "internal/localstore",
 			"internal/app", "internal/localapp", "internal/workengine", "internal/orchestration",
@@ -106,8 +112,12 @@ func forbiddenDependency(pkg, imported string) bool {
 			forbidden = append(forbidden, "internal/work")
 		} else {
 			forbidden = append(forbidden, "internal/kernel")
-			// Contracts currently use only standard-library and repository
-			// contract imports. Keep external SDKs behind consumer-owned ports.
+			if pkg == "action" || pkg == "world" {
+				switch imported {
+				case "go.opentelemetry.io/otel/attribute", "go.opentelemetry.io/otel/codes", "go.opentelemetry.io/otel/trace":
+					return false
+				}
+			}
 			root, _, _ := strings.Cut(imported, "/")
 			if strings.Contains(root, ".") {
 				return true
