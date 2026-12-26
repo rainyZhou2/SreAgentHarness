@@ -32,7 +32,8 @@ type PrometheusConfig struct {
 	// replaced from the target ref, escaped for a label matcher. A query
 	// not listed here is refused: the model never writes PromQL that
 	// verifies its own success.
-	Queries map[string]string `json:"queries"`
+	Queries               map[string]string `json:"queries"`
+	ScrapeIntervalSeconds int64             `json:"scrape_interval_seconds,omitempty"`
 	// SubjectLabels maps alert labels to subjects (see subjectFromLabels).
 	SubjectLabels SubjectMapping `json:"subject_labels,omitempty"`
 	// CollectEvery is the alert collection interval (default 60s, 0 off).
@@ -86,6 +87,9 @@ type prometheus struct {
 }
 
 func newPrometheus(cfg PrometheusConfig) (*prometheus, error) {
+	if cfg.ScrapeIntervalSeconds < 0 || cfg.ScrapeIntervalSeconds > 3600 {
+		return nil, fmt.Errorf("prometheus: invalid scrape interval")
+	}
 	c, err := capability.NewClient(cfg.HTTPConfig)
 	if err != nil {
 		return nil, fmt.Errorf("prometheus: %w", err)
@@ -260,7 +264,7 @@ func (p *prometheus) QueryRange(ctx context.Context, q outcome.MetricQuery) (out
 	if err != nil {
 		return outcome.MetricResult{}, err
 	}
-	res, err := (promAPI{p.c}).rangeQuery(ctx, expr, q)
+	res, err := (promAPI{p.c}).rangeWithInterval(ctx, expr, q, p.cfg.ScrapeIntervalSeconds)
 	if err == nil && len(res.Samples) == 0 {
 		return res, fmt.Errorf("prometheus: query %s returned no samples", q.Query)
 	}
@@ -325,11 +329,17 @@ func validatePromRange(span time.Duration) error {
 }
 
 func (p promAPI) rangeQuery(ctx context.Context, expr string, q outcome.MetricQuery) (outcome.MetricResult, error) {
+	return p.rangeWithInterval(ctx, expr, q, 0)
+}
+func (p promAPI) rangeWithInterval(ctx context.Context, expr string, q outcome.MetricQuery, interval int64) (outcome.MetricResult, error) {
 	span := q.End.Sub(q.Start)
 	if err := validatePromRange(span); err != nil {
 		return outcome.MetricResult{}, err
 	}
 	step := promStepSeconds(span)
+	if interval > 0 {
+		step = max(interval, int64(span/(120*time.Second)))
+	}
 	var m promMatrix
 	if err := p.c.Get(ctx, "/api/v1/query_range", url.Values{"query": {expr},
 		"start": {strconv.FormatInt(q.Start.Unix(), 10)}, "end": {strconv.FormatInt(q.End.Unix(), 10)},

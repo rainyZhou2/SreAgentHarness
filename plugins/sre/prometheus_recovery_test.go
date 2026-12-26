@@ -35,3 +35,25 @@ func TestServiceRecoveryRequiresFinalPrometheusStep(t *testing.T) {
 		})
 	}
 }
+
+func TestShortRecoveryWindowUsesConfiguredSampling(t *testing.T) {
+	srv := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("step") != "2" {
+			t.Error("wrong interval")
+		}
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"matrix","result":[{"values":[[1002,"1"],[1004,"1"],[1014,"1"]]}]}}`)
+	})
+	cfg := PrometheusConfig{HTTPConfig: capability.HTTPConfig{URL: srv.URL}, Queries: map[string]string{"ready": "up"}, ScrapeIntervalSeconds: 2}
+	p, err := newPrometheus(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.QueryRange(t.Context(), outcome.MetricQuery{TargetRef: "service://prod/cart", Query: "ready", Start: time.Unix(1000, 0), End: time.Unix(1015, 0)})
+	if err != nil || len(res.Samples) != 3 {
+		t.Fatal(res, err)
+	}
+	cfg.ScrapeIntervalSeconds = -1
+	if _, err := newPrometheus(cfg); err == nil {
+		t.Fatal("negative interval")
+	}
+}

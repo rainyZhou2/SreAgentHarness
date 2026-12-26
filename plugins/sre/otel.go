@@ -206,6 +206,29 @@ func (t jaegerTrace) hasError() bool {
 	return false
 }
 
+// A handled child error is still useful diagnostic evidence, but does not
+// indicate failure of the entry request. Partial or ambiguous roots do not count.
+func (t jaegerTrace) rootObservation(service string, start, end time.Time) (time.Time, bool) {
+	var root *jaegerSpan
+	for i := range t.Spans {
+		if !t.Spans[i].root() {
+			continue
+		}
+		if root != nil {
+			return time.Time{}, false
+		}
+		root = &t.Spans[i]
+	}
+	if t.TraceID == "" || root == nil || root.SpanID == "" || root.Duration <= 0 || t.Processes[root.ProcessID].ServiceName != service {
+		return time.Time{}, false
+	}
+	at := time.UnixMicro(root.StartTime).UTC()
+	if at.Before(start) || !at.Before(end) {
+		return time.Time{}, false
+	}
+	return at, root.hasError()
+}
+
 func (t jaegerTrace) lastObservation(service string, start, end time.Time) time.Time {
 	var last time.Time
 	for _, s := range t.Spans {
@@ -237,8 +260,8 @@ func (o *otel) traces(ctx context.Context, service, operation string, start, end
 }
 
 func (o *otel) ValidateMetricQuery(_, name string, span time.Duration) error {
-	if name != "trace_error_ratio" {
-		return fmt.Errorf("otel: unknown query %q (supported: trace_error_ratio)", name)
+	if name != "trace_error_ratio" && name != "trace_root_error_ratio" {
+		return fmt.Errorf("otel: unknown query %q (supported: trace_error_ratio, trace_root_error_ratio)", name)
 	}
 	if span <= 0 || span > 6*time.Hour {
 		return fmt.Errorf("otel: range must be within (0, 6h]")
@@ -272,7 +295,13 @@ func (o *otel) QueryRange(ctx context.Context, q outcome.MetricQuery) (outcome.M
 		var last time.Time
 		bad, observed := 0, 0
 		for _, t := range ts {
-			at := t.lastObservation(svc, s, e)
+			var at time.Time
+			var failed bool
+			if q.Query == "trace_root_error_ratio" {
+				at, failed = t.rootObservation(svc, s, e)
+			} else {
+				at, failed = t.lastObservation(svc, s, e), t.hasError()
+			}
 			if at.IsZero() {
 				continue
 			}
@@ -280,7 +309,7 @@ func (o *otel) QueryRange(ctx context.Context, q outcome.MetricQuery) (outcome.M
 				last = at
 			}
 			observed++
-			if t.hasError() {
+			if failed {
 				bad++
 			}
 		}

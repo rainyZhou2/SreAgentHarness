@@ -130,3 +130,42 @@ func TestTraceRecoveryUsesOverlappingObservations(t *testing.T) {
 		t.Fatal("observation gap carried stabilization")
 	}
 }
+
+func TestRootTraceRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, service, extra string
+		want                 float64
+	}{
+		{"handled", "checkout", "", 0},
+		{"outward failure", "checkout", `,"tags":[{"key":"error","value":true}]`, 1},
+		{"unrelated root", "another", "", -1},
+		{"no root", "checkout", `,"references":[{"refType":"CHILD_OF"}]`, -1},
+		{"ambiguous root", "checkout", `},{"spanID":"3","processID":"a","startTime":1190000000,"duration":100`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := serve(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"data":[{"traceID":"t1","processes":{"a":{"serviceName":"%s"},"b":{"serviceName":"checkout"}},"spans":[{"spanID":"1","processID":"a","startTime":1190000000,"duration":100%s},{"spanID":"2","processID":"b","startTime":1190000001,"references":[{"refType":"CHILD_OF"}],"tags":[{"key":"otel.status_code","value":"ERROR"}]}]}]}`, tc.service, tc.extra)
+			})
+			o, err := newOTel(OTelConfig{HTTPConfig: capability.HTTPConfig{URL: srv.URL}, Namespace: "prod"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := outcome.MetricQuery{Query: "trace_root_error_ratio", TargetRef: "service://prod/checkout", Start: time.Unix(1140, 0), End: time.Unix(1200, 0)}
+			res, err := o.QueryRange(t.Context(), q)
+			if tc.want < 0 {
+				if err == nil {
+					t.Fatal("missing root accepted")
+				}
+				return
+			}
+			if err != nil || len(res.Samples) != 1 || res.Samples[0].V != tc.want {
+				t.Fatal(res, err)
+			}
+			q.Query = "trace_error_ratio"
+			res, err = o.QueryRange(t.Context(), q)
+			if err != nil || len(res.Samples) != 1 || res.Samples[0].V != 1 {
+				t.Fatal("lost dependency error", res, err)
+			}
+		})
+	}
+}
