@@ -11,6 +11,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
@@ -146,6 +147,7 @@ func (s *Service) shed(ctx context.Context, req CreateRequest, tpl work.Template
 
 // CommandRequest is an operator command.
 type CommandRequest struct {
+	Approver        bool            `json:"-"`
 	TenantID        string          `json:"-"`
 	WorkID          string          `json:"-"`
 	ActorID         string          `json:"-"`
@@ -158,6 +160,7 @@ type CommandRequest struct {
 
 // CommandPayload are the per-command options.
 type CommandPayload struct {
+	Incident *duty.Command `json:"incident,omitempty"`
 	// replan: stage id to restart from (default: current stage).
 	Stage string `json:"stage,omitempty"`
 	// resolve: retry the current stage in a new generation, or skip it.
@@ -202,6 +205,22 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 		P    CommandPayload
 		V    int64
 	}{req.Type, reason, p, req.ExpectedVersion})
+	if req.Type == work.CmdIncident {
+		if req.ActorID == "" || req.ExpectedVersion <= 0 || p.Incident == nil || p.Incident.Generation < 1 {
+			return work.Work{}, duty.ErrInvalid
+		}
+		if (p.Incident.Operation == "publish" || p.Incident.Operation == "resolve_notice") && !req.Approver {
+			return work.Work{}, duty.ErrDenied
+		}
+		reqHash = cpkit.MustHash([2]string{req.ActorID, reqHash})
+		m := work.Mutation{TenantID: req.TenantID, WorkID: req.WorkID, ExpectedVersion: req.ExpectedVersion, ActorType: "user", ActorID: req.ActorID, Now: now,
+			Command: &work.CommandRecord{Key: req.IdempotencyKey, Type: req.Type, RequestHash: reqHash}}
+		updated, _, err := s.Store.ApplyDuty(ctx, m, duty.Input{Command: *p.Incident, Approver: req.Approver})
+		return updated, err
+	}
+	if p.Incident != nil {
+		return work.Work{}, duty.ErrInvalid
+	}
 	if prev, hash, ok, err := s.Store.CommandResult(ctx, req.TenantID, req.WorkID, req.IdempotencyKey); err != nil {
 		return work.Work{}, err
 	} else if ok {

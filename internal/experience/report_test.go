@@ -7,6 +7,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 )
@@ -185,4 +186,8 @@ func TestReopenRetainsPriorRisksWithoutReusingOldHypotheses(t *testing.T) {
 			t.Fatalf("generation=%d hypotheses=%v unresolved=%t err=%v", generation, s.Hypotheses, s.Unresolved, err)
 		}
 	}
+}
+
+func (recoveryHistory) IncidentDuty(context.Context, string, string) (*duty.State, error) {
+	return nil, nil
 }

@@ -42,14 +42,15 @@ func Transition(from, to Status) error {
 
 // Operator command types (POST /api/works/{id}/commands).
 const (
-	CmdPause   = "pause"   // → SUSPENDED
-	CmdResume  = "resume"  // SUSPENDED → ACTIVE
-	CmdCancel  = "cancel"  // → CANCELLED (owner runs are cancelled; dispatched effects are not undone)
-	CmdReplan  = "replan"  // restart the current stage in a new generation
-	CmdResolve = "resolve" // BLOCKED → ACTIVE after a human fixed the blocker
-	CmdConfirm = "confirm" // record a human objective decision
-	CmdReopen  = "reopen"  // terminal → ACTIVE, new generation, stage 0
-	CmdWake    = "wake"    // ask the orchestrator to re-evaluate now
+	CmdIncident = "incident"
+	CmdPause    = "pause"   // → SUSPENDED
+	CmdResume   = "resume"  // SUSPENDED → ACTIVE
+	CmdCancel   = "cancel"  // → CANCELLED (owner runs are cancelled; dispatched effects are not undone)
+	CmdReplan   = "replan"  // restart the current stage in a new generation
+	CmdResolve  = "resolve" // BLOCKED → ACTIVE after a human fixed the blocker
+	CmdConfirm  = "confirm" // record a human objective decision
+	CmdReopen   = "reopen"  // terminal → ACTIVE, new generation, stage 0
+	CmdWake     = "wake"    // ask the orchestrator to re-evaluate now
 	// CmdSetQueue moves a Work to another scheduling queue (escalation or
 	// de-escalation by an operator; recorded on the timeline).
 	CmdSetQueue = "set_queue"
@@ -58,7 +59,7 @@ const (
 // ValidCommand reports whether t is an operator command.
 func ValidCommand(t string) bool {
 	switch t {
-	case CmdPause, CmdResume, CmdCancel, CmdReplan, CmdResolve, CmdConfirm, CmdReopen, CmdWake, CmdSetQueue:
+	case CmdIncident, CmdPause, CmdResume, CmdCancel, CmdReplan, CmdResolve, CmdConfirm, CmdReopen, CmdWake, CmdSetQueue:
 		return true
 	}
 	return false

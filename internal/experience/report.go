@@ -81,6 +81,10 @@ func (m *Metric) count(hit bool) {
 }
 
 type Report struct {
+	Detection       Metric                `json:"symptom_to_detection_seconds"`
+	Acknowledgement Metric                `json:"symptom_to_ack_seconds"`
+	Mitigation      Metric                `json:"symptom_to_mitigation_seconds"`
+	Sustained       Metric                `json:"symptom_to_sustained_recovery_seconds"`
 	Incidents       int                   `json:"incidents"`
 	Incomplete      int                   `json:"excluded_incomplete"`
 	RCA             Metric                `json:"rca_accuracy"`
@@ -156,6 +160,20 @@ func (a *aggregate) add(s Sample) {
 		return
 	}
 	a.report.Incidents++
+	if times := s.SymptomSeconds; times != nil {
+		if times.Detection != nil {
+			a.report.Detection.add(*times.Detection)
+		}
+		if times.Acknowledgement != nil {
+			a.report.Acknowledgement.add(*times.Acknowledgement)
+		}
+		if times.Mitigation != nil {
+			a.report.Mitigation.add(*times.Mitigation)
+		}
+		if times.Recovery != nil {
+			a.report.Sustained.add(*times.Recovery)
+		}
+	}
 	recovered := s.RecoverySeconds != nil
 	a.report.Verified.count(recovered)
 	if recovered {

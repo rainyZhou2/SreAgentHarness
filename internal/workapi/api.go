@@ -57,6 +57,7 @@ import (
 	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/impact"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/observability"
 	"go-sre-harness/internal/orchestration"
@@ -204,6 +205,12 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var te *work.TransitionError
 	switch {
+	case errors.Is(err, duty.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, "invalid_incident_command", duty.ErrInvalid.Error())
+	case errors.Is(err, duty.ErrConflict):
+		writeErr(w, http.StatusConflict, "incident_conflict", duty.ErrConflict.Error())
+	case errors.Is(err, duty.ErrDenied):
+		writeErr(w, http.StatusForbidden, "forbidden", duty.ErrDenied.Error())
 	case errors.Is(err, orchestration.ErrOverloaded):
 		w.Header().Set("Retry-After", "30")
 		writeErr(w, http.StatusTooManyRequests, "overloaded", err.Error())
@@ -660,6 +667,7 @@ func (a *API) command(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	req.Approver = p.Has(auth.Approver)
 	wk, err := a.Service.Command(r.Context(), req)
 	if err != nil {
 		a.fail(w, r, err)

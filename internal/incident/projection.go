@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 )
@@ -39,6 +40,8 @@ type ChildView struct {
 
 // Projection contains independent Incident dimensions at one read time.
 type Projection struct {
+	Duty                        *duty.State             `json:"duty,omitempty"`
+	SymptomSeconds              *duty.Timing            `json:"symptom_seconds,omitempty"`
 	Handoff                     Handoff                 `json:"handoff"`
 	WorkID                      string                  `json:"work_id"`
 	Generation                  int                     `json:"generation"`

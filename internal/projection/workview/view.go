@@ -8,6 +8,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/incident"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/protocol"
 	"go-sre-harness/internal/work"
 )
@@ -15,6 +16,7 @@ import (
 // Ledger is read from a single database snapshot.
 type Ledger interface {
 	incident.Store
+	IncidentDuty(context.Context, string, string) (*duty.State, error)
 	GoalSubjectRefs(context.Context, string, string) ([]string, error)
 	GetWork(context.Context, string, string) (work.Work, error)
 	UnmetDependencies(context.Context, string, string) ([]string, error)
@@ -90,6 +92,17 @@ func Project(ctx context.Context, ledger Ledger, tenant, id string, now time.Tim
 		projection, err := in.Project(ctx, ledger, wk, now, allowed)
 		if err != nil {
 			return protocol.View{}, err
+		}
+		if wk.ParentID == "" {
+			state, err := ledger.IncidentDuty(ctx, tenant, id)
+			if err != nil {
+				return protocol.View{}, err
+			}
+			if state != nil && state.Generation == wk.Generation {
+				projection.Duty = state
+				times := projection.Recovery.Timing(*state)
+				projection.SymptomSeconds = &times
+			}
 		}
 		v.Incident = &projection
 	}

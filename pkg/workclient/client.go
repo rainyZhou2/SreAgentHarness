@@ -25,6 +25,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/protocol"
@@ -43,6 +44,8 @@ type (
 	LinkCauseRequest = orchestration.LinkCauseRequest
 	Command          = orchestration.CommandRequest
 	CommandOpts      = orchestration.CommandPayload
+	IncidentCommand  = duty.Command
+	IncidentImpact   = duty.Impact
 	Envelope         = eventing.Envelope
 	InboxRecord      = eventing.Record
 	Action           = action.Record

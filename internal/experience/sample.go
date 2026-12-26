@@ -11,6 +11,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/incident"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/work"
@@ -18,6 +19,7 @@ import (
 )
 
 type Ledger interface {
+	IncidentDuty(context.Context, string, string) (*duty.State, error)
 	workeval.Ledger
 	WorkGraph(context.Context, string, string) (work.Graph, error)
 	SecondaryIncidentsFor(context.Context, string, string) ([]work.SecondaryIncident, error)
@@ -59,8 +61,9 @@ type Measurement struct {
 	Value      float64    `json:"value"`
 }
 type Sample struct {
-	GoalHash         string `json:"goal_hash,omitempty"`
-	TemplateHash     string `json:"template_hash"`
+	SymptomSeconds   *duty.Timing `json:"symptom_seconds,omitempty"`
+	GoalHash         string       `json:"goal_hash,omitempty"`
+	TemplateHash     string       `json:"template_hash"`
 	lastSeq          int64
 	EvidenceSnapshot string        `json:"evidence_snapshot"`
 	Scope            []string      `json:"resource_scope"`
@@ -314,6 +317,16 @@ func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.T
 	}
 	if len(evals) == 500 {
 		d.Incomplete = true
+	}
+	if id == d.WorkID && w.Kind == work.KindIncident {
+		state, err := l.IncidentDuty(ctx, t, id)
+		if err != nil {
+			return err
+		}
+		if state != nil && state.Generation == w.Generation {
+			timing := incident.MachineTiming(*state, w, evals)
+			d.SymptomSeconds = &timing
+		}
 	}
 	if spec := w.SuccessSpec(); spec != nil {
 		current := w.CurrentOutcomes(evals)
