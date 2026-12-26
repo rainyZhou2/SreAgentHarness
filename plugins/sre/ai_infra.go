@@ -74,7 +74,7 @@ type InferenceService struct {
 	StreamBreakSLO float64 `json:"stream_break_slo_ratio,omitempty"`
 	// ParallelIncident overrides AIInfraConfig.ParallelIncident for this service.
 	ParallelIncident *bool `json:"parallel_incident,omitempty"`
-	// Metrics overrides the engine's series names by key (ttft, tpot, e2e,
+	// Metrics overrides the engine's series names by key (ttft, tpot, itl, e2e,
 	// queue, running, kv, gen, prompt, cache_hits, cache_queries). Engine
 	// versions rename their metrics; set the names your exporter serves.
 	Metrics map[string]string `json:"metrics,omitempty"`
@@ -119,7 +119,7 @@ var engines = map[string]engineMetrics{
 
 // inferenceQueries are the named queries of the "inference" metric source.
 var inferenceQueries = []string{"ttft_p95", "ttft_p99", "ttft_request_rate", "queue_depth", "running", "kv_cache_usage", "gen_tokens_per_s",
-	"tpot_p95", "e2e_p95", "prompt_tokens_per_s", "cache_hit_rate", "prefill_queue", "decode_queue", "gpu_count",
+	"tpot_p95", "itl_p95", "e2e_p95", "prompt_tokens_per_s", "cache_hit_rate", "prefill_queue", "decode_queue", "gpu_count",
 	"tokens_per_gpu_second", "hourly_cost_usd", "stream_break_rate", "stream_break_ratio",
 	"ingress_effective_rps", "ingress_satisfied_rps", "ingress_satisfied_ratio"}
 
@@ -765,6 +765,7 @@ type snapshot struct {
 	KVCache   *float64 `json:"kv_cache_usage,omitempty"`
 	GenTokens *float64 `json:"gen_tokens_per_s,omitempty"`
 	// The fields below are read when the service configures them.
+	ITLp95           *float64 `json:"itl_p95_seconds,omitempty"`
 	TPOTp95          *float64 `json:"tpot_p95_seconds,omitempty"`
 	E2Ep95           *float64 `json:"e2e_p95_seconds,omitempty"`
 	PromptTokens     *float64 `json:"prompt_tokens_per_s,omitempty"`
@@ -819,6 +820,7 @@ func (i *inference) collect(ctx context.Context, now time.Time) (capability.Obse
 		add("kv_cache_usage", snap.KVCache)
 		add("gen_tokens_per_s", snap.GenTokens)
 		add("tpot_p95_seconds", snap.TPOTp95)
+		add("itl_p95_seconds", snap.ITLp95)
 		add("e2e_p95_seconds", snap.E2Ep95)
 		add("cache_hit_rate", snap.CacheHitRate)
 		add("prefill_queue", snap.PrefillQueue)

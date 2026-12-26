@@ -17,6 +17,62 @@ import (
 
 func f64(v float64) *float64 { return &v }
 
+func TestInferenceSGLangInterTokenLatencyIsSeparateFromTPOT(t *testing.T) {
+	s := InferenceService{Engine: "sglang", Selector: `job="beijing"`}
+	expr, err := s.expr("itl_p95")
+	if err != nil || !strings.Contains(expr, `rate(sglang:inter_token_latency_seconds_bucket{job="beijing"}[5m])`) ||
+		!strings.Contains(expr, "min(timestamp(sglang:inter_token_latency_seconds_bucket") {
+		t.Fatalf("native inter-token histogram: %s, %v", expr, err)
+	}
+	s.Metrics = map[string]string{"itl": "token_gap_bucket", "tpot": "per_request_bucket"}
+	for query, want := range map[string]string{"itl_p95": "token_gap_bucket", "tpot_p95": "per_request_bucket"} {
+		expr, err := s.expr(query)
+		if err != nil || !strings.Contains(expr, "rate("+want+"{") {
+			t.Errorf("%s: %s, %v", query, expr, err)
+		}
+	}
+}
+
+func TestInferenceSGLangCollectorDoesNotInferTPOTFromTokenGaps(t *testing.T) {
+	var checkedTPOT bool
+	transport := kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Query().Get("query"), "sglang:time_per_output_token_seconds_bucket") {
+			checkedTPOT = true
+		}
+		result := ""
+		if strings.Contains(r.URL.Query().Get("query"), "sglang:inter_token_latency_seconds_bucket") {
+			if !checkedTPOT {
+				t.Error("optional token gap query consumed the shared deadline before the configured TPOT check")
+			}
+			result = `{"value":[1,"0.081"]}`
+		}
+		return kubeResponse(200, `{"status":"success","data":{"resultType":"vector","result":[`+result+`]}}`)
+	})
+	svc := InferenceService{Engine: "sglang", Ref: "service://prod/chat", Selector: `job="chat"`, TTFTSLO: .5, TPOTSLO: .05}
+	set, err := Build(Config{Tenant: "acme", AIInfra: &AIInfraConfig{
+		Prometheus: capability.HTTPConfig{URL: "http://prom.test", HTTP: &http.Client{Transport: transport}},
+		Inference:  []InferenceService{svc},
+	}}, capability.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	if err := set.CollectOnce(t.Context(), rec.env(), "inference", "serving"); err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := rec.fact(svc.Ref, "itl_p95_seconds"); !ok || f.Value != "0.081" {
+		t.Fatalf("missing token gap measurement: %+v", f)
+	}
+	for _, name := range []string{"tpot_p95_seconds", "tpot_slo", "ttft_slo"} {
+		if f, ok := rec.fact(svc.Ref, name); ok {
+			t.Errorf("unmeasured latency produced a fact: %+v", f)
+		}
+	}
+	if len(rec.events) != 0 {
+		t.Errorf("token gaps triggered an unrelated SLO alert: %+v", rec.events)
+	}
+}
+
 // §14.4: TTFT is governed by prefill, TPOT by decode. The diagnosis tells
 // the two apart and names the pool to scale.
 func TestDiagnosePrefillVersusDecode(t *testing.T) {

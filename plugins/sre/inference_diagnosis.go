@@ -57,7 +57,7 @@ var engineExtra = map[string]map[string]string{
 	"vllm": {"tpot": "vllm:time_per_output_token_seconds_bucket", "e2e": "vllm:e2e_request_latency_seconds_bucket",
 		"prompt": "vllm:prompt_tokens_total", "cache_hits": "vllm:gpu_prefix_cache_hits_total",
 		"cache_queries": "vllm:gpu_prefix_cache_queries_total"},
-	"sglang": {"tpot": "sglang:time_per_output_token_seconds_bucket", "e2e": "sglang:e2e_request_latency_seconds_bucket",
+	"sglang": {"itl": "sglang:inter_token_latency_seconds_bucket", "tpot": "sglang:time_per_output_token_seconds_bucket", "e2e": "sglang:e2e_request_latency_seconds_bucket",
 		"prompt": "sglang:prompt_tokens_total", "cache_hit_rate": "sglang:cache_hit_rate"},
 }
 
@@ -204,6 +204,8 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		return inferenceGauge("sum", m, p.Selector), true, nil
 	}
 	switch query {
+	case "itl_p95":
+		return quantile("itl")
 	case "tpot_p95":
 		return quantile("tpot")
 	case "e2e_p95":
@@ -296,6 +298,10 @@ func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, s
 	}
 	if s.StreamBreakSLO > 0 || s.Metrics["stream_breaks"] != "" {
 		read("stream_break_ratio", &snap.StreamBreakRatio)
+	}
+	// Inter-token gaps are token-weighted, unlike per-request TPOT.
+	if s.metric("itl") != "" {
+		read("itl_p95", &snap.ITLp95)
 	}
 }
 
