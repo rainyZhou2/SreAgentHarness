@@ -175,7 +175,7 @@ func Run(ctx context.Context, mode string, getenv func(string) string, log *slog
 	if err != nil {
 		return err
 	}
-	pg.ConfigureRLS(pcfg)
+	pg.ConfigureWriter(pcfg)
 	// A session left idle inside a transaction holds its row locks (often a
 	// run row) until the server ends it; cap that (0 disables).
 	if idle := e.dur("HARNESS_DB_IDLE_TX_TIMEOUT", time.Minute); idle > 0 {

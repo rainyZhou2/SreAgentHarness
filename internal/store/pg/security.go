@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/auth"
@@ -112,10 +113,38 @@ func WithTenant(ctx context.Context, tenantID string) context.Context {
 
 // ConfigureRLS installs the pool hooks that apply WithTenant.
 func ConfigureRLS(cfg *pgxpool.Config) {
+	configureSessions(cfg, false)
+}
+
+// ConfigureWriter checks both new connections and pooled sessions that may
+// have been demoted since the last checkout. Never replay a failed write.
+func ConfigureWriter(cfg *pgxpool.Config) {
+	if cfg.ConnConfig.ConnectTimeout == 0 {
+		cfg.ConnConfig.ConnectTimeout = 5 * time.Second
+	}
+	validate := cfg.ConnConfig.ValidateConnect
+	cfg.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+		if validate != nil {
+			if err := validate(ctx, conn); err != nil {
+				return err
+			}
+		}
+		return pgconn.ValidateConnectTargetSessionAttrsReadWrite(ctx, conn)
+	}
+	configureSessions(cfg, true)
+}
+
+func configureSessions(cfg *pgxpool.Config, writer bool) {
+	query := `SELECT set_config('app.tenant_id', $1, false)`
+	if writer {
+		query += ` WHERE NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'`
+	}
 	cfg.PrepareConn = func(ctx context.Context, c *pgx.Conn) (bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 		t, _ := ctx.Value(tenantKey{}).(string)
-		_, err := c.Exec(ctx, `SELECT set_config('app.tenant_id', $1, false)`, t)
-		return err == nil, nil
+		tag, err := c.Exec(ctx, query, t)
+		return err == nil && tag.RowsAffected() == 1, nil
 	}
 	cfg.AfterRelease = func(c *pgx.Conn) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
