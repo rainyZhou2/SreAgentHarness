@@ -15,7 +15,7 @@ import (
 )
 
 func reliabilityStudy() ReliabilityStudy {
-	s := ReliabilityStudy{Service: "service://prod/chat", Baseline: "planner.v1", Candidate: "planner.v2", Strata: []string{"normal", "peak"}, Minimum: Minimum{Pairs: 2, Requests: 200, Reviewed: 4, Incidents: 2}}
+	s := ReliabilityStudy{TuningTrafficHashes: []string{}, Service: "service://prod/chat", Baseline: "planner.v1", Candidate: "planner.v2", Strata: []string{"normal", "peak"}, Minimum: Minimum{Pairs: 2, Requests: 200, Reviewed: 4, Incidents: 2}}
 	for _, origin := range []string{"historical", "isolated_load"} {
 		for _, stratum := range s.Strata {
 			for i := range 2 {
@@ -45,6 +45,12 @@ func TestReliabilityComparison(t *testing.T) {
 		reason string
 		change func(*ReliabilityStudy)
 	}{
+		{"duplicate_alerts", func(s *ReliabilityStudy) { s.Pairs[0].Candidate.Review.DuplicateAlerts++ }},
+		{"false_positives", func(s *ReliabilityStudy) {
+			v := s.Pairs[0].Candidate.Review
+			v.Alerts, v.Reviewed, v.FalsePositives = 6, 6, 2
+		}},
+		{"interventions", func(s *ReliabilityStudy) { v := s.Pairs[0].Candidate.Review; v.Incidents, v.Interventions = 3, 2 }},
 		{"insufficient_pairs", func(s *ReliabilityStudy) { s.Pairs = s.Pairs[4:] }},
 		{"incomplete_review", func(s *ReliabilityStudy) { s.Pairs[0].Candidate.Review.Reviewed-- }},
 		{"missing_metrics", func(s *ReliabilityStudy) { s.Pairs[0].Candidate.GPUCostMicros = nil }},
@@ -146,5 +152,29 @@ func TestReliabilityTraceGap(t *testing.T) {
 	var trace TrafficTrace
 	if err := json.Unmarshal([]byte(`{"stratum":"peak","rps":[30,null,40]}`), &trace); err == nil {
 		t.Fatal("missing second treated as zero load")
+	}
+}
+
+func TestReliabilityHoldout(t *testing.T) {
+	s := reliabilityStudy()
+	for _, tc := range []struct {
+		hashes []string
+		reason string
+	}{
+		{nil, "tuning_set_unknown"},
+		{[]string{s.Pairs[0].Baseline.TrafficHash}, "tuning_overlap"},
+		{[]string{cpkit.HashBytes([]byte("training"))}, ""},
+	} {
+		s.TuningTrafficHashes = tc.hashes
+		r, err := CompareReliability(t.Context(), s)
+		if err != nil || (tc.reason == "" && r.Decision != "review") || (tc.reason != "" && (r.Decision != "hold" || !slices.Contains(r.Overall.Blockers, tc.reason))) {
+			t.Errorf("%s: %s %v %v", tc.reason, r.Decision, r.Overall.Blockers, err)
+		}
+	}
+	for _, bad := range [][]string{{"invalid"}, {"", ""}, {s.Pairs[0].Baseline.TrafficHash, s.Pairs[0].Baseline.TrafficHash}} {
+		s.TuningTrafficHashes = bad
+		if _, err := CompareReliability(t.Context(), s); err == nil {
+			t.Error("invalid tuning manifest accepted")
+		}
 	}
 }

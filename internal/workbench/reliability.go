@@ -21,13 +21,14 @@ const (
 var trafficDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 type ReliabilityStudy struct {
-	Service   string         `json:"service"`
-	Baseline  string         `json:"baseline"`
-	Candidate string         `json:"candidate"`
-	Strata    []string       `json:"strata"`
-	Minimum   Minimum        `json:"minimum"`
-	Pairs     []PolicyPair   `json:"pairs,omitempty"`
-	Replay    *TrafficReplay `json:"replay,omitempty"`
+	TuningTrafficHashes []string       `json:"tuning_traffic_hashes"`
+	Service             string         `json:"service"`
+	Baseline            string         `json:"baseline"`
+	Candidate           string         `json:"candidate"`
+	Strata              []string       `json:"strata"`
+	Minimum             Minimum        `json:"minimum"`
+	Pairs               []PolicyPair   `json:"pairs,omitempty"`
+	Replay              *TrafficReplay `json:"replay,omitempty"`
 }
 
 type Minimum struct {
@@ -79,6 +80,9 @@ type MetricDelta struct {
 	ImpactMinutes     *float64 `json:"impact_minutes"`
 	FalsePositiveRate *float64 `json:"false_positive_rate"`
 	InterventionRate  *float64 `json:"intervention_rate"`
+	FalsePositives    *int64   `json:"false_positives"`
+	DuplicateAlerts   *int64   `json:"duplicate_alerts"`
+	Interventions     *int64   `json:"interventions"`
 	Repeats           *int64   `json:"repeat_incidents"`
 	RepeatRate        *float64 `json:"repeat_incident_rate"`
 	USDPerGood        *float64 `json:"usd_per_good_request"`
@@ -129,6 +133,30 @@ func (s ReliabilityStudy) group(ctx context.Context, pairs []PolicyPair) (map[co
 	return groups, nil
 }
 
+// An omitted inventory is unknown. An explicit empty array declares that
+// neither policy was tuned on traffic samples.
+func (s ReliabilityStudy) checkHoldout() (string, error) {
+	if s.TuningTrafficHashes == nil {
+		return "tuning_set_unknown", nil
+	}
+	if len(s.TuningTrafficHashes) > maxPolicyPairs {
+		return "", invalid("tuning traffic inventory exceeds %d", maxPolicyPairs)
+	}
+	tuning := make(map[string]bool, len(s.TuningTrafficHashes))
+	for _, h := range s.TuningTrafficHashes {
+		if !trafficDigest.MatchString(h) || tuning[h] {
+			return "", invalid("invalid or duplicate tuning traffic digest")
+		}
+		tuning[h] = true
+	}
+	for _, pair := range s.Pairs {
+		if tuning[pair.Baseline.TrafficHash] {
+			return "tuning_overlap", nil
+		}
+	}
+	return "", nil
+}
+
 // CompareReliability only qualifies evidence for human review. It has no
 // production control-plane client or policy activation path.
 func CompareReliability(ctx context.Context, s ReliabilityStudy) (ReliabilityComparison, error) {
@@ -151,6 +179,10 @@ func CompareReliability(ctx context.Context, s ReliabilityStudy) (ReliabilityCom
 	if err != nil {
 		return out, err
 	}
+	holdout, err := s.checkHoldout()
+	if err != nil {
+		return out, err
+	}
 	hash, err := cpkit.Hash(s)
 	if err != nil {
 		return out, err
@@ -159,6 +191,8 @@ func CompareReliability(ctx context.Context, s ReliabilityStudy) (ReliabilityCom
 	out.Overall = compareGroup(pairs, s.Minimum)
 	if out.Simulated {
 		out.Overall.Blockers = append(out.Overall.Blockers, "simulation_only")
+	} else if holdout != "" {
+		out.Overall.Blockers = append(out.Overall.Blockers, holdout)
 	}
 	if !out.Overall.Delta.improved() {
 		out.Overall.Blockers = append(out.Overall.Blockers, "no_measured_benefit")
@@ -230,10 +264,17 @@ func compareGroup(pairs []PolicyPair, minima Minimum) ComparisonGroup {
 		GPUMinutes:        diff("gpu_minutes", x.GPUMinutes, y.GPUMinutes),
 	}
 	if x.Review != nil && y.Review != nil {
-		g.Delta.Repeats = new(y.Review.Repeats - x.Review.Repeats)
-		if *g.Delta.Repeats > 0 {
-			g.Blockers = append(g.Blockers, "repeat_incidents")
+		// Rates may fall solely because a policy generated more alerts or incidents.
+		count := func(code string, base, candidate int64) *int64 {
+			if candidate > base {
+				g.Blockers = append(g.Blockers, code)
+			}
+			return new(candidate - base)
 		}
+		g.Delta.Repeats = count("repeat_incidents", x.Review.Repeats, y.Review.Repeats)
+		g.Delta.FalsePositives = count("false_positives", x.Review.FalsePositives, y.Review.FalsePositives)
+		g.Delta.Interventions = count("interventions", x.Review.Interventions, y.Review.Interventions)
+		g.Delta.DuplicateAlerts = count("duplicate_alerts", x.Review.DuplicateAlerts, y.Review.DuplicateAlerts)
 	}
 	if x.WorstReadySeconds == nil || y.WorstReadySeconds == nil {
 		missing = true
