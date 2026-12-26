@@ -31,9 +31,10 @@ import (
 // nothing changes until the operator sets dry_run=false).
 type KubernetesConfig struct {
 	capability.HTTPConfig
-	InCluster  bool     `json:"in_cluster,omitempty"`
-	Namespaces []string `json:"namespaces"`
-	DryRun     *bool    `json:"dry_run,omitempty"`
+	ConfigTransitions []ConfigTransition `json:"config_transitions,omitempty"`
+	InCluster         bool               `json:"in_cluster,omitempty"`
+	Namespaces        []string           `json:"namespaces"`
+	DryRun            *bool              `json:"dry_run,omitempty"`
 	// ServiceLabel names the pod/deployment label that identifies the
 	// service (default app.kubernetes.io/name, then app).
 	ServiceLabel string              `json:"service_label,omitempty"`
@@ -374,8 +375,15 @@ func newKubernetes(cfg KubernetesConfig) (*kubernetes, error) {
 	if cfg.MaxPods <= 0 {
 		cfg.MaxPods = 2000
 	}
-	return &kubernetes{cfg: cfg, k: k}, nil
+	cfg.ConfigTransitions = append([]ConfigTransition(nil), cfg.ConfigTransitions...)
+	c := &kubernetes{cfg: cfg, k: k}
+	if err := c.changes().validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
+
+func (c *kubernetes) changes() configChanges { return configChanges{c.k, c.cfg.ConfigTransitions} }
 
 func (c *kubernetes) ID() string      { return "kubernetes" }
 func (c *kubernetes) Version() string { return "1" }
@@ -383,6 +391,11 @@ func (c *kubernetes) Version() string { return "1" }
 func (c *kubernetes) RegisterWorld(r capability.WorldRegistry) error {
 	if c.cfg.CollectEvery <= 0 {
 		return nil
+	}
+	if len(c.cfg.ConfigTransitions) > 0 {
+		if err := r.AddCollector("config-transitions", c.cfg.CollectEvery.D(), capability.CollectorFunc(c.changes().collect)); err != nil {
+			return err
+		}
 	}
 	return r.AddCollector("topology", c.cfg.CollectEvery.D(), capability.CollectorFunc(c.collect))
 }
@@ -398,6 +411,11 @@ func (c *kubernetes) RegisterEvents(r capability.EventRegistry) error {
 }
 
 func (c *kubernetes) RegisterTools(r capability.ToolRegistry) error {
+	if len(c.cfg.ConfigTransitions) > 0 {
+		if err := r.AddTool(c.changes().tool()); err != nil {
+			return err
+		}
+	}
 	if c.cfg.LogSummary {
 		if err := r.AddTool(c.logTool()); err != nil {
 			return err
@@ -423,6 +441,11 @@ func (c *kubernetes) RegisterTools(r capability.ToolRegistry) error {
 }
 
 func (c *kubernetes) RegisterActions(r capability.ActionRegistry) error {
+	if len(c.cfg.ConfigTransitions) > 0 {
+		if err := r.AddAction(c.changes()); err != nil {
+			return err
+		}
+	}
 	for _, e := range []action.Executor{&k8sRollback{c}, &k8sScale{c}, &nodeCordon{c}, &nodeDrain{c}} {
 		if err := r.AddAction(e); err != nil {
 			return err

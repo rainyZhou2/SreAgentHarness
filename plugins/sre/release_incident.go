@@ -10,7 +10,11 @@ import (
 // WorkTemplates ships the dual-branch service release incident template when
 // Kubernetes service operations are enabled.
 func (k *kubernetes) WorkTemplates() []work.Template {
-	return []work.Template{ServiceReleaseIncidentTemplate()}
+	ts := []work.Template{ServiceReleaseIncidentTemplate()}
+	if len(k.cfg.ConfigTransitions) > 0 {
+		ts = append(ts, DependencyIncidentTemplate(), CorrectionTemplate())
+	}
+	return ts
 }
 
 // ServiceReleaseIncidentTemplate runs two read-only specialist branches
