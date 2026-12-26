@@ -907,7 +907,8 @@ func TestInferenceTTFTBreachAndMetricSource(t *testing.T) {
 	if d := diagnose(svc, snapshot{Queue: &q, KVCache: &low}, nil); d.Cause != "capacity" {
 		t.Errorf("capacity: %+v", d)
 	}
-	if d := diagnose(svc, snapshot{Queue: &low, KVCache: &low}, nil); d.Cause != "prefill_bound" {
+	svc.TTFTSLO = 0.5
+	if d := diagnose(svc, snapshot{TTFTp95: f64(1.5), Queue: &low, KVCache: &low}, nil); d.Cause != "prefill_bound" {
 		t.Errorf("prefill: %+v", d)
 	}
 	if d := diagnose(svc, snapshot{Queue: &q, KVCache: &kv}, []*gpuRow{{Host: "n1", Index: "0", XID: 79}}); d.Cause != "gpu_fault" {

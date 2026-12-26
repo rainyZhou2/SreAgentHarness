@@ -73,6 +73,26 @@ func TestInferenceSGLangCollectorDoesNotInferTPOTFromTokenGaps(t *testing.T) {
 	}
 }
 
+func TestInferenceNoPrefillAttributionWithoutBreachAndHeadroom(t *testing.T) {
+	s := InferenceService{TTFTSLO: .5, QueueLimit: 2}
+	for name, snap := range map[string]snapshot{
+		"no telemetry":            {},
+		"invalid queue":           {TTFTp95: f64(.8), Queue: f64(-1), KVCache: f64(.1)},
+		"invalid KV":              {TTFTp95: f64(.8), Queue: f64(5), KVCache: f64(-1)},
+		"recovered":               {TTFTp95: f64(.04), Queue: f64(0), KVCache: f64(.3)},
+		"at threshold":            {TTFTp95: f64(.5), Queue: f64(0), KVCache: f64(.3)},
+		"missing queue":           {TTFTp95: f64(.8), KVCache: f64(.3)},
+		"missing KV":              {TTFTp95: f64(.8), Queue: f64(0)},
+		"backlog with unknown KV": {TTFTp95: f64(.8), Queue: f64(8)},
+		"KV saturated":            {TTFTp95: f64(.8), Queue: f64(0), KVCache: f64(.96)},
+	} {
+		d := diagnose(s, snap, nil)
+		if d.Cause != "" || d.Suggested != "" || len(d.Evidence) == 0 {
+			t.Errorf("%s: unsupported attribution or missing evidence: %+v", name, d)
+		}
+	}
+}
+
 // §14.4: TTFT is governed by prefill, TPOT by decode. The diagnosis tells
 // the two apart and names the pool to scale.
 func TestDiagnosePrefillVersusDecode(t *testing.T) {

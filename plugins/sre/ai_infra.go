@@ -897,7 +897,7 @@ type Diagnosis struct {
 //   - kv_cache_pressure: KV cache nearly full and requests queue (preemption
 //     and recomputation inflate TTFT) -> scale out;
 //   - capacity: requests queue with KV headroom -> scale out;
-//   - prefill_bound: no queue, cache fine -> long prompts or a config
+//   - prefill_bound: TTFT breach, no backlog, cache fine -> long prompts or a config
 //     change (chunked prefill, batch size): look at recent deploys.
 func diagnose(s InferenceService, snap snapshot, gpus []*gpuRow) Diagnosis {
 	var d Diagnosis
@@ -920,12 +920,19 @@ func diagnose(s InferenceService, snap snapshot, gpus []*gpuRow) Diagnosis {
 	if snap.KVCache != nil {
 		d.Evidence = append(d.Evidence, fmt.Sprintf("KV cache usage %.0f%%", *snap.KVCache*100))
 	}
+	if snap.TTFTp95 != nil {
+		d.Evidence = append(d.Evidence, fmt.Sprintf("TTFT p95 %.3fs (SLO %.3fs)", *snap.TTFTp95, s.TTFTSLO))
+	} else {
+		d.Evidence = append(d.Evidence, "TTFT p95 unavailable")
+	}
 	switch {
+	case snap.Queue == nil || snap.KVCache == nil || *snap.Queue < 0 || *snap.KVCache < 0:
+		d.Evidence = append(d.Evidence, "missing or invalid queue or KV cache measurements")
 	case queue && kv:
 		d.Cause, d.Suggested = "kv_cache_pressure", "deployment.scale (add replicas)"
 	case queue:
 		d.Cause, d.Suggested = "capacity", "deployment.scale (add replicas)"
-	default:
+	case !kv && snap.TTFTp95 != nil && *snap.TTFTp95 > s.TTFTSLO:
 		d.Cause = "prefill_bound"
 		d.Suggested = "check recent changes (gitops.history) and prompt lengths; deployment.rollback if a deploy preceded the breach"
 	}
