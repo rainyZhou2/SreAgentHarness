@@ -13,7 +13,7 @@ import (
 func TestLegacyRuntimeSchemaAfterUpgrade(t *testing.T) {
 	pool := freshDB(t)
 	ctx := context.Background()
-	const head = "0047_gpu_placement"
+	const head = "0048_incident_duty"
 	if err := migrations.Apply(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -22,6 +22,7 @@ func TestLegacyRuntimeSchemaAfterUpgrade(t *testing.T) {
 		{"harness_compat_0044", "0044_compensation_work_claim"},
 		{"harness_compat_0045", "0045_legacy_runtime_schema_views"},
 		{"harness_compat_0046", "0046_compensation_scheduler_retirement"},
+		{"harness_compat_0047", "0047_gpu_placement"},
 	} {
 		t.Run(baseline.schema, func(t *testing.T) {
 			cfg := pool.Config()
