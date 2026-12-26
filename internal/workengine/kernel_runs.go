@@ -111,6 +111,13 @@ func (k KernelRuns) RunState(ctx context.Context, tenantID, runID string) (orche
 			b = nil // oversized results are not parsed; the run summary is lost, not trusted partially
 		}
 		st.Result = b
+		if st.Succeeded && run.WorkOwner != nil {
+			st.Owner = run.WorkOwner
+			st.Observations, err = k.citedObservations(ctx, run, b)
+			if err != nil {
+				return st, err
+			}
+		}
 	}
 	return st, nil
 }

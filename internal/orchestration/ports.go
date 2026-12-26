@@ -15,6 +15,8 @@ import (
 	"errors"
 	"time"
 
+	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/world"
@@ -50,6 +52,10 @@ type RunState struct {
 	FailureReason string
 	// Result is the raw result document (bounded), when terminal.
 	Result []byte
+	// Observations are resolved from committed kernel artifacts, never
+	// from the model's descriptions of the observations.
+	Owner        *domain.WorkRunOwner
+	Observations []evidence.Record
 }
 
 // Runs is the kernel port.

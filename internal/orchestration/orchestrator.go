@@ -924,6 +924,9 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 		runCost := int64(env.CostUSD * 1e6)
 		cost += runCost
 		res := work.LinkResult{Outcome: assignmentOutcome(env), CostMicros: runCost, FinishedAt: now}
+		if err := d.recordObservations(ctx, stage.ID, *r, rs, &res); err != nil {
+			return step{}, err
+		}
 		if env.Summary != "" || len(env.Hypotheses) > 0 {
 			rec, _, err := d.o.Store.AddEvidence(ctx, evidence.Record{TenantID: w.TenantID, WorkID: w.ID,
 				SourceType: evidence.SourceRun, SourceRef: "run://" + r.RunID, Summary: env.Summary, RunID: r.RunID,
@@ -1108,6 +1111,34 @@ func sharedRemainingCostUSD(w *work.Work) float64 {
 		return 0
 	}
 	return rem
+}
+
+func (d *driver) recordObservations(ctx context.Context, stageID string, r stageRun, rs RunState, res *work.LinkResult) error {
+	if len(rs.Observations) == 0 {
+		return nil
+	}
+	w := &d.w
+	owner := domain.WorkRunOwner{WorkID: w.ID, Generation: w.Generation, StageID: stageID}
+	if rs.Owner == nil || *rs.Owner != owner {
+		return errors.New("observation owner differs from the current assignment")
+	}
+	for _, observation := range rs.Observations {
+		if observation.TenantID != w.TenantID || observation.WorkID != w.ID || observation.RunID != r.RunID {
+			return errors.New("observation outside the current assignment")
+		}
+		observation.AgentRole, observation.SnapshotID = r.Role, r.Snapshot
+		rec, _, err := d.o.Store.AddEvidence(ctx, observation)
+		if name := work.LimitName(err); name != "" {
+			d.o.Metrics.limit(name)
+			d.o.log().Warn("observation evidence budget exhausted", "work_id", w.ID, "run_id", r.RunID)
+			break
+		}
+		if err != nil {
+			return err
+		}
+		res.EvidenceRefs = append(res.EvidenceRefs, "evidence:"+rec.ID)
+	}
+	return nil
 }
 
 // synthesize prepares the batch; ApplyWork commits it with the stage transition.
