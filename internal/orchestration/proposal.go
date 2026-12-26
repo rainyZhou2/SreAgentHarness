@@ -14,7 +14,8 @@ var errConflictingProposals = errors.New("conflicting action proposals")
 
 type proposal struct {
 	domain.ActionProposal
-	RunID string
+	RunID     string
+	abstained bool
 }
 
 func (d *driver) proposal(ctx context.Context, stageID string, allowed []string) (proposal, bool, error) {
@@ -24,7 +25,7 @@ func (d *driver) proposal(ctx context.Context, stageID string, allowed []string)
 		if p.StageID != stageID {
 			return
 		}
-		out = proposal{}
+		out = proposal{abstained: len(p.Proposed) == 0}
 		conflict = false
 		var firstDigest string
 		for i, raw := range p.Proposed {

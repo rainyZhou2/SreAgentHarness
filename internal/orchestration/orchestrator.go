@@ -36,13 +36,14 @@ import (
 // database: a Work is processed only under its lease, and every write is
 // fenced by the lease and the Work version.
 type Orchestrator struct {
-	Store     *cpsql.Store
-	Runs      Runs
-	Actions   *action.Runtime // nil: action stages block (HARNESS_ACTIONS_ENABLED off)
-	Evaluator *outcome.Evaluator
-	Clock     cpkit.Clock
-	Log       *slog.Logger
-	Metrics   *Metrics
+	VerifyRecoveredIncidents bool
+	Store                    *cpsql.Store
+	Runs                     Runs
+	Actions                  *action.Runtime // nil: action stages block (HARNESS_ACTIONS_ENABLED off)
+	Evaluator                *outcome.Evaluator
+	Clock                    cpkit.Clock
+	Log                      *slog.Logger
+	Metrics                  *Metrics
 	// OnClose is called after a Work reached a terminal status (best effort,
 	// outside the commit: e.g. playbook outcome feedback).
 	OnClose func(ctx context.Context, w work.Work)
@@ -316,6 +317,16 @@ type stageState struct {
 	Holds []quotaHold `json:"holds,omitempty"`
 	// Children are the child Works a children stage spawned.
 	Children []stageChild `json:"children,omitempty"`
+}
+
+func CurrentActionID(w work.Work) string {
+	var st stageState
+	stage, ok := w.CurrentStage()
+	if !ok || stage.Type != work.StageAction || json.Unmarshal(w.StageState, &st) != nil ||
+		st.StageID != stage.ID || st.Generation != w.Generation {
+		return ""
+	}
+	return st.ActionID
 }
 
 type stageRun struct {
@@ -839,6 +850,12 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			}
 			key := keys[i]
 			labels := map[string]string{"work_id": w.ID, "work_stage": stage.ID}
+			for _, next := range w.Template.Stages {
+				if next.Action != nil && next.Action.FromProposal == stage.ID {
+					labels["work_proposal"] = "required"
+					break
+				}
+			}
 			if snapID != "" {
 				labels[SnapshotLabel] = snapID
 			}
@@ -1329,6 +1346,22 @@ func firstNonEmpty(v ...string) string {
 
 // ---- action ----
 
+// A healthy observation can start verification after abstention. Only the
+// subsequent verify stage can satisfy the complete, stabilized incident goal.
+func (d *driver) recoveredWithoutMitigation(ctx context.Context, stage work.Stage) bool {
+	w := &d.w
+	if !d.o.VerifyRecoveredIncidents || d.o.Evaluator == nil || w.Kind != work.KindIncident || !w.Template.RequireMachineSuccess ||
+		stage.Phase != "mitigate" || w.Goal.Success == nil || w.Stage+2 != len(w.Template.Stages) {
+		return false
+	}
+	next := w.Template.Stages[w.Stage+1]
+	if next.Type != work.StageVerify || next.Verify != nil && next.Verify.Spec != nil {
+		return false
+	}
+	ev := d.o.Evaluator.Evaluate(ctx, *w.Goal.Success, outcome.Input{TenantID: w.TenantID, WorkID: w.ID, Now: d.o.now(), DefaultTarget: w.Goal.PrimarySubject()})
+	return ev.RawVerdict == outcome.Satisfied && ctx.Err() == nil
+}
+
 func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageState) (step, error) {
 	w := &d.w
 	rt := d.o.Actions
@@ -1364,6 +1397,9 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 				return step{}, err
 			}
 			if !ok {
+				if p.abstained && d.recoveredWithoutMitigation(ctx, stage) {
+					return d.advance(stage, map[string]any{"mitigation": "not_proposed", "recovery": "pending_verification"}), nil
+				}
 				return d.fail(stage, stage.OnFailure, "no acceptable action was proposed by stage "+spec.FromProposal), nil
 			}
 			name, runID = p.Name, p.RunID

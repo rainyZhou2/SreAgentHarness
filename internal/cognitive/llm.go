@@ -85,7 +85,7 @@ func (l *LLM) Decide(ctx context.Context, in ReasoningInput) (domain.Decision, e
 }
 
 func (in ReasoningInput) requiresConclusion() bool {
-	return in.Time != nil && in.Time.Source == "work:incident" && in.Time.ReadOnly
+	return in.Time != nil && in.Time.ReadOnly && (in.Time.Source == "work:incident" || strings.HasPrefix(in.Time.Source, "work:") && in.Time.Labels["work_proposal"] == "required")
 }
 
 func (in ReasoningInput) conclusionOnly() bool {
@@ -99,7 +99,7 @@ func (in ReasoningInput) parseDecision(resp gw.Response) (domain.Decision, error
 		return domain.Decision{}, fmt.Errorf("step budget requires a single %s with available evidence and any remaining uncertainty", ConclusionTool)
 	}
 	if in.requiresConclusion() && len(resp.ToolCalls) == 0 {
-		return domain.Decision{}, fmt.Errorf("an incident assignment requires a read-only tool call or %s with the findings and any remaining uncertainty", ConclusionTool)
+		return domain.Decision{}, fmt.Errorf("a structured assignment requires a read-only tool call or %s with the findings and any remaining uncertainty", ConclusionTool)
 	}
 	return decisionFromResponse(resp)
 }

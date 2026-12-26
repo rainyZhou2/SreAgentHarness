@@ -57,3 +57,29 @@ func TestIncidentReservesRoomForConclusion(t *testing.T) {
 		t.Errorf("hid reads too early: %v", req.Tools)
 	}
 }
+
+func TestProposalRequiresConclusionOutsideIncident(t *testing.T) {
+	in := ReasoningInput{Time: &domain.GoalContext{Source: "work:request", ReadOnly: true, Labels: map[string]string{"work_proposal": "required"}}, StepSeq: 10, MaxSteps: 12, Tools: []tools.Descriptor{{Name: "inspect"}}}
+	req, _ := DefaultAssembler().Build(in, "live")
+	if len(req.Tools) != 1 || req.Tools[0].Name != ConclusionTool {
+		t.Error("did not reserve final step")
+	}
+	if _, err := in.parseDecision(gw.Response{Text: "Looking up configuration."}); err == nil {
+		t.Fatal("accepted progress note")
+	}
+	in.Time.Source = "api"
+	if in.requiresConclusion() {
+		t.Fatal("non-work behavior changed")
+	}
+}
+
+func TestConclusionCannotHideAnAction(t *testing.T) {
+	c := gw.ToolCall{Name: ConclusionTool, Args: json.RawMessage(`{"intent":"task","answer":"done","proposed_action":{},"Proposed_Action":null}`)}
+	if _, err := decisionFromResponse(gw.Response{ToolCalls: []gw.ToolCall{c}}); err == nil {
+		t.Fatal("duplicate proposal")
+	}
+	c.Args = json.RawMessage(`{"intent":"task","answer":"done","proposed_action":{"name":"scale","target":"deployment://ns/api","args":{"replicas":4}}}`)
+	if _, err := decisionFromResponse(gw.Response{ToolCalls: []gw.ToolCall{c, c}}); err == nil {
+		t.Fatal("multiple conclusions")
+	}
+}

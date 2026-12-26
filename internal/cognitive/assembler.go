@@ -513,7 +513,7 @@ func (a Assembler) Build(in ReasoningInput, alias string) (gw.Request, PromptMan
 		stepInstr = fmt.Sprintf("[instruction] Stop investigating. Call %s now with the evidence you already have: state the probable answer, your confidence, and what remains unverified. Do not call any other tool.", ConclusionTool)
 	}
 	if in.requiresConclusion() {
-		stepInstr += " This is an incident assignment. Use " + ConclusionTool + " to finish, even if the evidence is insufficient for a mitigation. A plain text progress update cannot finish the assignment."
+		stepInstr += " This assignment requires structured findings. Use " + ConclusionTool + " to finish, even if the evidence is insufficient for a mitigation. A plain text progress update cannot finish the assignment."
 	}
 	dyn = append(dyn, gw.Part{Type: gw.PartText, Text: stepInstr})
 	dj, _ := json.Marshal(dyn)
@@ -724,6 +724,12 @@ func decisionFromResponse(resp gw.Response) (domain.Decision, error) {
 	for i := range resp.ToolCalls {
 		c := resp.ToolCalls[i]
 		if c.Name == ConclusionTool {
+			if len(resp.ToolCalls) != 1 {
+				return d, fmt.Errorf("submit_conclusion must be the only call")
+			}
+			if err := domain.CheckDecisionJSON(c.Args); err != nil {
+				return d, fmt.Errorf("submit_conclusion: %w", err)
+			}
 			var concl struct {
 				ProposedAction json.RawMessage      `json:"proposed_action"`
 				Intent         string               `json:"intent"`
