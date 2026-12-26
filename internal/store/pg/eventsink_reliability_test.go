@@ -100,7 +100,8 @@ func relayFixture(t *testing.T) (*Store, string, string, string, []string) {
 	id := "relay-" + uuid.NewString()
 	tenant := "relay-" + uuid.NewString()
 	run, _ := seedRun(t, s, tenant)
-	if _, ok, err := s.ClaimEventSink(ctx, id, "a", time.Minute, false); err != nil || !ok {
+	cursor, ok, err := s.ClaimEventSink(ctx, id, "a", time.Minute, false)
+	if err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
 	ids := []string{uuid.NewString(), uuid.NewString()}
@@ -109,7 +110,24 @@ func relayFixture(t *testing.T) (*Store, string, string, string, []string) {
 			t.Fatal(err)
 		}
 	}
-	return s, id, tenant, run, ids
+	// An older transaction in another test database can hold back the
+	// cluster-wide snapshot horizon used by ReadEventLog.
+	ready, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		batch, err := s.ReadEventLog(ready, cursor, len(ids))
+		if err != nil {
+			t.Fatalf("read relay fixture: %v", err)
+		}
+		if len(batch) == len(ids) {
+			return s, id, tenant, run, ids
+		}
+		select {
+		case <-ready.Done():
+			t.Fatalf("only %d of %d relay events became visible: %v", len(batch), len(ids), ready.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func TestEventSinkExpiryAfterRowLockWait(t *testing.T) {
