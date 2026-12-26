@@ -6,7 +6,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/evidence"
-	"go-sre-harness/internal/outcome"
+
 	"go-sre-harness/internal/work"
 )
 
@@ -23,26 +23,17 @@ func verifiedChange(w work.Work, a action.Record) (evidence.Intervention, error)
 }
 
 func matchesFailureObjective(w work.Work, p evidence.Reproduction) bool {
-	if w.Kind != work.KindIncident || w.Goal.Success == nil || !(p.ObservedRatio > 0 && p.ObservedRatio <= 1) {
+	threshold, ok := breachedRatio(w, p.Objective, p.ObservedRatio)
+	if !ok {
 		return false
 	}
-	for _, o := range w.Goal.Success.AllOf {
-		if o.ID != p.Objective || o.Kind != outcome.KindMetric || o.Metric == nil {
-			continue
-		}
-		m := o.Metric
-		if m.Operator != outcome.OpLTE || !(m.Threshold >= 0 && p.ObservedRatio > m.Threshold) {
+	for _, trial := range p.Trials {
+		a := trial.Candidate
+		if a.Samples <= 0 || float64(a.Failures)/float64(a.Samples) <= threshold {
 			return false
 		}
-		for _, trial := range p.Trials {
-			a := trial.Candidate
-			if a.Samples <= 0 || float64(a.Failures)/float64(a.Samples) <= m.Threshold {
-				return false
-			}
-		}
-		return true
 	}
-	return false
+	return true
 }
 
 // RecordReproduction accepts measurements from the trusted experiment runner,
