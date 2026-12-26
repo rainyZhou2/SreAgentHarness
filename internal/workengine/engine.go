@@ -57,6 +57,8 @@ type Config struct {
 	IncidentPolicies []duty.Policy `json:"incident_policies,omitempty"`
 	// Templates add to (or override) the built-in templates.
 	Templates []work.Template `json:"templates,omitempty"`
+	// EventGoals bind operator-defined recovery criteria to exact tenant, template and subject keys.
+	EventGoals []work.EventGoal `json:"event_goals,omitempty"`
 	// CorrelationRules route ingested events to Works (first match wins).
 	CorrelationRules []eventing.Rule `json:"correlation_rules,omitempty"`
 	// Queues overrides the per-queue limits (concurrency, batch, model runs
@@ -266,7 +268,7 @@ func New(o Options) (*Engine, error) {
 	}
 	log = log.With("component", "work")
 	clock := o.Store.Clock
-	cat, eventGoals, err := extensionCatalog(o.Config.Templates, o.Extensions)
+	cat, eventGoals, err := extensionCatalog(o.Config, o.Extensions)
 	if err != nil {
 		return nil, err
 	}
@@ -307,6 +309,9 @@ func New(o Options) (*Engine, error) {
 		if r, ok := x.(plugin.WorkRunner); ok {
 			runners = append(runners, r)
 		}
+	}
+	if err := validateEventMetrics(o.Config.EventGoals, metricSources); err != nil {
+		return nil, err
 	}
 	// The governance gate judges the requested flags before anything that
 	// could write is assembled. A refused deployment does not start; a

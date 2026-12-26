@@ -3,6 +3,7 @@ package work
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/outcome"
@@ -41,6 +42,20 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 		shadow, err = machineSuccess(g.Shadow)
 		if err != nil {
 			return err
+		}
+	}
+	// Goal normalization sorts subjects, so the triggering service may no
+	// longer be first after binding a deployment or another action target.
+	for _, spec := range []*outcome.Spec{success, shadow} {
+		if spec == nil {
+			continue
+		}
+		for _, objs := range [][]outcome.Objective{spec.AllOf, spec.AnyOf} {
+			for i := range objs {
+				if objs[i].TargetRef == "" {
+					objs[i].TargetRef = g.Key.Subject
+				}
+			}
 		}
 	}
 	raw, err := json.Marshal(n.Template)
@@ -94,6 +109,9 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 		if len(allowed) == 0 {
 			return invalidf("stage %q allows no configured action", g.StageID)
 		}
+		if len(allowed) != len(g.Targets) {
+			return invalidf("stage %q has unknown target action", g.StageID)
+		}
 		a.Allowed = allowed
 		n.Template, n.Goal.Success, n.Goal.Shadow = tpl, success, shadow
 		return nil
@@ -113,4 +131,45 @@ func (a ActionSpec) ProposalTarget(name, ref string, subjects []string) (string,
 		return "", false
 	}
 	return b.Target, true
+}
+
+// ValidateScope restricts configured bindings to explicit resources. Plugin
+// contributors may also provide derived targets such as ingress strata.
+func (g EventGoal) ValidateScope() error {
+	key := g.Key
+	if key.TenantID == "" || strings.TrimSpace(key.TenantID) != key.TenantID || strings.Contains(key.TenantID, "*") || key.TemplateID == "" {
+		return invalidf("event goal requires a tenant and template")
+	}
+	if (len(g.Targets) > 0) != (g.StageID != "") {
+		return invalidf("stage_id and targets must be provided together")
+	}
+	refs := append([]string{key.Subject}, g.Subjects...)
+	for _, ref := range g.Targets {
+		refs = append(refs, ref)
+	}
+	if len(refs) > MaxSubjects {
+		return invalidf("too many event goal subjects")
+	}
+	for _, ref := range refs {
+		if n, err := cpkit.NormalizeRef(ref); err != nil || n != ref || strings.Contains(ref, "*") {
+			return invalidf("expected exact canonical subject %q", ref)
+		}
+	}
+	for _, spec := range []*outcome.Spec{&g.Success, g.Shadow} {
+		if spec == nil {
+			continue
+		}
+		normalized, err := machineSuccess(spec)
+		if err != nil {
+			return err
+		}
+		for _, list := range [][]outcome.Objective{normalized.AllOf, normalized.AnyOf} {
+			for _, obj := range list {
+				if obj.TargetRef != "" && !slices.Contains(refs, obj.TargetRef) {
+					return invalidf("objective %s outside configured subjects", obj.ID)
+				}
+			}
+		}
+	}
+	return nil
 }

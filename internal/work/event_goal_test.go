@@ -41,3 +41,24 @@ func TestBoundActionsStayInsideWork(t *testing.T) {
 		}
 	}
 }
+
+func TestEventObjectivesDefaultToTriggeringServiceAfterSubjectSort(t *testing.T) {
+	const service = "service://shop/cart"
+	success := outcome.Spec{AllOf: []outcome.Objective{{ID: "ready", Kind: outcome.KindState, State: &outcome.StateExpr{Predicate: "ready", Equals: "yes"}}}}
+	n := NewWork{TenantID: "shop", Template: Template{ID: "incident"}, Goal: GoalSpec{Intent: "restore", SubjectRefs: []string{service}}}
+	goal := EventGoal{Key: EventGoalKey{TenantID: "shop", TemplateID: "incident", Subject: service}, Subjects: []string{"deployment://shop/cart"}, Success: success, Shadow: &success}
+	if err := n.BindEventGoal(goal); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Goal.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []*outcome.Spec{n.Goal.Success, n.Goal.Shadow} {
+		if spec.AllOf[0].TargetRef != service {
+			t.Errorf("objective followed sorted primary %q instead of %q", n.Goal.PrimarySubject(), service)
+		}
+	}
+	if success.AllOf[0].TargetRef != "" {
+		t.Fatal("mutated shared objective")
+	}
+}

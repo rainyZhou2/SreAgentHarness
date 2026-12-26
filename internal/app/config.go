@@ -252,8 +252,23 @@ func merge(base, f File) (File, error) {
 	if f.ToolOverlays != nil {
 		out.ToolOverlays = f.ToolOverlays
 	}
+	if f.Work.IncidentPolicies != nil {
+		out.Work.IncidentPolicies = f.Work.IncidentPolicies
+	}
+	if f.Work.Observability != nil {
+		out.Work.Observability = f.Work.Observability
+	}
+	if f.Work.Scheduling != nil {
+		out.Work.Scheduling = f.Work.Scheduling
+	}
+	if f.Work.Authority != nil {
+		out.Work.Authority = f.Work.Authority
+	}
 	if f.Work.Templates != nil {
 		out.Work.Templates = f.Work.Templates
+	}
+	if f.Work.EventGoals != nil {
+		out.Work.EventGoals = f.Work.EventGoals
 	}
 	if f.Work.CorrelationRules != nil {
 		out.Work.CorrelationRules = f.Work.CorrelationRules

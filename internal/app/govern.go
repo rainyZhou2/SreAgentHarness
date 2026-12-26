@@ -121,6 +121,7 @@ func checkConfig(cfg File) []governance.Check {
 	add("config.incident_policies", err, "fix work.incident_policies")
 	_, err = orchestration.NewCatalog(cfg.Work.Templates)
 	add("config.templates", err, "fix the work.templates section")
+	add("config.event_goals", cfg.Work.ValidateEventGoals(), "fix work.event_goals")
 	_, err = eventing.NewRouter(cfg.Work.CorrelationRules)
 	add("config.correlation_rules", err, "fix the work.correlation_rules section")
 	_, err = orchestration.ValidateQueueLimits(cfg.Work.Queues)
