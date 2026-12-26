@@ -188,3 +188,32 @@ func TestDutyUpdateBoundAndEscalation(t *testing.T) {
 		t.Fatal(s, err)
 	}
 }
+
+func TestDutyReceiptSurvivesRestartAndClosure(t *testing.T) {
+	now := time.Now().UTC()
+	p := policy()
+	for _, status := range []string{"unknown", "queued", "sending"} {
+		s := Start(1, now, Signal{}, p)
+		s.Notice = &Notice{ID: "notice", Author: "alice", Approver: "bob", Attempts: 1, NextAt: &now, Claim: "old", Status: status}
+		for _, reopen := range []bool{true, false} {
+			n := Restart(&s, 2, now, p, reopen).Notice
+			if n == nil || n.Status != "unknown" || n.ID != "notice" || n.NextAt != nil || n.Claim != "" || s.Notice.Status != status {
+				t.Errorf("restart %s: %+v", status, n)
+			}
+		}
+	}
+	s := Start(1, now, Signal{}, p)
+	s.Notice = &Notice{ID: "n", Author: "author", Status: "sending", Attempts: 2, NextAt: &now, Claim: "one"}
+	s.Close()
+	in := Input{System: true, Now: now, Result: "delivered", Attempt: 1, Command: Command{Operation: "finish", Ref: "n", Generation: 1}}
+	if _, err := s.Apply(p, in); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+	in.Attempt = 2
+	if _, err := s.Apply(p, in); err != nil || s.Notice.Status != "delivered" || s.Next() != nil {
+		t.Fatal(s.Notice, err)
+	}
+	if _, err := s.Apply(p, in); !errors.Is(err, ErrConflict) {
+		t.Fatal(err)
+	}
+}

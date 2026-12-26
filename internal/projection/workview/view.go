@@ -98,11 +98,7 @@ func Project(ctx context.Context, ledger Ledger, tenant, id string, now time.Tim
 			if err != nil {
 				return protocol.View{}, err
 			}
-			if state != nil && state.Generation == wk.Generation {
-				projection.Duty = state
-				times := projection.Recovery.Timing(*state)
-				projection.SymptomSeconds = &times
-			}
+			projection.AttachDuty(state)
 		}
 		v.Incident = &projection
 	}

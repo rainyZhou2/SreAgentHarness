@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/work"
 )
 
@@ -134,4 +135,17 @@ func handoff(root work.Work, view Projection, children []work.Work, actions []ac
 		}
 	}
 	return out
+}
+
+// AttachDuty adds coordination data read at the same version as the Work.
+func (p *Projection) AttachDuty(s *duty.State) {
+	if s == nil || s.Generation != p.Generation {
+		return
+	}
+	p.Duty = s
+	times := p.Recovery.Timing(*s)
+	p.SymptomSeconds = &times
+	if s.Notice != nil && s.Notice.Status == "unknown" {
+		p.Handoff.Checks = append(p.Handoff.Checks, "RECONCILE_NOTICE")
+	}
 }

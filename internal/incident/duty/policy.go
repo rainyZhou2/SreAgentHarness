@@ -152,6 +152,11 @@ func (s *State) Measure(p Policy, i Impact, now time.Time) error {
 // service keeps the people and impact history of the ongoing incident.
 func Restart(prev *State, gen int, now time.Time, p Policy, reopen bool) State {
 	next := Start(gen, now, Signal{}, p)
+	if prev != nil && prev.PolicyHash == next.PolicyHash && prev.Notice.PendingReceipt() {
+		unresolved := *prev.Notice
+		unresolved.stop("unknown")
+		next.Notice = &unresolved
+	}
 	if prev == nil || reopen || prev.PolicyHash != next.PolicyHash {
 		return next
 	}

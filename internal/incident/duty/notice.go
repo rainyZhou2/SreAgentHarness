@@ -19,6 +19,12 @@ type Notice struct {
 	NextAt   *time.Time `json:"next_at,omitempty"`
 }
 
+// PendingReceipt covers the gap between dispatch and a definitive receipt,
+// including the backoff period before a retry.
+func (n *Notice) PendingReceipt() bool {
+	return n != nil && (n.Status == "unknown" || n.Status == "sending" || n.Status == "queued" && n.Attempts > 0)
+}
+
 // An earlier attempt may have committed remotely even if a later attempt
 // was rejected or withdrawn. Only a receipt can disambiguate that case.
 func (n *Notice) stop(status string) {
@@ -97,7 +103,10 @@ func (s *State) deliver(p Policy, in Input) (Event, error) {
 		return Event{}, ErrInvalid
 	}
 	if in.Operation == "finish" {
-		if n == nil || n.Status != "sending" || in.Ref != n.ID || in.Attempt != n.Attempts {
+		// Closure stops retries. A late positive receipt for the last attempt
+		// can still settle uncertainty without reopening the Work.
+		if n == nil || in.Ref != n.ID || in.Attempt != n.Attempts || in.Attempt < 1 ||
+			(n.Status != "sending" && !(n.Status == "unknown" && in.Result == "delivered")) {
 			return Event{}, ErrConflict
 		}
 		n.NextAt = nil
@@ -125,8 +134,7 @@ func (s *State) deliver(p Policy, in Input) (Event, error) {
 		case in.Revoked || p.RelayURL == "" || s.PolicyHash != cpkit.MustHash(p):
 			n.stop("revoked")
 		case n.Attempts >= MaxAttempts:
-			n.Status = "unknown"
-			n.NextAt = nil
+			n.stop("unknown")
 		default:
 			n.Attempts++
 			n.Status = "sending"

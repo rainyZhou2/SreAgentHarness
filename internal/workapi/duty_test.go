@@ -2,10 +2,12 @@ package workapi
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"go-sre-harness/internal/incident/duty"
+	"go-sre-harness/internal/work"
 )
 
 func TestIncidentDutyCommands(t *testing.T) {
@@ -57,4 +59,32 @@ func TestIncidentDutyCommands(t *testing.T) {
 	cmd("bob", "operator", "e", 4, publish, 403)
 	cmd("alice", "operator", "stale", 5, duty.Command{Operation: "claim", Generation: 2, Role: "operations"}, 409)
 	cmd("alice", "operator", "system", 5, duty.Command{Operation: "tick", Generation: 1}, 403)
+	id := body["id"].(string)
+	current, state, err := e.store.ApplyDuty(t.Context(), work.Mutation{TenantID: "t", WorkID: id, ActorType: "system", ActorID: "sender", ExpectedVersion: 5, Now: time.Now()}, duty.Input{System: true, Claim: "lease", Command: duty.Command{Operation: "tick", Generation: 1}})
+	if err != nil || state.Notice.Status != "sending" {
+		t.Fatal(state, err)
+	}
+	cancelled := work.StatusCancelled
+	closed, err := e.store.ApplyWork(t.Context(), work.Mutation{TenantID: "t", WorkID: id, ActorType: "user", ActorID: "alice", Status: &cancelled, ExpectedVersion: current.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := func() bool {
+		return slices.Contains(view()["handoff"].(map[string]any)["checks"].([]any), any("RECONCILE_NOTICE"))
+	}
+	if !checks() {
+		t.Error("missing notification reconciliation after incident close")
+	}
+	resolve := duty.Command{Operation: "resolve_notice", Generation: 1, Ref: publish.Ref, Resolution: "delivered"}
+	ver := int(closed.Version)
+	cmd("bob", "operator", "no-grant", ver, resolve, 403)
+	cmd("alice", "operator,approver", "author", ver, resolve, 403)
+	cmd("bob", "operator,approver", "closed-publish", ver, publish, 409)
+	e.store.IncidentPolicies = nil
+	cmd("bob", "operator,approver", "confirm", ver, resolve, 200)
+	cmd("bob", "operator,approver", "confirm", ver, resolve, 200)
+	after, err := e.store.GetWork(t.Context(), "t", id)
+	if err != nil || checks() || after.Status != work.StatusCancelled || after.Version != closed.Version+1 || !after.ClosedAt.Equal(*closed.ClosedAt) {
+		t.Fatal(after, err)
+	}
 }

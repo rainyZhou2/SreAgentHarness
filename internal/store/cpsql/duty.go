@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/work"
@@ -84,6 +85,9 @@ func (s *Store) transitionDuty(ctx context.Context, tx *sql.Tx, w work.Work, reo
 				return nil, nil
 			}
 			state.Close()
+		} else if state != nil && state.Notice.PendingReceipt() && (!configured || state.PolicyHash != cpkit.MustHash(p)) {
+			// Never transfer an unresolved send to a different service.
+			return nil, duty.ErrConflict
 		} else if configured {
 			fresh := duty.Restart(state, w.Generation, now, p, reopen)
 			state = &fresh
@@ -99,7 +103,7 @@ func (s *Store) transitionDuty(ctx context.Context, tx *sql.Tx, w work.Work, reo
 		return []work.NewEvent{{Type: "incident.duty_changed", Payload: state}}, nil
 	}
 	in := change.input
-	if w.Status.Terminal() || in.Generation != w.Generation {
+	if in.Generation != w.Generation || w.Status.Terminal() && (state == nil || (in.Operation != "resolve_notice" && in.Operation != "finish")) {
 		return nil, duty.ErrConflict
 	}
 	if state == nil || state.Generation != w.Generation {

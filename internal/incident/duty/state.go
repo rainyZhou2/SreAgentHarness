@@ -165,7 +165,8 @@ func (s *State) apply(p Policy, in Input) (Event, error) {
 		}
 		return s.deliver(p, in)
 	}
-	if in.System || s.PolicyHash != cpkit.MustHash(p) {
+	// Reconciling a past send grants no new delivery authority.
+	if in.System || in.Operation != "resolve_notice" && s.PolicyHash != cpkit.MustHash(p) {
 		return Event{}, ErrDenied
 	}
 	commander := s.Roles["commander"].Owner == in.Actor

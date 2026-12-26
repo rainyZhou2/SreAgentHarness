@@ -665,6 +665,9 @@ func (a *API) command(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.Type == work.CmdIncident && !a.checkHistory(w, r, p, req.WorkID) {
+		return
+	}
 	if len(req.Payload) > 0 && p.Scope != nil {
 		var cp orchestration.CommandPayload
 		if err := json.Unmarshal(req.Payload, &cp); err == nil && cp.Goal != nil {
