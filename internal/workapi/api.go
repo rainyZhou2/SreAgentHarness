@@ -66,6 +66,7 @@ import (
 	"go-sre-harness/internal/postmortem"
 	"go-sre-harness/internal/protocol"
 	"go-sre-harness/internal/quota"
+	"go-sre-harness/internal/reliability"
 	"go-sre-harness/internal/runbook"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/pg"
@@ -198,6 +199,10 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return false
 	}
+	if dec.Decode(new(json.RawMessage)) != io.EOF {
+		writeErr(w, http.StatusBadRequest, "invalid_json", "expected exactly one JSON value")
+		return false
+	}
 	return true
 }
 
@@ -219,7 +224,7 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, observability.ErrVersionConflict), errors.Is(err, runbook.ErrVersionConflict):
 		writeErr(w, http.StatusPreconditionFailed, "version_mismatch", "the resource changed; reload and retry")
 	case errors.Is(err, observability.ErrInvalid), errors.Is(err, runbook.ErrInvalid), errors.Is(err, impact.ErrInvalid),
-		errors.Is(err, quota.ErrInvalid):
+		errors.Is(err, quota.ErrInvalid), errors.Is(err, reliability.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, work.ErrNotFound), errors.Is(err, action.ErrNotFound), errors.Is(err, world.ErrNotFound),
 		errors.Is(err, cpsql.ErrEvidenceNotFound):

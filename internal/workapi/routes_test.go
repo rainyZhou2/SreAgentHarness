@@ -3,6 +3,8 @@ package workapi
 import (
 	"strings"
 	"testing"
+
+	"go-sre-harness/internal/auth"
 )
 
 func TestRouteCatalogHasUniquePatternsAndRoles(t *testing.T) {
@@ -27,7 +29,11 @@ func TestRouteCatalogHasUniquePatternsAndRoles(t *testing.T) {
 			t.Fatalf("role mismatch for %q: %v != %v", rt.pattern, got, rt.role)
 		}
 	}
-	if len(seen) != 65 {
-		t.Fatalf("route count = %d, want 65", len(seen))
+	roles := a.RouteRoles()
+	if roles["GET /api/reliability"] != auth.Viewer || roles["POST /api/reliability/windows"] != auth.Approver {
+		t.Fatal("unexpected reliability endpoint permissions")
+	}
+	if len(seen) != 67 {
+		t.Fatalf("route count = %d, want 67", len(seen))
 	}
 }

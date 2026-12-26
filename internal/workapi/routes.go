@@ -24,6 +24,8 @@ func (a *API) routes() []route {
 		{pattern: "GET /api/works/{id}/experience", role: auth.Viewer, handler: a.incidentSample},
 		{pattern: "POST /api/works/{id}/experience/review", role: auth.Approver, handler: a.incidentSample},
 		{pattern: "GET /api/incident-metrics", role: auth.Viewer, handler: a.incidentMetrics},
+		{pattern: "GET /api/reliability", role: auth.Viewer, handler: a.serviceReliability},
+		{pattern: "POST /api/reliability/windows", role: auth.Approver, handler: a.recordServiceWindow},
 		{pattern: "GET /api/works/{id}", role: auth.Viewer, handler: a.getWork},
 		{pattern: "GET /api/works/{id}/events", role: auth.Viewer, handler: a.workEvents},
 		{pattern: "GET /api/works/{id}/events/stream", role: auth.Viewer, handler: a.streamEvents},
