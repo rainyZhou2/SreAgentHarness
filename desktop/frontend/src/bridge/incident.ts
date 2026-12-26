@@ -4,6 +4,20 @@ const id = z.string().min(1);
 const timestamp = z.string().datetime({ offset: true });
 const status = z.object({ status: id });
 
+const observation = z.object({
+  id, source: z.string(), state: id, summary: z.string().optional(), relation: id.optional(),
+  captured_at: timestamp, expires_at: timestamp.optional(),
+  occurred_from: timestamp.optional(), occurred_to: timestamp.optional(),
+});
+const candidate = z.object({
+  work_id: id, hypothesis_key: id, statement: z.string(), verdict: id.optional(), category: id.optional(),
+  read_only_checks: z.array(z.object({
+    tool: id, signals: z.array(z.string()).optional(), planned_at: timestamp,
+  })).max(8).optional(),
+  supporting: z.array(observation).max(16).optional(), refuting: z.array(observation).max(16).optional(),
+  gaps: z.array(id).optional(), next_checks: z.array(z.string()).max(8).optional(), truncated: z.boolean().optional(),
+});
+const count = z.number().int().nonnegative();
 const seconds = z.number().finite().nonnegative().nullable();
 const assignment = z.object({
   owner: id,
@@ -42,7 +56,12 @@ export const incidentHandoffSchema = z.object({
   generation: z.number().int().positive(),
   projected_at: timestamp,
   recovery: status,
-  rca: status,
+  rca: status.extend({
+    candidates: z.array(candidate).max(50).optional(),
+    candidates_truncated: z.boolean().optional(),
+  }),
+  remediation: z.object({ total: count, accepted: count })
+    .refine((m) => m.accepted <= m.total).optional(),
   postmortem: status,
   handoff: z.object({
     checks: z.array(id),
@@ -61,6 +80,11 @@ export const incidentHandoffSchema = z.object({
       owner: id.optional(),
       due: timestamp.optional(),
       overdue: z.boolean().optional(),
+      version: z.number().int().positive().optional(),
+      generation: z.number().int().positive().optional(),
+      needs_assignment: z.boolean().optional(),
+      needs_goal: z.boolean().optional(),
+      high_risk: z.boolean().optional(),
     })).optional(),
   }),
 });

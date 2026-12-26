@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
@@ -17,8 +17,10 @@ import { workStatusKey, workStatusTone } from "../../lib/status";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
 import { DutyPanel } from "./DutyPanel";
-import { HandoffPanel } from "./HandoffPanel";
+import type { AssignmentRequest } from "./HandoffPanel";
 import "./WorksInbox.css";
+
+const HandoffPanel = lazy(async () => ({ default: (await import("./HandoffPanel")).HandoffPanel }));
 
 const FILTERS: WorksFilter[] = ["active", "closed", "all"];
 const SAFE_CONTROLS = new Set(["pause", "resume", "wake", "reopen"]);
@@ -77,10 +79,14 @@ export function WorksInbox() {
   }, [works, selected]);
 
   const command = useMutation({
-    mutationFn: (control: string | Record<string, unknown>) => {
+    mutationFn: (control: string | { duty: Record<string, unknown> } | AssignmentRequest) => {
+      if (typeof control !== "string" && "assignment" in control) {
+        const { id, type, version, assignment } = control;
+        return bridge.workCommand(id, type, version, { assignment });
+      }
       const work = view.data?.work;
       if (typeof control !== "string") {
-        return bridge.workCommand(work?.id ?? "", "incident", work?.version ?? 0, { incident: control });
+        return bridge.workCommand(work?.id ?? "", "incident", work?.version ?? 0, { incident: control.duty });
       }
       return bridge.workCommand(work?.id ?? selected ?? "", control, work?.version ?? 0);
     },
@@ -251,11 +257,14 @@ export function WorksInbox() {
               </div>
 
               {detail?.incident && !view.isError ? (
-                <HandoffPanel
-                  incident={detail.incident}
-                  refreshing={view.isFetching}
-                  onRefresh={() => void view.refetch()}
-                />
+                <Suspense fallback={<span>{t("common.loading")}</span>}>
+                  <HandoffPanel
+                    incident={detail.incident}
+                    refreshing={view.isFetching || command.isPending || detail.work.id !== selected}
+                    assign={(request) => command.mutate(request)}
+                    onRefresh={() => void view.refetch()}
+                  />
+                </Suspense>
               ) : null}
 
               {detail?.incident?.duty && !view.isError && detail.work.id === selected ? (
@@ -265,7 +274,7 @@ export function WorksInbox() {
                   times={detail.incident.symptom_seconds}
                   busy={command.isPending || view.isFetching}
                   readOnly={!work.version || ["SUCCEEDED", "FAILED", "CANCELLED"].includes(work.status)}
-                  submit={(payload) => command.mutate(payload)}
+                  submit={(payload) => command.mutate({ duty: payload })}
                 />
               ) : null}
 

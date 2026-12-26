@@ -182,6 +182,47 @@ const incidentSnapshot = {
 };
 
 describe("Incident handoff", () => {
+  it("keeps the two sides of a diagnosis together and only assigns the displayed follow-up", async () => {
+    const command = vi.fn(async () => ({ status: "ACTIVE" }));
+    const record = { source: "metric", state: "valid", captured_at: incidentSnapshot.projected_at };
+    const incident = {
+      ...incidentSnapshot,
+      rca: { status: "CONTESTED", candidates: [{
+        work_id: "rca-work", hypothesis_key: "hyp", statement: "Bad release", verdict: "CONTESTED",
+        supporting: [{ ...record, id: "a", summary: "West regressed" }],
+        refuting: [{ ...record, id: "b", summary: "East stable", expires_at: "2026-12-13T07:00:00Z" }],
+        gaps: ["conflicting_evidence"], next_checks: ["Compare regions"],
+        read_only_checks: [{ tool: "trace.rpc_latency", planned_at: incidentSnapshot.projected_at }],
+      }] },
+      remediation: { total: 3, accepted: 2 },
+      handoff: { ...incidentSnapshot.handoff, follow_ups: [{
+        ...incidentSnapshot.handoff.follow_ups[0], version: 9, generation: 4, needs_assignment: true,
+      }] },
+    };
+    installMockBridge({
+      ListWorks: async () => ({ items: [handoverWork] }),
+      WorkView: async () => ({ work: handoverWork, view: { incident } }),
+      WorkCommand: command,
+    });
+    renderWithProviders(<ConnectionContext.Provider value={connection}><WorksInbox /></ConnectionContext.Provider>);
+    expect(await screen.findByText("Bad release")).toBeInTheDocument();
+    for (const text of ["West regressed", "East stable", "Compare regions", "trace.rpc_latency", "2 / 3", "No expiry specified"]) {
+      expect(screen.getByText(text)).toBeInTheDocument();
+    }
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("New owner"), { target: { value: "ops" } });
+    const due = "2099-06-02T12:00";
+    fireEvent.change(screen.getByLabelText("New deadline"), { target: { value: due } });
+    fireEvent.click(screen.getByRole("button", { name: "Reassign" }));
+    await waitFor(() => expect(command).toHaveBeenCalledWith("follow-1", "reassign", {
+      assignment: { generation: 4, owner: "ops", due: new Date(due).toISOString() },
+    }, 9, ""));
+    expect(() => parseWorkView({ work: handoverWork, view: { incident: {
+      ...incident, rca: { status: "CONTESTED", candidates: [{ statement: "Missing identity" }] },
+    } } })).toThrow();
+  });
+
+
   it("accepts only the offer in the selected duty snapshot", async () => {
     const command = vi.fn(async () => ({ status: "APPLIED" }));
     const work = { ...handoverWork, version: 7 };
