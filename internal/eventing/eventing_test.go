@@ -21,7 +21,7 @@ func TestNormalize(t *testing.T) {
 		t.Fatal(err)
 	}
 	if e.Type != "alert.firing" || e.SubjectRef != "service://prod/search-api" || e.Confidence != 1 ||
-		!e.ObservedAt.Equal(now) || !e.OccurredAt.Equal(now) || e.PayloadHash == "" || e.SchemaVersion != 1 {
+		!e.OccurredAtInferred || !e.ObservedAt.Equal(now) || !e.OccurredAt.Equal(now) || e.PayloadHash == "" || e.SchemaVersion != 1 {
 		t.Fatalf("normalized: %+v", e)
 	}
 	mut := []func(*Envelope){

@@ -10,6 +10,7 @@ import (
 	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 )
 
@@ -17,6 +18,7 @@ import (
 // a replay with the same request hash returns the existing Work; a replay
 // with different parameters is ErrIdempotencyConflict.
 type NewWork struct {
+	Signal   duty.Signal
 	TenantID string
 	Kind     Kind
 	Title    string

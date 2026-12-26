@@ -24,22 +24,23 @@ const StoredSchemaVersion = 1
 type Envelope struct {
 	// ID is the source's own id for the event; (tenant, source, id) is
 	// unique, so redeliveries are deduplicated. It is not a correlation key.
-	ID             string            `json:"event_id"`
-	SchemaVersion  int               `json:"schema_version"`
-	TenantID       string            `json:"tenant_id"`
-	Source         string            `json:"source"`
-	Type           string            `json:"type"`
-	SubjectRef     string            `json:"subject_ref"`
-	CorrelationID  string            `json:"correlation_id,omitempty"`
-	CorrelationKey string            `json:"correlation_key,omitempty"`
-	CausationID    string            `json:"causation_id,omitempty"`
-	DedupKey       string            `json:"dedup_key,omitempty"`
-	OccurredAt     time.Time         `json:"occurred_at"`
-	ObservedAt     time.Time         `json:"observed_at"`
-	ReceivedAt     time.Time         `json:"received_at"`
-	ExpiresAt      *time.Time        `json:"expires_at,omitempty"`
-	Confidence     float64           `json:"confidence"`
-	Labels         map[string]string `json:"labels,omitempty"`
+	ID                 string            `json:"event_id"`
+	SchemaVersion      int               `json:"schema_version"`
+	TenantID           string            `json:"tenant_id"`
+	Source             string            `json:"source"`
+	Type               string            `json:"type"`
+	SubjectRef         string            `json:"subject_ref"`
+	CorrelationID      string            `json:"correlation_id,omitempty"`
+	CorrelationKey     string            `json:"correlation_key,omitempty"`
+	CausationID        string            `json:"causation_id,omitempty"`
+	DedupKey           string            `json:"dedup_key,omitempty"`
+	OccurredAtInferred bool              `json:"occurred_at_inferred,omitempty"`
+	OccurredAt         time.Time         `json:"occurred_at"`
+	ObservedAt         time.Time         `json:"observed_at"`
+	ReceivedAt         time.Time         `json:"received_at"`
+	ExpiresAt          *time.Time        `json:"expires_at,omitempty"`
+	Confidence         float64           `json:"confidence"`
+	Labels             map[string]string `json:"labels,omitempty"`
 	// Payload is the raw event body (untrusted data). Large payloads are
 	// offloaded by the inbox and replaced by PayloadRef.
 	Payload     json.RawMessage `json:"payload,omitempty"`
@@ -111,6 +112,7 @@ func (e *Envelope) Normalize(now time.Time) error {
 		e.ObservedAt = now
 	}
 	if e.OccurredAt.IsZero() {
+		e.OccurredAtInferred = true
 		e.OccurredAt = e.ObservedAt
 	}
 	e.OccurredAt, e.ObservedAt = e.OccurredAt.UTC(), e.ObservedAt.UTC()

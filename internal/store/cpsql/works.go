@@ -283,7 +283,7 @@ func (s *Store) PostmortemsFor(ctx context.Context, tenantID, sourceWorkID strin
 
 // ApplyWork applies one mutation atomically (see work.Mutation).
 func (s *Store) ApplyWork(ctx context.Context, m work.Mutation) (work.Work, error) {
-	w, _, err := s.applyWork(ctx, m, true)
+	w, _, err := s.applyWork(ctx, m, true, nil)
 	return w, err
 }
 
@@ -292,10 +292,10 @@ func (s *Store) ApplyCommand(ctx context.Context, m work.Mutation) (work.Work, b
 	if m.Command == nil {
 		return work.Work{}, false, fmt.Errorf("%w: command required", work.ErrInvalid)
 	}
-	return s.applyWork(ctx, m, true)
+	return s.applyWork(ctx, m, true, nil)
 }
 
-func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancellation bool) (work.Work, bool, error) {
+func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancellation bool, change *dutyMutation) (work.Work, bool, error) {
 	if err := work.CheckMutation(&m); err != nil {
 		return work.Work{}, false, err
 	}
@@ -534,6 +534,13 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			}
 		}
 		evs := m.Events
+		if change != nil || w.Generation != from0Gen || w.Status.Terminal() && !from.Terminal() {
+			updates, err := s.transitionDuty(ctx, tx, w, from.Terminal(), m, change, now)
+			if err != nil {
+				return err
+			}
+			evs = append(append([]work.NewEvent{}, evs...), updates...)
+		}
 		if decisionEvent != nil {
 			evs = append(append([]work.NewEvent{}, evs...), *decisionEvent)
 		}

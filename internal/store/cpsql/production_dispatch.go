@@ -215,6 +215,16 @@ func (r lockedRevocationStamps) Stamps(context.Context, security.Request) ([]sec
 
 func (s *Store) lockActionRevocations(ctx context.Context, tx *sql.Tx, req security.Request,
 	record action.Record, now time.Time) (lockedRevocationStamps, map[string]bool, error) {
+	var approvers []string
+	for _, approval := range record.ApprovalLog {
+		if approval.Decision != "preauthorized" {
+			approvers = append(approvers, approval.ApproverID)
+		}
+	}
+	return s.lockRevocations(ctx, tx, req, approvers, now)
+}
+
+func (s *Store) lockRevocations(ctx context.Context, tx *sql.Tx, req security.Request, approvers []string, now time.Time) (lockedRevocationStamps, map[string]bool, error) {
 	type scope struct{ kind, id string }
 	scopes := map[scope]bool{
 		{"tenant", req.TenantID}: true,
@@ -224,9 +234,9 @@ func (s *Store) lockActionRevocations(ctx context.Context, tx *sql.Tx, req secur
 	if req.RunID != "" {
 		scopes[scope{"run", req.RunID}] = true
 	}
-	for _, approval := range record.ApprovalLog {
-		if approval.ApproverID != "" && approval.ApproverID != req.Subject && approval.Decision != "preauthorized" {
-			scopes[scope{"subject", approval.ApproverID}] = false
+	for _, id := range approvers {
+		if id != "" && id != req.Subject {
+			scopes[scope{"subject", id}] = false
 		}
 	}
 	keys := make([]scope, 0, len(scopes))

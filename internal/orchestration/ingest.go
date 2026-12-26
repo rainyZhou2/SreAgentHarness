@@ -17,6 +17,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/impact"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
@@ -431,7 +432,11 @@ func (in *Ingestor) newWork(rule eventing.Rule, rec eventing.Record) (work.NewWo
 	if intent == "" {
 		intent = "investigate"
 	}
-	n := work.NewWork{TenantID: env.TenantID, Kind: kind, Title: rule.RenderTitle(&env),
+	signal := duty.Signal{Source: env.Source, Type: env.Type, ReceivedAt: rec.ReceivedAt}
+	if !env.OccurredAtInferred {
+		signal.OccurredAt = env.OccurredAt
+	}
+	n := work.NewWork{TenantID: env.TenantID, Kind: kind, Signal: signal, Title: rule.RenderTitle(&env),
 		Goal: work.GoalSpec{Intent: intent, SubjectRefs: []string{env.SubjectRef},
 			Description: cpkit.Truncate(fmt.Sprintf("Triggered by %s from %s on %s.", env.Type, env.Source, env.SubjectRef), 500),
 			Labels:      map[string]string{"rule": rule.Name}},

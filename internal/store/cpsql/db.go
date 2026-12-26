@@ -30,6 +30,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/incident/duty"
 )
 
 // Dialect selects SQL differences.
@@ -42,10 +43,11 @@ const (
 
 // Store implements the control-plane store ports.
 type Store struct {
-	snapshot *sql.Tx
-	db       *sql.DB
-	d        Dialect
-	Clock    cpkit.Clock
+	IncidentPolicies duty.Policies
+	snapshot         *sql.Tx
+	db               *sql.DB
+	d                Dialect
+	Clock            cpkit.Clock
 	// TxRetries re-runs transactions PostgreSQL rolled back (deadlock,
 	// serialization failure, lock timeout).
 	TxRetries int
