@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
-	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -191,91 +189,6 @@ func (s InferenceService) expr(query string) (string, error) {
 		return inferenceSumRate(s.metric("gen"), s.Selector), nil
 	}
 	return "", fmt.Errorf("unknown inference query %q (supported: %s)", query, strings.Join(inferenceQueries, ", "))
-}
-
-// promAPI is the small Prometheus HTTP API surface the AI capabilities use.
-type promAPI struct{ c *capability.Client }
-
-type promSeries struct {
-	Labels map[string]string
-	Value  float64
-}
-
-func (p promAPI) instant(ctx context.Context, expr string, at time.Time) ([]promSeries, error) {
-	var m promMatrix
-	q := url.Values{"query": {expr}}
-	if !at.IsZero() {
-		q.Set("time", strconv.FormatInt(at.Unix(), 10))
-	}
-	if err := p.c.Get(ctx, "/api/v1/query", q, &m); err != nil {
-		return nil, err
-	}
-	if m.Status != "success" {
-		return nil, fmt.Errorf("prometheus: %s", m.Error)
-	}
-	out := make([]promSeries, 0, len(m.Data.Result))
-	for _, r := range m.Data.Result {
-		s, err := sampleOf(r.Value)
-		if err != nil || math.IsNaN(s.V) || math.IsInf(s.V, 0) {
-			continue
-		}
-		out = append(out, promSeries{Labels: r.Metric, Value: s.V})
-	}
-	return out, nil
-}
-
-// scalar runs an instant query expected to return at most one series.
-func (p promAPI) scalar(ctx context.Context, expr string) (float64, bool, error) {
-	return p.scalarAt(ctx, expr, time.Time{})
-}
-
-func (p promAPI) scalarAt(ctx context.Context, expr string, at time.Time) (float64, bool, error) {
-	ss, err := p.instant(ctx, expr, at)
-	if err != nil || len(ss) == 0 {
-		return 0, false, err
-	}
-	if len(ss) != 1 {
-		return 0, false, fmt.Errorf("prometheus: expected one series, got %d", len(ss))
-	}
-	return ss[0].Value, true, nil
-}
-
-func promStepSeconds(span time.Duration) int64 {
-	return max(15, int64(span/(120*time.Second)))
-}
-
-func (p promAPI) rangeQuery(ctx context.Context, expr string, q outcome.MetricQuery) (outcome.MetricResult, error) {
-	span := q.End.Sub(q.Start)
-	if span <= 0 || span > 24*time.Hour {
-		return outcome.MetricResult{}, fmt.Errorf("range must be within (0, 24h]")
-	}
-	step := promStepSeconds(span)
-	var m promMatrix
-	if err := p.c.Get(ctx, "/api/v1/query_range", url.Values{"query": {expr},
-		"start": {strconv.FormatInt(q.Start.Unix(), 10)}, "end": {strconv.FormatInt(q.End.Unix(), 10)},
-		"step": {strconv.FormatInt(step, 10)}}, &m); err != nil {
-		return outcome.MetricResult{}, err
-	}
-	if m.Status != "success" {
-		return outcome.MetricResult{}, fmt.Errorf("prometheus: %s", m.Error)
-	}
-	if len(m.Data.Result) > 1 {
-		return outcome.MetricResult{}, fmt.Errorf("query returned %d series, want 1", len(m.Data.Result))
-	}
-	var res outcome.MetricResult
-	if len(m.Data.Result) == 1 {
-		for _, v := range m.Data.Result[0].Values {
-			s, err := sampleOf(v)
-			if err != nil {
-				return outcome.MetricResult{}, err
-			}
-			if !math.IsNaN(s.V) {
-				res.Samples = append(res.Samples, s)
-			}
-		}
-	}
-	res.EvidenceRef = p.c.URL() + "/graph?g0.expr=" + url.QueryEscape(expr)
-	return res, nil
 }
 
 func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, error) {
@@ -741,20 +654,7 @@ func (i *inference) QueryRange(ctx context.Context, q outcome.MetricQuery) (outc
 	if err != nil {
 		return outcome.MetricResult{}, err
 	}
-	res, err := i.p.rangeQuery(ctx, expr, q)
-	if err != nil || len(res.Samples) == 0 {
-		return res, err
-	}
-	// The scrape guard already allows one minute of lag. Do not grant a
-	// second freshness interval when Prometheus omits the tail of a range.
-	step := promStepSeconds(q.End.Sub(q.Start))
-	end := q.End.Unix()
-	last := end - (end-q.Start.Unix())%step
-	sample := res.Samples[len(res.Samples)-1]
-	if !sample.T.Equal(time.Unix(last, 0)) || math.IsInf(sample.V, 0) {
-		return outcome.MetricResult{EvidenceRef: res.EvidenceRef}, fmt.Errorf("inference: missing final sample for %s", q.Query)
-	}
-	return res, nil
+	return i.p.rangeQuery(ctx, expr, q)
 }
 
 // snapshot is the current serving state of one service.

@@ -149,19 +149,49 @@ func (o *otel) collect(ctx context.Context, now time.Time) (capability.Observati
 	return obs, nil
 }
 
+type jaegerSpan struct {
+	SpanID        string `json:"spanID"`
+	OperationName string `json:"operationName"`
+	StartTime     int64  `json:"startTime"`
+	Duration      int64  `json:"duration"`
+	ProcessID     string `json:"processID"`
+	References    []struct {
+		RefType string `json:"refType"`
+	} `json:"references"`
+	Tags []struct {
+		Key   string `json:"key"`
+		Value any    `json:"value"`
+	} `json:"tags"`
+}
+
+func (s jaegerSpan) hasError() bool {
+	for _, tag := range s.Tags {
+		switch tag.Key {
+		case "error":
+			if tag.Value == true || tag.Value == "true" {
+				return true
+			}
+		case "otel.status_code":
+			if tag.Value == "ERROR" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s jaegerSpan) root() bool {
+	for _, ref := range s.References {
+		if ref.RefType == "CHILD_OF" {
+			return false
+		}
+	}
+	return true
+}
+
 type jaegerTrace struct {
-	TraceID string `json:"traceID"`
-	Spans   []struct {
-		SpanID        string `json:"spanID"`
-		OperationName string `json:"operationName"`
-		StartTime     int64  `json:"startTime"` // µs
-		Duration      int64  `json:"duration"`  // µs
-		ProcessID     string `json:"processID"`
-		Tags          []struct {
-			Key   string `json:"key"`
-			Value any    `json:"value"`
-		} `json:"tags"`
-	} `json:"spans"`
+	TraceID   string       `json:"traceID"`
+	Spans     []jaegerSpan `json:"spans"`
 	Processes map[string]struct {
 		ServiceName string `json:"serviceName"`
 	} `json:"processes"`
@@ -169,23 +199,25 @@ type jaegerTrace struct {
 
 func (t jaegerTrace) hasError() bool {
 	for _, s := range t.Spans {
-		for _, tag := range s.Tags {
-			switch tag.Key {
-			case "error":
-				if b, ok := tag.Value.(bool); ok && b {
-					return true
-				}
-				if s, ok := tag.Value.(string); ok && s == "true" {
-					return true
-				}
-			case "otel.status_code":
-				if s, ok := tag.Value.(string); ok && s == "ERROR" {
-					return true
-				}
-			}
+		if s.hasError() {
+			return true
 		}
 	}
 	return false
+}
+
+func (t jaegerTrace) lastObservation(service string, start, end time.Time) time.Time {
+	var last time.Time
+	for _, s := range t.Spans {
+		if t.Processes[s.ProcessID].ServiceName != service {
+			continue
+		}
+		at := time.UnixMicro(s.StartTime).UTC()
+		if !at.Before(start) && at.Before(end) && at.After(last) {
+			last = at
+		}
+	}
+	return last
 }
 
 func (o *otel) traces(ctx context.Context, service, operation string, start, end time.Time, limit int, errorsOnly bool) ([]jaegerTrace, error) {
@@ -204,38 +236,61 @@ func (o *otel) traces(ctx context.Context, service, operation string, start, end
 	return resp.Data, err
 }
 
+func (o *otel) ValidateMetricQuery(_, name string, span time.Duration) error {
+	if name != "trace_error_ratio" {
+		return fmt.Errorf("otel: unknown query %q (supported: trace_error_ratio)", name)
+	}
+	if span <= 0 || span > 6*time.Hour {
+		return fmt.Errorf("otel: range must be within (0, 6h]")
+	}
+	return nil
+}
+
 // QueryRange implements outcome.MetricSource: "trace_error_ratio" is the
 // share of sampled traces of the target service with an error span, per
 // bucket. It is a sample, not a rate: use it as a recovery check next to
 // a metrics-based objective.
 func (o *otel) QueryRange(ctx context.Context, q outcome.MetricQuery) (outcome.MetricResult, error) {
-	if q.Query != "trace_error_ratio" {
-		return outcome.MetricResult{}, fmt.Errorf("otel: unknown query %q (supported: trace_error_ratio)", q.Query)
+	span := q.End.Sub(q.Start)
+	if err := o.ValidateMetricQuery(q.TargetRef, q.Query, span); err != nil {
+		return outcome.MetricResult{}, err
 	}
 	svc := o.serviceName(q.TargetRef)
-	span := q.End.Sub(q.Start)
-	if span <= 0 || span > 6*time.Hour {
-		return outcome.MetricResult{}, fmt.Errorf("otel: range must be within (0, 6h]")
-	}
-	buckets := min(max(int(span/time.Minute), 1), 12)
+	// Short rolling windows also need overlapping evidence between polls.
+	buckets := min(max(int(span/(15*time.Second)), 2), 12)
 	step := span / time.Duration(buckets)
 	var res outcome.MetricResult
 	for i := 0; i < buckets; i++ {
 		s, e := q.Start.Add(time.Duration(i)*step), q.Start.Add(time.Duration(i+1)*step)
+		if i == buckets-1 {
+			e = q.End
+		}
 		ts, err := o.traces(ctx, svc, "", s, e, o.cfg.SampleTraces, false)
 		if err != nil {
 			return outcome.MetricResult{}, err
 		}
-		if len(ts) == 0 {
-			continue
-		}
-		bad := 0
+		var last time.Time
+		bad, observed := 0, 0
 		for _, t := range ts {
+			at := t.lastObservation(svc, s, e)
+			if at.IsZero() {
+				continue
+			}
+			if at.After(last) {
+				last = at
+			}
+			observed++
 			if t.hasError() {
 				bad++
 			}
 		}
-		res.Samples = append(res.Samples, outcome.Sample{T: e, V: float64(bad) / float64(len(ts))})
+		if observed == 0 {
+			if i == buckets-1 {
+				return outcome.MetricResult{}, fmt.Errorf("otel: no target traces in final bucket")
+			}
+			continue
+		}
+		res.Samples = append(res.Samples, outcome.Sample{T: last, V: float64(bad) / float64(observed)})
 	}
 	res.EvidenceRef = o.c.URL() + "/search?service=" + url.QueryEscape(svc)
 	return res, nil
@@ -279,17 +334,25 @@ func (o *otel) toolTraces(ctx context.Context, _ string, args json.RawMessage) (
 	for _, t := range ts {
 		sum := traceSum{TraceID: t.TraceID, Spans: len(t.Spans), Error: t.hasError()}
 		var all []spanSum
+		roots := 0
 		var first int64 = 1<<62 - 1
 		var last int64
 		for _, s := range t.Spans {
+			if s.root() {
+				roots++
+				sum.Root = t.Processes[s.ProcessID].ServiceName + " " + s.OperationName
+			}
 			first, last = min(first, s.StartTime), max(last, s.StartTime+s.Duration)
 			all = append(all, spanSum{Service: t.Processes[s.ProcessID].ServiceName, Operation: s.OperationName,
-				DurationMS: float64(s.Duration) / 1000})
+				Error: s.hasError(), DurationMS: float64(s.Duration) / 1000})
+		}
+		if len(all) == 0 {
+			continue
 		}
 		sum.MS = float64(last-first) / 1000
 		sort.Slice(all, func(i, j int) bool { return all[i].DurationMS > all[j].DurationMS })
-		if len(all) > 0 {
-			sum.Root = all[0].Service + " " + all[0].Operation
+		if roots != 1 {
+			sum.Root = ""
 		}
 		sum.Slowest = all[:min(len(all), 5)]
 		out = append(out, sum)
