@@ -10,6 +10,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/incident"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/work"
@@ -104,32 +105,15 @@ type Detail struct {
 	ObservationsPartial bool          `json:"observations_partial"`
 }
 
-func recovery(w work.Work, evals []outcome.Evaluation) *float64 {
-	if w.Status != work.StatusSucceeded || w.Goal.Success == nil {
+func recovery(w work.Work, current []outcome.Evaluation) *float64 {
+	if w.Status != work.StatusSucceeded || !w.MachineSuccess() {
 		return nil
 	}
-	hash := w.Goal.Success.Hash()
-	for _, v := range evals {
-		if v.TenantID != w.TenantID || v.WorkID != w.ID || v.Generation != w.Generation {
-			continue
-		}
-		if v.SpecHash != hash || v.ValidateSpec(*w.Goal.Success) != nil || v.Verdict != outcome.Satisfied || v.EvaluatedAt.Before(w.CreatedAt) || w.ClosedAt != nil && v.EvaluatedAt.After(*w.ClosedAt) {
-			return nil
-		}
-		required := false
-		for _, o := range v.Objectives {
-			if o.Kind == outcome.KindHuman {
-				return nil
-			}
-			required = required || !o.Optional
-		}
-		if !required {
-			return nil
-		}
-		seconds := v.EvaluatedAt.Sub(w.CreatedAt).Seconds()
-		return &seconds
+	if len(current) == 0 || current[0].Verdict != outcome.Satisfied {
+		return nil
 	}
-	return nil
+	seconds := current[0].EvaluatedAt.Sub(w.CreatedAt).Seconds()
+	return &seconds
 }
 
 func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details bool) (Detail, error) {
@@ -179,6 +163,20 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 		dispatchClass: map[string]string{},
 		objectiveOps:  map[string]string{},
 	}
+	// Keep the cost and unresolved effects of old branches, but never let
+	// them supply measurements or a diagnosis for the current generation.
+	current := map[string]bool{w.ID: true}
+	queue := []work.Work{w}
+	for len(queue) > 0 {
+		parent := queue[0]
+		queue = queue[1:]
+		for _, child := range incident.CurrentChildren(parent, parts) {
+			if !current[child.ID] {
+				queue = append(queue, child)
+				current[child.ID] = true
+			}
+		}
+	}
 	var runIDs []string
 	for _, part := range parts {
 		d.Scope = append(d.Scope, part.Goal.SubjectRefs...)
@@ -186,6 +184,12 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 			d.Incomplete = true
 		}
 		d.CostMicros += part.CostMicros
+		if err := src.collectActions(ctx, &d, part, &meta); err != nil {
+			return d, err
+		}
+		if !current[part.ID] {
+			continue
+		}
 		if err := src.collect(ctx, &d, part, at, &meta); err != nil {
 			return d, err
 		}
@@ -270,57 +274,8 @@ func compareAction(a, b Change) int {
 	return strings.Compare(a.ID, b.ID)
 }
 
-func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.Time, meta *attributionMeta) error {
-	l, t, id := src.Ledger, w.TenantID, w.ID
-	evals, err := l.ListOutcomes(ctx, t, id, 500)
-	if err != nil {
-		return err
-	}
-	if len(evals) == 500 {
-		d.Incomplete = true
-	}
-	if w.Goal.Success == nil && len(w.Template.Stages) > 0 {
-		last := w.Template.Stages[len(w.Template.Stages)-1]
-		if last.Type == work.StageVerify && last.Verify != nil {
-			w.Goal.Success = last.Verify.Spec
-		}
-	}
-	if id == d.WorkID {
-		d.RecoverySeconds = recovery(w, evals)
-	}
-	if w.Goal.Success != nil {
-		for _, o := range append(slices.Clone(w.Goal.Success.AllOf), w.Goal.Success.AnyOf...) {
-			if o.Metric != nil && meta.objectiveOps[o.ID] == "" {
-				meta.objectiveOps[o.ID] = o.Metric.Operator
-			}
-		}
-		hash := w.Goal.Success.Hash()
-		for i := len(evals) - 1; i >= 0; i-- {
-			v := evals[i]
-			if v.Generation != w.Generation || v.SpecHash != hash || v.WorkID != id || v.TenantID != t || v.ValidateSpec(*w.Goal.Success) != nil {
-				continue
-			}
-			if id == d.WorkID {
-				cp := v
-				meta.latestOutcome = &cp
-				if v.RawVerdict == outcome.Satisfied {
-					since := v.EvaluatedAt
-					if v.SatisfiedSince != nil && !v.SatisfiedSince.IsZero() {
-						since = *v.SatisfiedSince
-					}
-					if meta.rawSatisfiedAt == nil || since.Before(*meta.rawSatisfiedAt) {
-						meta.rawSatisfiedAt = &since
-					}
-				}
-			}
-			for _, o := range v.Objectives {
-				if o.Value != nil {
-					d.Measurements = append(d.Measurements, Measurement{WorkID: id, ID: o.ID, Evaluation: v.ID, At: v.EvaluatedAt, Value: *o.Value, From: o.ObservedFrom, Through: o.ObservedThrough})
-				}
-			}
-		}
-	}
-	actions, err := l.ListActions(ctx, t, id)
+func (src Source) collectActions(ctx context.Context, d *Detail, w work.Work, meta *attributionMeta) error {
+	actions, err := src.Ledger.ListActions(ctx, w.TenantID, w.ID)
 	if err != nil {
 		return err
 	}
@@ -329,7 +284,7 @@ func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.T
 	}
 	for _, a := range actions {
 		c := Change{
-			Generation: a.Generation, ID: a.ID, WorkID: id, Name: a.ActionName, Version: a.ActionVersion,
+			Generation: a.Generation, ID: a.ID, WorkID: w.ID, Name: a.ActionName, Version: a.ActionVersion,
 			ArgsHash: a.ArgsHash, DescriptorHash: a.DescriptorHash, Target: a.TargetRef, TargetVersion: a.TargetVersion, State: a.State, Risk: string(a.Risk),
 			Approval: slices.ContainsFunc(a.ApprovalLog, func(x action.Approval) bool { return x.Decision != "preauthorized" }) || a.BreakGlass != nil, Restore: a.CompensatesID != "",
 			Dispatched: a.DispatchedAt, Applied: a.DispatchClass == action.ConfirmedApplied && !a.DryRun,
@@ -346,6 +301,51 @@ func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.T
 		}
 		if a.State == action.StateManualRecovery || a.State == action.StateEffectUnknown || a.State == action.StateDispatched || a.State == action.StateApplied || a.State == action.StateVerifying || a.State == action.StateCompensationPending {
 			d.Unresolved = true
+		}
+	}
+	return nil
+}
+
+func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.Time, meta *attributionMeta) error {
+	l, t, id := src.Ledger, w.TenantID, w.ID
+	evals, err := l.ListOutcomes(ctx, t, id, 500)
+	if err != nil {
+		return err
+	}
+	if len(evals) == 500 {
+		d.Incomplete = true
+	}
+	if spec := w.SuccessSpec(); spec != nil {
+		current := w.CurrentOutcomes(evals)
+		if id == d.WorkID {
+			d.RecoverySeconds = recovery(w, current)
+		}
+		for _, o := range append(slices.Clone(spec.AllOf), spec.AnyOf...) {
+			if o.Metric != nil && meta.objectiveOps[o.ID] == "" {
+				meta.objectiveOps[o.ID] = o.Metric.Operator
+			}
+		}
+		machine := w.MachineSuccess()
+		for i := len(current) - 1; i >= 0; i-- {
+			v := current[i]
+			if id == d.WorkID && machine {
+				cp := v
+				meta.latestOutcome = &cp
+				// Only the uninterrupted recovery interval can be attributed to an action.
+				switch {
+				case v.RawVerdict != outcome.Satisfied:
+					meta.rawSatisfiedAt = nil
+				case v.SatisfiedSince != nil && !v.SatisfiedSince.IsZero():
+					meta.rawSatisfiedAt = v.SatisfiedSince
+				case meta.rawSatisfiedAt == nil:
+					meta.rawSatisfiedAt = &cp.EvaluatedAt
+				}
+			}
+			for _, o := range v.Objectives {
+				if o.Value != nil {
+					d.Measurements = append(d.Measurements, Measurement{WorkID: id, ID: o.ID, Evaluation: v.ID, At: v.EvaluatedAt, Value: *o.Value, From: o.ObservedFrom, Through: o.ObservedThrough})
+				}
+			}
 		}
 	}
 	hs, err := l.ListHypotheses(ctx, t, id)

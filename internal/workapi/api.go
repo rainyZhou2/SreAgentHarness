@@ -1504,8 +1504,7 @@ func (a *API) getPostmortem(w http.ResponseWriter, r *http.Request) {
 
 // createPostmortem opens a postmortem Work for a closed Work: the ledger
 // report becomes its goal description and the draft is reviewed by a
-// human. It is idempotent per source Work unless an Idempotency-Key is
-// given.
+// human. By default each source generation has its own idempotency key.
 func (a *API) createPostmortem(w http.ResponseWriter, r *http.Request) {
 	p, src, rep, ok := a.postmortemFor(w, r, "work.create_postmortem")
 	if !ok {
@@ -1526,6 +1525,9 @@ func (a *API) createPostmortem(w http.ResponseWriter, r *http.Request) {
 	}
 	if key == "" {
 		key = "postmortem:" + src.ID
+		if src.Generation > 1 {
+			key += ":g" + strconv.Itoa(src.Generation)
+		}
 	}
 	title := "Postmortem: " + firstNonEmptyStr(src.Title, src.ID)
 	if len(title) > 200 {
@@ -1535,6 +1537,9 @@ func (a *API) createPostmortem(w http.ResponseWriter, r *http.Request) {
 		Kind: work.KindRequest, Title: title, TemplateID: work.TemplatePostmortem,
 		Goal: work.GoalSpec{Intent: "postmortem", Description: postmortem.Brief(rep, work.MaxDescription),
 			SubjectRefs: src.Goal.SubjectRefs, Labels: map[string]string{"source_work": src.ID}}}
+	if src.Generation > 1 {
+		req.Goal.Labels["source_generation"] = strconv.Itoa(src.Generation)
+	}
 	if env := src.Goal.Labels["environment"]; env != "" {
 		req.Goal.Labels["environment"] = env
 	}

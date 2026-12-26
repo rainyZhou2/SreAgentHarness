@@ -1,11 +1,13 @@
 package experience
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 )
 
@@ -82,5 +84,105 @@ func TestEffectsRequireDisjointWindows(t *testing.T) {
 	s.Measurements = s.Measurements[:3]
 	if len(s.effects()) != 0 {
 		t.Fatal("overlapping measurements")
+	}
+}
+
+func TestRecoveryRespectsFinalTemplateSpecAndHumanBoundary(t *testing.T) {
+	at := time.Now().UTC()
+	spec := outcome.Spec{Version: 1, AllOf: []outcome.Objective{{ID: "ready", Kind: outcome.KindState, State: &outcome.StateExpr{Predicate: "ready", Equals: "yes"}}}}
+	w := work.Work{ID: "w", TenantID: "t", Generation: 1, Status: work.StatusSucceeded, CreatedAt: at.Add(-time.Hour), Template: work.Template{Stages: []work.Stage{{Type: work.StageVerify, Verify: &work.VerifySpec{Spec: &spec}}}}}
+	ev := outcome.Evaluation{TenantID: "t", WorkID: "w", Generation: 1, SpecHash: spec.Hash(), Verdict: outcome.Satisfied, RawVerdict: outcome.Satisfied, EvaluatedAt: at, Objectives: []outcome.ObjectiveResult{{ID: "ready", Kind: outcome.KindState, Verdict: outcome.Satisfied}}}
+	if recovery(w, w.CurrentOutcomes([]outcome.Evaluation{ev})) == nil {
+		t.Fatal("final template proof missing")
+	}
+	spec.AllOf[0] = outcome.Objective{ID: "ack", Kind: outcome.KindHuman}
+	ev.SpecHash = spec.Hash()
+	ev.Objectives[0] = outcome.ObjectiveResult{ID: "ack", Kind: outcome.KindHuman, Verdict: outcome.Satisfied}
+	if recovery(w, w.CurrentOutcomes([]outcome.Evaluation{ev})) != nil {
+		t.Fatal("human confirmation is not recovery")
+	}
+}
+
+type recoveryHistory struct {
+	Ledger
+	history []outcome.Evaluation
+}
+
+func (l recoveryHistory) ListOutcomes(context.Context, string, string, int) ([]outcome.Evaluation, error) {
+	return l.history, nil
+}
+func (recoveryHistory) ListActions(context.Context, string, string) ([]action.Record, error) {
+	return nil, nil
+}
+func (recoveryHistory) ListHypotheses(context.Context, string, string) ([]evidence.Hypothesis, error) {
+	return nil, nil
+}
+func (recoveryHistory) ListEvidence(context.Context, string, string, int) ([]evidence.Record, error) {
+	return nil, nil
+}
+
+func TestRecoveryTimingRestartsAfterRebound(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	spec := outcome.Spec{Version: 1, AllOf: []outcome.Objective{{ID: "ready", Kind: outcome.KindState, State: &outcome.StateExpr{Predicate: "ready", Equals: "yes"}}}}
+	w := work.Work{ID: "w", TenantID: "t", Generation: 1, CreatedAt: start, Goal: work.GoalSpec{Success: &spec}}
+	result := func(minute int, verdict outcome.Verdict) outcome.Evaluation {
+		return outcome.Evaluation{WorkID: w.ID, TenantID: w.TenantID, Generation: w.Generation, EvaluatedAt: start.Add(time.Duration(minute) * time.Minute),
+			SpecHash: spec.Hash(), RawVerdict: verdict, Verdict: verdict, Objectives: []outcome.ObjectiveResult{{ID: "ready", Kind: outcome.KindState, Verdict: verdict}}}
+	}
+	for _, gap := range []outcome.Verdict{outcome.NotSatisfied, outcome.Inconclusive} {
+		history := []outcome.Evaluation{result(5, outcome.Satisfied), result(4, outcome.Satisfied), result(3, gap), result(2, outcome.Satisfied)}
+		for _, offset := range []int{0, 2} {
+			var meta attributionMeta
+			source := Source{Ledger: recoveryHistory{history: history[offset:]}}
+			d := Detail{Sample: Sample{WorkID: w.ID}}
+			if err := source.collect(context.Background(), &d, w, start.Add(6*time.Minute), &meta); err != nil {
+				t.Fatal(err)
+			}
+			if offset == 0 && (meta.rawSatisfiedAt == nil || !meta.rawSatisfiedAt.Equal(history[1].EvaluatedAt)) || offset == 2 && meta.rawSatisfiedAt != nil {
+				t.Errorf("gap=%s offset=%d raw recovery=%v", gap, offset, meta.rawSatisfiedAt)
+			}
+		}
+	}
+}
+
+type reopenedLedger struct {
+	recoveryHistory
+	child work.Work
+}
+
+func (l reopenedLedger) WorkGraph(context.Context, string, string) (work.Graph, error) {
+	return work.Graph{RootID: l.child.RootID, Nodes: []work.GraphNode{{ID: l.child.ID}}}, nil
+}
+func (l reopenedLedger) GetWork(context.Context, string, string) (work.Work, error) {
+	return l.child, nil
+}
+func (reopenedLedger) SecondaryIncidentsFor(context.Context, string, string) ([]work.SecondaryIncident, error) {
+	return nil, nil
+}
+func (reopenedLedger) IncidentReview(context.Context, string, string) (*Assessment, error) {
+	return nil, nil
+}
+func (l reopenedLedger) ListHypotheses(_ context.Context, _, id string) ([]evidence.Hypothesis, error) {
+	if id != l.child.ID {
+		return nil, nil
+	}
+	return []evidence.Hypothesis{{Category: evidence.CatRootCause, Statement: "old hypothesis"}}, nil
+}
+func (l reopenedLedger) ListActions(_ context.Context, _, id string) ([]action.Record, error) {
+	if id != l.child.ID {
+		return nil, nil
+	}
+	return []action.Record{{State: action.StateEffectUnknown}}, nil
+}
+func TestReopenRetainsPriorRisksWithoutReusingOldHypotheses(t *testing.T) {
+	w := work.Work{TenantID: "t", ID: "root", Kind: work.KindIncident, Generation: 2}
+	ledger := reopenedLedger{child: work.Work{TenantID: w.TenantID, ID: "rca", ParentID: w.ID, RootID: w.ID, Status: work.StatusSucceeded, Goal: work.GoalSpec{Labels: map[string]string{"parent_generation": "1"}}}}
+	src := Source{Ledger: ledger}
+	for generation, want := range map[int]int{2: 0, 1: 1} {
+		w.Generation = generation
+		s, err := src.Read(context.Background(), w, time.Now().UTC(), false)
+		if err != nil || !s.Unresolved || len(s.Hypotheses) != want {
+			t.Fatalf("generation=%d hypotheses=%v unresolved=%t err=%v", generation, s.Hypotheses, s.Unresolved, err)
+		}
 	}
 }

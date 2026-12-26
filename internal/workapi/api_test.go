@@ -282,6 +282,21 @@ func TestPostmortemRoutes(t *testing.T) {
 	if code != http.StatusOK || again["id"] != pm["id"] {
 		t.Fatalf("replay: %d", code)
 	}
+	for _, cmd := range []struct{ typ, version string }{{work.CmdReopen, "2"}, {work.CmdCancel, "3"}} {
+		code, res, _ := e.do("POST", "/api/works/"+id+"/commands", "t1", "approver,operator", map[string]any{"type": cmd.typ},
+			map[string]string{"Idempotency-Key": cmd.typ + "-again", "If-Match": "\"" + cmd.version + "\""})
+		if code != http.StatusOK {
+			t.Fatalf("%s: %d %v", cmd.typ, code, res)
+		}
+	}
+	code, next, _ := e.do("POST", "/api/works/"+id+"/postmortem", "t1", "operator", nil, nil)
+	if code != http.StatusCreated || next["id"] == pm["id"] || next["goal"].(map[string]any)["labels"].(map[string]any)["source_generation"] != "2" {
+		t.Fatalf("reopened incident reused old report: %d %v", code, next)
+	}
+	code, again, _ = e.do("POST", "/api/works/"+id+"/postmortem", "t1", "operator", nil, nil)
+	if code != http.StatusOK || again["id"] != next["id"] {
+		t.Fatalf("new generation replay: %d", code)
+	}
 	// A postmortem Work does not get its own postmortem.
 	pmID := pm["id"].(string)
 	e.do("POST", "/api/works/"+pmID+"/commands", "t1", "operator", map[string]any{"type": work.CmdCancel},

@@ -13,6 +13,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/evidence"
+	incidentview "go-sre-harness/internal/incident"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workeval"
@@ -21,6 +22,7 @@ import (
 // Ledger is what the report reads (cpsql.Store implements it).
 type Ledger interface {
 	workeval.Ledger
+	Children(context.Context, string, string) ([]work.Work, error)
 	ListWorkEvents(ctx context.Context, tenantID, workID string, afterSeq int64, limit int) ([]work.Event, error)
 }
 
@@ -45,6 +47,7 @@ type Entry struct {
 
 // Cause is a supported conclusion with its evidence.
 type Cause struct {
+	WorkID       string   `json:"work_id,omitempty"`
 	Statement    string   `json:"statement"`
 	Category     string   `json:"category,omitempty"`
 	EvidenceRefs []string `json:"evidence_refs"`
@@ -63,7 +66,7 @@ type ActionLine struct {
 // Outcome is the latest evaluation of the Work's success spec.
 type Outcome struct {
 	Verdict    string   `json:"verdict"`
-	Verified   bool     `json:"verified"` // SATISFIED and the Work succeeded
+	Verified   bool     `json:"verified"` // Machine acceptance with a successful Work
 	Objectives []string `json:"objectives,omitempty"`
 }
 
@@ -137,24 +140,28 @@ func (b *Builder) Build(ctx context.Context, tenantID, workID string) (Report, e
 	if err != nil {
 		return r, err
 	}
-	hyps, err := l.ListHypotheses(ctx, tenantID, workID)
+	var children []work.Work
+	if w.Kind == work.KindIncident {
+		children, err = l.Children(ctx, tenantID, workID)
+		if err != nil {
+			return r, err
+		}
+	}
+	investigation, err := incidentview.Investigate(ctx, l, w, children, time.Now().UTC())
 	if err != nil {
 		return r, err
 	}
 	r.Trigger = trigger(w, events)
 	r.timeline(events, acts, evals)
-	ledger, err := l.ListEvidence(ctx, tenantID, workID, evidence.MaxDecisionEvidence)
-	if err != nil {
-		return r, err
-	}
-	r.causes(w, hyps, ledger)
+	evals = w.CurrentOutcomes(evals)
+	r.causes(investigation)
 	for _, a := range acts {
 		r.Actions = append(r.Actions, ActionLine{ID: a.ID, Name: a.ActionName, Target: a.TargetRef, Risk: string(a.Risk),
 			State: string(a.State), Reason: clip(a.Reason)})
 	}
 	if len(evals) > 0 {
 		e := evals[0] // newest first
-		o := &Outcome{Verdict: string(e.Verdict), Verified: e.Verdict == outcome.Satisfied && w.Status == work.StatusSucceeded}
+		o := &Outcome{Verdict: string(e.Verdict), Verified: w.MachineSuccess() && e.Verdict == outcome.Satisfied && w.Status == work.StatusSucceeded}
 		for _, ob := range e.Objectives {
 			line := fmt.Sprintf("%s: %s", ob.ID, ob.Verdict)
 			if ob.Value != nil {
@@ -286,19 +293,19 @@ func collapse(tl []Entry) []Entry {
 	return out
 }
 
-func (r *Report) causes(w work.Work, hyps []evidence.Hypothesis, ledger []evidence.Record) {
-	scope := evidence.DecisionScope{TenantID: w.TenantID, WorkID: w.ID, Generation: w.Generation}
+func (r *Report) causes(investigation incidentview.Investigation) {
 	var roots []Cause
-	for _, h := range hyps {
+	for _, finding := range investigation.Findings {
+		h := finding.Hypothesis
 		d := h.Decision
-		if !h.ValidDecisionFor(scope, ledger, time.Now().UTC()) {
+		if !finding.Current {
 			r.OpenHypotheses = append(r.OpenHypotheses, clip(h.Statement)+" (unadjudicated or obsolete decision)")
 			continue
 		}
 		r.Decisions = append(r.Decisions, *d)
 		switch {
 		case d.Verdict == evidence.DecisionConfirmed:
-			c := Cause{Statement: clip(h.Statement), Category: h.Category, EvidenceRefs: d.AcceptedEvidenceRefs}
+			c := Cause{WorkID: finding.WorkID, Statement: clip(h.Statement), Category: h.Category, EvidenceRefs: d.AcceptedEvidenceRefs}
 			switch h.Category {
 			case evidence.CatRootCause:
 				roots = append(roots, c)
@@ -313,11 +320,11 @@ func (r *Report) causes(w work.Work, hyps []evidence.Hypothesis, ledger []eviden
 			r.OpenHypotheses = append(r.OpenHypotheses, fmt.Sprintf("%s (%s)", clip(h.Statement), d.Verdict))
 		}
 	}
-	if len(roots) == 1 {
+	if investigation.RCA.RootCauseKnown && len(roots) > 0 {
 		r.RootCause = &roots[0]
-	} else if len(roots) > 1 {
+	} else if len(roots) > 0 {
 		for _, c := range roots {
-			r.OpenHypotheses = append(r.OpenHypotheses, c.Statement+" (multiple confirmed root-cause candidates; requires adjudication)")
+			r.OpenHypotheses = append(r.OpenHypotheses, c.Statement+" (conflicting root-cause evidence requires adjudication)")
 		}
 	}
 	sort.Strings(r.OpenHypotheses)
@@ -425,7 +432,7 @@ func Markdown(r Report) string {
 	if r.RootCause == nil {
 		p("Unknown. No unique confirmed root-cause decision.\n\n")
 	} else {
-		p("%s\n\nEvidence: %s\n\n", r.RootCause.Statement, strings.Join(r.RootCause.EvidenceRefs, ", "))
+		p("%s\n\nEvidence from Work %s: %s\n\n", r.RootCause.Statement, r.RootCause.WorkID, strings.Join(r.RootCause.EvidenceRefs, ", "))
 	}
 	if len(r.Contributing) > 0 {
 		p("### Contributing factors\n\n")

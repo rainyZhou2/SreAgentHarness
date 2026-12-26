@@ -88,6 +88,7 @@ func incident() *fake {
 			testHypothesis("cache stampede", evidence.CatContributing, evidence.DecisionConfirmed, []string{"ev-metric"}),
 		},
 	}
+	bindReportOutcomes(f)
 	seen := map[string]bool{}
 	f.recs = nil
 	for _, h := range f.hyps {
@@ -166,6 +167,7 @@ func TestUnknownRootCauseAndUnresolvedEffects(t *testing.T) {
 	f.acts[0].State = action.StateEffectUnknown
 	f.evals = []outcome.Evaluation{{ID: "e", Verdict: outcome.NotSatisfied, EvaluatedAt: t0,
 		Objectives: []outcome.ObjectiveResult{{ID: "error_rate", Verdict: outcome.NotSatisfied}, {ID: "lat", Verdict: outcome.NotSatisfied, Optional: true}}}}
+	bindReportOutcomes(f)
 	r, err := (&Builder{Ledger: f}).Build(context.Background(), "t", "w1")
 	if err != nil {
 		t.Fatal(err)
@@ -309,3 +311,74 @@ func TestPostmortemConsumesCurrentDecisionOnly(t *testing.T) {
 		t.Fatalf("old generation accepted: %+v %v", r.RootCause, err)
 	}
 }
+
+func TestReopenedIncidentCannotBorrowEarlierOutcome(t *testing.T) {
+	f := incident()
+	f.w.Generation++
+	r, err := (&Builder{Ledger: f, Eval: &workeval.Evaluator{Ledger: f}}).Build(context.Background(), "t", "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Outcome != nil || r.Scorecard.Verified != nil || r.Scorecard.Pass || len(r.Timeline) == 0 {
+		t.Fatalf("previous generation counted toward current success: outcome=%+v score=%+v", r.Outcome, r.Scorecard)
+	}
+}
+
+func bindReportOutcomes(f *fake) {
+	spec := &outcome.Spec{Version: 1}
+	for _, ob := range f.evals[0].Objectives {
+		spec.AllOf = append(spec.AllOf, outcome.Objective{ID: ob.ID, Kind: outcome.KindMetric, Optional: ob.Optional, Metric: &outcome.MetricExpr{Source: "metrics", Query: ob.ID, Operator: outcome.OpLT, Threshold: 1}})
+	}
+	f.w.Goal.Success = spec
+	for i := range f.evals {
+		ev := &f.evals[i]
+		ev.TenantID, ev.WorkID, ev.Generation, ev.SpecHash, ev.RawVerdict = f.w.TenantID, f.w.ID, f.w.Generation, spec.Hash(), ev.Verdict
+		if len(ev.Objectives) == 0 {
+			ev.Objectives = []outcome.ObjectiveResult{{ID: "error_rate", Verdict: ev.Verdict}}
+		}
+		for j := range ev.Objectives {
+			ev.Objectives[j].Kind = outcome.KindMetric
+		}
+	}
+}
+
+type splitInvestigation struct {
+	*fake
+	child *fake
+}
+
+func (s splitInvestigation) Children(context.Context, string, string) ([]work.Work, error) {
+	return []work.Work{s.child.w}, nil
+}
+func (s splitInvestigation) ListEvidence(_ context.Context, _, id string, _ int) ([]evidence.Record, error) {
+	if id == s.child.w.ID {
+		return s.child.recs, nil
+	}
+	return s.recs, nil
+}
+func (s splitInvestigation) ListHypotheses(_ context.Context, _, id string) ([]evidence.Hypothesis, error) {
+	if id == s.child.w.ID {
+		return s.child.hyps, nil
+	}
+	return s.hyps, nil
+}
+
+func TestParallelIncidentUsesRCAChildWithoutBorrowingItsRecovery(t *testing.T) {
+	parent, child := incident(), incident()
+	parent.w.ID = "parent"
+	parent.hyps, parent.recs, parent.evals = nil, nil, nil
+	child.w.ParentID = parent.w.ID
+	child.w.Goal.Labels = map[string]string{"child_key": "rca"}
+	b := Builder{Ledger: splitInvestigation{parent, child}}
+	got, err := b.Build(context.Background(), "t", "parent")
+	if err != nil || got.RootCause == nil || got.RootCause.Statement != child.hyps[0].Statement || got.Outcome != nil {
+		t.Fatalf("wrong cross-Work conclusion: %+v %v", got.RootCause, err)
+	}
+	parent.w.Generation++
+	got, err = b.Build(context.Background(), "t", "parent")
+	if err != nil || got.RootCause != nil {
+		t.Fatalf("old RCA reused: %+v %v", got.RootCause, err)
+	}
+}
+
+func (*fake) Children(context.Context, string, string) ([]work.Work, error) { return nil, nil }
