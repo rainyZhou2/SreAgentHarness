@@ -68,7 +68,7 @@ func (l *LLM) Decide(ctx context.Context, in ReasoningInput) (domain.Decision, e
 	if err != nil {
 		return domain.Decision{}, mapGatewayError(err)
 	}
-	d, err := decisionFromResponse(resp)
+	d, err := in.parseDecision(resp)
 	if err != nil {
 		// Structurally unusable output: the kernel sends the problem back to
 		// the model; past its repair budget it re-asks (bounded by the
@@ -82,6 +82,26 @@ func (l *LLM) Decide(ctx context.Context, in ReasoningInput) (domain.Decision, e
 	// shown is recorded in the manifest. Filling them in would let an
 	// uncited conclusion pass the citation and verifier checks.
 	return d, nil
+}
+
+func (in ReasoningInput) requiresConclusion() bool {
+	return in.Time != nil && in.Time.Source == "work:incident" && in.Time.ReadOnly
+}
+
+func (in ReasoningInput) conclusionOnly() bool {
+	// A read needs both a tool step and another reasoning step. Reserve
+	// the final turn even on stores whose first step is numbered zero.
+	return in.requiresConclusion() && in.MaxSteps > 0 && in.StepSeq >= int64(in.MaxSteps)-2
+}
+
+func (in ReasoningInput) parseDecision(resp gw.Response) (domain.Decision, error) {
+	if in.conclusionOnly() && (len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != ConclusionTool) {
+		return domain.Decision{}, fmt.Errorf("step budget requires a single %s with available evidence and any remaining uncertainty", ConclusionTool)
+	}
+	if in.requiresConclusion() && len(resp.ToolCalls) == 0 {
+		return domain.Decision{}, fmt.Errorf("an incident assignment requires a read-only tool call or %s with the findings and any remaining uncertainty", ConclusionTool)
+	}
+	return decisionFromResponse(resp)
 }
 
 // streamCall accumulates one streamed tool call.

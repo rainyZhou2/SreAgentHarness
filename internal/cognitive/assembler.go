@@ -310,6 +310,9 @@ func (a Assembler) Build(in ReasoningInput, alias string) (gw.Request, PromptMan
 	man.SectionHashes["A"] = artifact.Hash([]byte(sys))
 
 	// [B] tools, sorted by name; plus the conclusion pseudo-tool.
+	if in.conclusionOnly() {
+		in.Tools, in.MoreTools, in.ForceConclude = nil, nil, true
+	}
 	descs := append([]tools.Descriptor(nil), in.Tools...)
 	sort.Slice(descs, func(i, j int) bool { return descs[i].Name < descs[j].Name })
 	var schemas []gw.ToolSchema
@@ -508,6 +511,9 @@ func (a Assembler) Build(in ReasoningInput, alias string) (gw.Request, PromptMan
 	stepInstr := instruction(in.HasToolSteps, in.StepSeq, in.MaxSteps)
 	if in.ForceConclude {
 		stepInstr = fmt.Sprintf("[instruction] Stop investigating. Call %s now with the evidence you already have: state the probable answer, your confidence, and what remains unverified. Do not call any other tool.", ConclusionTool)
+	}
+	if in.requiresConclusion() {
+		stepInstr += " This is an incident assignment. Use " + ConclusionTool + " to finish, even if the evidence is insufficient for a mitigation. A plain text progress update cannot finish the assignment."
 	}
 	dyn = append(dyn, gw.Part{Type: gw.PartText, Text: stepInstr})
 	dj, _ := json.Marshal(dyn)
