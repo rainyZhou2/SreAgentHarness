@@ -366,6 +366,7 @@ type Recommendation struct {
 }
 
 type Approval struct {
+	ReviewDigest   string          `json:"review_digest,omitempty"`
 	Recommendation *Recommendation `json:"recommendation,omitempty"`
 	ApproverID     string          `json:"approver_id"`
 	Decision       string          `json:"decision"` // approve | reject

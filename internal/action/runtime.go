@@ -511,6 +511,39 @@ func (rt *Runtime) Decide(ctx context.Context, tenantID, actionID, approver, dec
 	if err != nil {
 		return Record{}, err
 	}
+	return rt.decide(ctx, rec, approver, decision, intentHash, comment, workOwner, rt.Store.UpdateAction)
+}
+
+type ReviewStore interface {
+	UpdateReviewedAction(context.Context, Record, int64, int64) (Record, error)
+}
+
+type ReviewedDecision struct {
+	ActionVersion, WorkVersion                                       int64
+	Approver, Decision, IntentHash, Comment, WorkOwner, ReviewDigest string
+}
+
+func (rt *Runtime) DecideReviewed(ctx context.Context, tenant, id string, vote ReviewedDecision) (Record, error) {
+	store, ok := rt.Store.(ReviewStore)
+	if !ok {
+		return Record{}, ErrInvalidState
+	}
+	rec, err := rt.Store.GetAction(ctx, tenant, id)
+	if err != nil {
+		return Record{}, err
+	}
+	if rec.Version != vote.ActionVersion || vote.WorkVersion < 1 || vote.ReviewDigest == "" {
+		return Record{}, ErrVersionConflict
+	}
+	return rt.decide(ctx, rec, vote.Approver, vote.Decision, vote.IntentHash, vote.Comment, vote.WorkOwner, func(ctx context.Context, r Record, v int64) (Record, error) {
+		if len(r.ApprovalLog) > len(rec.ApprovalLog) {
+			r.ApprovalLog[len(r.ApprovalLog)-1].ReviewDigest = vote.ReviewDigest
+		}
+		return store.UpdateReviewedAction(ctx, r, v, vote.WorkVersion)
+	})
+}
+
+func (rt *Runtime) decide(ctx context.Context, rec Record, approver, decision, intentHash, comment, workOwner string, commit func(context.Context, Record, int64) (Record, error)) (Record, error) {
 	if rec.State != StateWaitingApproval {
 		return rec, errState(rec, StateWaitingApproval)
 	}
@@ -534,7 +567,7 @@ func (rt *Runtime) Decide(ctx context.Context, tenantID, actionID, approver, dec
 	if !now.Before(rec.ExpiresAt) {
 		rec.State, rec.Reason = StateRejected, "approval window expired"
 		rec.UpdatedAt = now
-		return rt.Store.UpdateAction(ctx, rec, prev)
+		return commit(ctx, rec, prev)
 	}
 	rec.ApprovalLog = append(rec.ApprovalLog, Approval{ApproverID: approver, Decision: decision,
 		IntentHash: intentHash, Comment: cpkit.Truncate(comment, 1000), At: now})
@@ -552,7 +585,7 @@ func (rt *Runtime) Decide(ctx context.Context, tenantID, actionID, approver, dec
 		}
 	}
 	rec.UpdatedAt = now
-	out, err := rt.Store.UpdateAction(ctx, rec, prev)
+	out, err := commit(ctx, rec, prev)
 	if err == nil && out.State != StateWaitingApproval {
 		rt.obs().ApprovalLag(decision, now.Sub(rec.CreatedAt))
 	}
