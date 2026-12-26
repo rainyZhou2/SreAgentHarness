@@ -469,7 +469,8 @@ export function parseWorkView(raw: unknown): WorkViewData {
       (current.data.generation ?? 0) < (work.data.generation ?? 0) ||
       (current.data.version ?? 0) < (work.data.version ?? 0) ||
       parsed.data.work_id !== current.data.id ||
-      parsed.data.generation !== current.data.generation
+      parsed.data.generation !== current.data.generation ||
+      (parsed.data.duty && parsed.data.duty.generation !== parsed.data.generation)
     ) {
       throw new DataContractError("work view: invalid or mismatched incident handoff");
     }

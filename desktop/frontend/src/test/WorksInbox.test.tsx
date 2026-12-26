@@ -182,6 +182,32 @@ const incidentSnapshot = {
 };
 
 describe("Incident handoff", () => {
+  it("accepts only the offer in the selected duty snapshot", async () => {
+    const command = vi.fn(async () => ({ status: "APPLIED" }));
+    const work = { ...handoverWork, version: 7 };
+    const duty = {
+      generation: 3, severity: "SEV2", escalate_to: "oncall",
+      roles: { commander: { owner: "bob", since: incidentSnapshot.projected_at, to: "alice", offer_id: "offer-1", deadline: incidentSnapshot.projected_at } },
+      notice: { id: "draft-1", status: "draft", body: "Service impaired.", author: "bob", attempts: 0 },
+    };
+    const incident = { ...incidentSnapshot, duty };
+    installMockBridge({
+      ListWorks: async () => ({ items: [work] }),
+      WorkView: async () => ({ work, view: { work, incident } }),
+      WorkCommand: command,
+    });
+    renderWithProviders(<ConnectionContext.Provider value={connection}><WorksInbox /></ConnectionContext.Provider>);
+    expect(await screen.findByText("SEV2")).toBeInTheDocument();
+    expect(screen.getByText("Service impaired.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review publication" }));
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Accept handoff" }));
+    await waitFor(() => expect(command).toHaveBeenCalledWith(work.id, "incident", {
+      incident: { operation: "accept", generation: 3, role: "commander", ref: "offer-1" },
+    }, 7, ""));
+    expect(() => parseWorkView({ work, view: { work, incident: { ...incident, duty: { ...duty, generation: 2 } } } })).toThrow();
+  });
+
   it("presents a read-only incident handoff in the selected language", async () => {
     installMockBridge({
       ListWorks: async () => ({ items: [handoverWork] }),

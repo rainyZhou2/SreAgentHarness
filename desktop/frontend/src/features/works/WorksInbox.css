@@ -598,3 +598,45 @@
 .works-handoff strong {
   color: var(--color-warning);
 }
+
+.works-duty fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.works-duty form,
+.works-duty__role {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 6px 0;
+}
+
+.works-duty__role b {
+  flex: 0 1 105px;
+}
+
+.works-duty label {
+  display: grid;
+  gap: 3px;
+  color: var(--color-text-muted);
+}
+
+.works-duty input,
+.works-duty select {
+  max-width: 100%;
+  width: 15em;
+  padding: 5px 8px;
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  font: inherit;
+}
+
+.works-duty fieldset h4 {
+  margin-top: 12px;
+}

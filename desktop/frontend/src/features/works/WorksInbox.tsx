@@ -16,6 +16,7 @@ import { qk } from "../../lib/queryKeys";
 import { workStatusKey, workStatusTone } from "../../lib/status";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
+import { DutyPanel } from "./DutyPanel";
 import { HandoffPanel } from "./HandoffPanel";
 import "./WorksInbox.css";
 
@@ -76,8 +77,11 @@ export function WorksInbox() {
   }, [works, selected]);
 
   const command = useMutation({
-    mutationFn: (control: string) => {
+    mutationFn: (control: string | Record<string, unknown>) => {
       const work = view.data?.work;
+      if (typeof control !== "string") {
+        return bridge.workCommand(work?.id ?? "", "incident", work?.version ?? 0, { incident: control });
+      }
       return bridge.workCommand(work?.id ?? selected ?? "", control, work?.version ?? 0);
     },
     onSuccess: (result) => {
@@ -251,6 +255,17 @@ export function WorksInbox() {
                   incident={detail.incident}
                   refreshing={view.isFetching}
                   onRefresh={() => void view.refetch()}
+                />
+              ) : null}
+
+              {detail?.incident?.duty && !view.isError && detail.work.id === selected ? (
+                <DutyPanel
+                  key={`${work.id}-${work.generation}-${work.version}`}
+                  duty={detail.incident.duty}
+                  times={detail.incident.symptom_seconds}
+                  busy={command.isPending || view.isFetching}
+                  readOnly={!work.version || ["SUCCEEDED", "FAILED", "CANCELLED"].includes(work.status)}
+                  submit={(payload) => command.mutate(payload)}
                 />
               ) : null}
 
