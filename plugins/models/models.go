@@ -57,6 +57,7 @@ type OpenAIConfig struct {
 	Model                  string `json:"model"`
 	ContextWindow          int64  `json:"context_window,omitempty"`
 	MaxOutput              int64  `json:"max_output,omitempty"`
+	DisableThinking        bool   `json:"disable_thinking,omitempty"`
 	UseMaxCompletionTokens bool   `json:"use_max_completion_tokens,omitempty"`
 }
 
@@ -116,7 +117,7 @@ func init() {
 			if cfg.BaseURL == "" || cfg.Model == "" {
 				return plugin.ModelBackend{}, errors.New("base_url and model are required")
 			}
-			p := openai.New(openai.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, UseMaxCompletionTokens: cfg.UseMaxCompletionTokens})
+			p := openai.New(openai.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, UseMaxCompletionTokens: cfg.UseMaxCompletionTokens, DisableThinking: cfg.DisableThinking})
 			return cfg.apply(plugin.ModelBackend{Provider: p,
 				Endpoints: []gw.Endpoint{gw.OpenAICompatibleEndpoint(cfg.Model, cfg.ContextWindow, cfg.MaxOutput)},
 				Aliases:   map[string][]string{"sre-reasoning": {"openai-compatible"}, "sre-fast": {"openai-compatible"}}}), nil

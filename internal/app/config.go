@@ -405,7 +405,7 @@ func envDefaults(e Env) (File, error) {
 	}
 	if url, model := e("HARNESS_OPENAI_BASE_URL"), e("HARNESS_OPENAI_MODEL"); url != "" && model != "" {
 		models = append(models, plugin.NewSpec("openai", map[string]any{"base_url": url, "model": model,
-			"api_key": e("HARNESS_OPENAI_API_KEY")}))
+			"api_key": e("HARNESS_OPENAI_API_KEY"), "disable_thinking": e.bool("HARNESS_OPENAI_DISABLE_THINKING", false)}))
 	}
 	p["model_provider"] = append(models, plugin.NewSpec("scripted", nil))
 

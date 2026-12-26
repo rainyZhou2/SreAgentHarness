@@ -19,9 +19,11 @@ import (
 )
 
 type Config struct {
-	JSONDecision bool
-	BaseURL      string // e.g. http://vllm:8000/v1
-	APIKey       string // optional for self-hosted servers
+	// DisableThinking opts in to providers that need non-thinking mode for stateless tool history.
+	DisableThinking bool
+	JSONDecision    bool
+	BaseURL         string // e.g. http://vllm:8000/v1
+	APIKey          string // optional for self-hosted servers
 	// UseMaxCompletionTokens sends max_completion_tokens instead of max_tokens.
 	UseMaxCompletionTokens bool
 	HTTPClient             *http.Client
@@ -104,6 +106,9 @@ func (p *Provider) body(ep gw.Endpoint, req gw.Request) ([]byte, error) {
 		"messages":       msgs,
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
+	}
+	if p.cfg.DisableThinking {
+		body["thinking"] = map[string]string{"type": "disabled"}
 	}
 	if p.cfg.JSONDecision {
 		body["temperature"] = 0
