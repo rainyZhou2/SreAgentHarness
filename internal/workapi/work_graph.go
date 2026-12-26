@@ -1,13 +1,15 @@
 package workapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
-	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/incident"
 	"go-sre-harness/internal/orchestration"
+	"go-sre-harness/internal/projection/workview"
 	"go-sre-harness/internal/protocol"
 	"go-sre-harness/internal/work"
 )
@@ -177,77 +179,27 @@ func (a *API) workView(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx := r.Context()
-	wk, err := a.Store.GetWork(ctx, p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	unmet, err := a.Store.UnmetDependencies(ctx, p.Tenant, wk.ID)
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	v := protocol.View{SchemaVersion: protocol.SchemaVersion, ContractVersion: protocol.ContractVersion, MinimumReaderVersion: protocol.MinimumReaderVersion, Work: wk, WaitingOn: work.WaitingOn(wk, len(unmet) > 0 && wk.Status == work.StatusNew),
-		Controls: protocol.Controls(wk.Status), LastSeq: wk.LastSeq}
-	for i, st := range wk.Template.Stages {
-		status := "pending"
-		switch {
-		case i < wk.Stage || wk.Status == work.StatusSucceeded:
-			status = "done"
-		case i == wk.Stage && !wk.Status.Terminal():
-			status = "current"
-		}
-		v.Stages = append(v.Stages, protocol.StageView{ID: st.ID, Type: string(st.Type), Phase: st.Phase, Status: status})
-	}
-	if v.Runs, err = a.Store.ListRunLinks(ctx, p.Tenant, wk.ID); err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	acts, err := a.Store.ListActions(ctx, p.Tenant, wk.ID)
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	dispatched := false
-	for _, x := range acts {
-		v.Actions = append(v.Actions, protocol.ActionView{ID: x.ID, Name: x.ActionName, Target: x.TargetRef, State: string(x.State),
-			Risk: string(x.Risk), MayHaveDispatched: x.MayHaveDispatched, DispatchClass: x.DispatchClass,
-			NeedsHuman: x.State == action.StateWaitingApproval || x.State == action.StateEffectUnknown || x.State == action.StateManualRecovery})
-		dispatched = dispatched || x.MayHaveDispatched
-	}
-	if dispatched {
-		v.CancelNote = "Cancelling stops further scheduling. Actions already dispatched are not undone; their effects stay tracked until they are verified or resolved by a human."
-	}
-	outs, err := a.Store.ListOutcomes(ctx, p.Tenant, wk.ID, 1)
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	if len(outs) > 0 {
-		v.Outcome = &protocol.OutcomeView{Verdict: string(outs[0].Verdict), EvaluatedAt: outs[0].EvaluatedAt, Reasons: outs[0].Reasons,
-			EvidenceID: outs[0].ID}
-	}
-	kids, err := a.Store.Children(ctx, p.Tenant, wk.ID)
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	for _, k := range kids {
-		n := work.GraphNode{ID: k.ID, ParentID: wk.ID, Depth: k.Depth, Kind: k.Kind, Status: k.Status, Title: k.Title, Queue: k.Queue,
-			Reason: k.Reason}
-		n.WaitingOn = work.WaitingOn(k, strings.HasPrefix(k.Reason, "held"))
-		v.Children = append(v.Children, n)
-	}
-	if wk.Kind == work.KindIncident {
-		projection, err := incident.Project(ctx, a.Store, wk, a.Clock.Now().UTC())
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	var v protocol.View
+	id := r.PathValue("id")
+	err := a.Store.WithWorkView(ctx, func(ledger workview.Ledger) error {
+		var err error
+		v, err = workview.Project(ctx, ledger, p.Tenant, id, a.Clock.Now().UTC(), p.AllowsResource)
 		if err != nil {
-			a.fail(w, r, err)
-			return
+			return err
 		}
-		v.Incident = &projection
+		return historyScope(ctx, ledger, p, id)
+	})
+	if errors.Is(err, incident.ErrScope) || errors.Is(err, work.ErrResourceScope) {
+		a.outOfScope(w, r, p, "work.view", "work", id, "the Work or a related resource is outside the caller's scope")
+		return
 	}
-	etag(w, wk.Version)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	etag(w, v.Work.Version)
 	writeJSON(w, http.StatusOK, v)
 }
 

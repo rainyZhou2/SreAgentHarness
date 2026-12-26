@@ -9,6 +9,7 @@ import (
 
 	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/experience"
+	"go-sre-harness/internal/projection/workview"
 	"go-sre-harness/internal/work"
 )
 
@@ -83,6 +84,55 @@ func TestIncidentReportAcrossPages(t *testing.T) {
 		result, err = s.IncidentReport(ctx, q)
 		if err != nil || result.Incidents != 0 {
 			t.Fatal(result, err)
+		}
+	})
+}
+
+func TestWorkViewSnapshotIsConsistentAndReleasesConnection(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		w := mustCreate(t, s, tenant())
+		want := errors.New("abort view")
+		err := s.WithWorkView(ctx, func(ledger workview.Ledger) error {
+			v, err := workview.Project(ctx, ledger, w.TenantID, w.ID, t0, func(string) bool { return true })
+			if err != nil {
+				return err
+			}
+			if v.Incident == nil || len(v.Incident.Handoff.Checks) == 0 {
+				t.Fatalf("missing projection: %+v", v)
+			}
+			refs, err := ledger.GoalSubjectRefs(ctx, w.TenantID, w.ID)
+			if err != nil || len(refs) != 1 || refs[0] != w.Goal.SubjectRefs[0] {
+				t.Fatalf("snapshot subjects: %v, %v", refs, err)
+			}
+			if _, err := ledger.ListChildActions(ctx, w.TenantID, w.ID); err != nil {
+				return err
+			}
+			if s.d == Postgres {
+				_, err = s.ApplyWork(ctx, work.Mutation{TenantID: w.TenantID, WorkID: w.ID, ExpectedVersion: w.Version, Status: st(work.StatusActive), Now: t0, ActorID: "test", ActorType: "system"})
+				if err != nil {
+					return err
+				}
+				still, err := ledger.GetWork(ctx, w.TenantID, w.ID)
+				if err != nil {
+					return err
+				}
+				if still.Version != w.Version {
+					t.Fatalf("saw concurrent commit in snapshot: %d -> %d", w.Version, still.Version)
+				}
+			}
+			return want
+		})
+		if !errors.Is(err, want) {
+			t.Fatal(err)
+		}
+		if _, err := s.GetWork(ctx, w.TenantID, w.ID); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if err := s.WithWorkView(ctx, func(workview.Ledger) error { return nil }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled snapshot: %v", err)
 		}
 	})
 }

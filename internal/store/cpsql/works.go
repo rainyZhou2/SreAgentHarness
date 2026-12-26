@@ -710,7 +710,7 @@ func (s *Store) WorkForRun(ctx context.Context, tenantID, runID string) (work.Ru
 
 // ListSubjects lists a Work's subject links.
 func (s *Store) ListSubjects(ctx context.Context, tenantID, workID string) ([]work.SubjectLink, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT subject_kind, subject_id FROM work_subject_links
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT subject_kind, subject_id FROM work_subject_links
 		WHERE tenant_id=? AND work_id=? ORDER BY subject_kind, subject_id`), tenantID, workID)
 	if err != nil {
 		return nil, err

@@ -11,6 +11,7 @@ import (
 type RecoveryStatus string
 
 const (
+	RecoveryInsufficient  RecoveryStatus = "INSUFFICIENT_EVIDENCE"
 	RecoveryImpactActive  RecoveryStatus = "IMPACT_ACTIVE"
 	RecoveryMitigating    RecoveryStatus = "MITIGATING"
 	RecoveryImpactStopped RecoveryStatus = "IMPACT_STOPPED"
@@ -36,13 +37,9 @@ type RecoveryView struct {
 }
 
 func latestOutcome(evals []outcome.Evaluation, w work.Work) (outcome.Evaluation, bool) {
-	if w.Goal.Success == nil {
-		return outcome.Evaluation{}, false
-	}
-	hash := w.Goal.Success.Hash()
-	for _, ev := range evals {
-		if ev.TenantID == w.TenantID && ev.WorkID == w.ID && ev.Generation == w.Generation && ev.SpecHash == hash {
-			return ev, true
+	if w.MachineSuccess() {
+		if current := w.CurrentOutcomes(evals); len(current) > 0 {
+			return current[0], true
 		}
 	}
 	return outcome.Evaluation{}, false
@@ -64,13 +61,23 @@ func projectRecovery(incident work.Work, children []work.Work, evals []outcome.E
 			view.Status = RecoveryStabilizing
 		case ev.Verdict == outcome.NotSatisfied:
 			view.Status = RecoveryImpactActive
+		default:
+			view.Status = RecoveryInsufficient
 		}
-		if view.Status != "" {
-			return view
+		return view
+	}
+	var hash string
+	if incident.MachineSuccess() {
+		hash = incident.SuccessSpec().Hash()
+		// A matching row rejected by validation is a gap, not permission to fall back to a child.
+		for _, ev := range evals {
+			if ev.TenantID == incident.TenantID && ev.WorkID == incident.ID && ev.Generation == incident.Generation && ev.SpecHash == hash {
+				return RecoveryView{Status: RecoveryInsufficient}
+			}
 		}
 	}
 	for _, child := range children {
-		if child.Goal.Labels["child_key"] != "mitigation" {
+		if child.Goal.Labels["child_key"] != "mitigation" || hash == "" || !child.MachineSuccess() || child.SuccessSpec().Hash() != hash {
 			continue
 		}
 		for _, summary := range summaries {
@@ -78,7 +85,7 @@ func projectRecovery(incident work.Work, children []work.Work, evals []outcome.E
 				continue
 			}
 			ev := summary.Outcome
-			if ev.RawVerdict == outcome.Satisfied {
+			if ev.RawVerdict == outcome.Satisfied && (ev.Verdict == outcome.Satisfied || ev.Verdict == outcome.Inconclusive) {
 				status := RecoveryImpactStopped
 				if ev.Verdict == outcome.Inconclusive {
 					status = RecoveryStabilizing

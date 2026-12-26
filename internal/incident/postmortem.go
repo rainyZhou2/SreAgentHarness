@@ -2,6 +2,7 @@ package incident
 
 import (
 	"fmt"
+	"strconv"
 
 	"go-sre-harness/internal/work"
 )
@@ -29,6 +30,10 @@ func projectPostmortem(incident work.Work, postmortems []work.Work) (PostmortemV
 		return PostmortemView{}, fmt.Errorf("incident %s has more than 200 postmortem records", incident.ID)
 	}
 	for _, candidate := range postmortems {
+		gen := candidate.Goal.Labels["source_generation"]
+		if candidate.TenantID != incident.TenantID || (gen != strconv.Itoa(incident.Generation) && !(gen == "" && incident.Generation == 1)) {
+			continue
+		}
 		if candidate.Template.ID != work.TemplatePostmortem || candidate.Goal.Labels["source_work"] != incident.ID {
 			continue
 		}

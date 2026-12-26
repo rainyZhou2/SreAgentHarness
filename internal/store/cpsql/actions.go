@@ -586,3 +586,16 @@ func (s *Store) ListHypotheses(ctx context.Context, tenantID, workID string) ([]
 	}
 	return out, rows.Err()
 }
+
+// ListChildActions reads direct children in one query, including dispatched actions
+// from superseded generations which still require reconciliation.
+func (s *Store) ListChildActions(ctx context.Context, tenantID, parentID string) ([]action.Record, error) {
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT a.record, a.version FROM agent_works w
+		JOIN work_actions a ON a.tenant_id=w.tenant_id AND a.work_id=w.id
+		WHERE w.tenant_id=? AND w.parent_work_id=?
+		ORDER BY a.created_at DESC,a.id DESC LIMIT 500`), tenantID, parentID)
+	if err != nil {
+		return nil, err
+	}
+	return scanRecords(rows)
+}

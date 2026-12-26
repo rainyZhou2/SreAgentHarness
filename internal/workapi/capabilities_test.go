@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -772,6 +773,96 @@ func TestSubscribeDrainsTerminalTransaction(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIncidentViewScopeAndHandoff(t *testing.T) {
+	e := newTest(t)
+	ctx := context.Background()
+	op := e.client("t1", "operator")
+	parent, child := createTestSecondarySource(t, e, op)
+	act := createTestSecondaryAction(t, e, child, true)
+	viewer := e.client("t1", "viewer")
+	viewer.Header.Set("X-Scope", "service://not-allowed/*")
+	if _, err := viewer.View(ctx, parent.ID); status(err) != http.StatusForbidden {
+		t.Errorf("out of scope view returned %v", err)
+	}
+	if _, err := viewer.GetWork(ctx, parent.ID); status(err) != http.StatusForbidden {
+		t.Errorf("out of scope work returned %v", err)
+	}
+	if _, err := viewer.Events(ctx, parent.ID, 0, 10); status(err) != http.StatusForbidden {
+		t.Errorf("out of scope events returned %v", err)
+	}
+	if _, err := viewer.Actions(ctx, child.ID); status(err) != http.StatusForbidden {
+		t.Errorf("out of scope actions returned %v", err)
+	}
+	if _, err := viewer.GetAction(ctx, act.ID); status(err) != http.StatusForbidden {
+		t.Errorf("out of scope action returned %v", err)
+	}
+	if _, err := viewer.Graph(ctx, child.ID); status(err) != http.StatusForbidden {
+		t.Errorf("out of scope graph returned %v", err)
+	}
+	if items, err := viewer.ListWorks(ctx, workclient.ListFilter{Limit: 1}); err != nil || len(items) != 0 {
+		t.Errorf("out of scope list returned %d works, err=%v", len(items), err)
+	}
+	if _, err := op.CreateWork(ctx, "other-subject", workclient.CreateWork{Kind: "incident", Goal: workclient.Goal{Intent: "compare", SubjectRefs: []string{goal.SubjectRefs[0], "service://elsewhere/red"}}}); err != nil {
+		t.Fatal(err)
+	}
+	viewer.Header.Set("X-Scope", goal.SubjectRefs[0])
+	if items, err := viewer.ListWorks(ctx, workclient.ListFilter{Limit: 1}); err != nil || len(items) != 1 || items[0].ID != child.ID && items[0].ID != parent.ID {
+		t.Fatalf("scope must apply before pagination, got %v, err=%v", items, err)
+	}
+	view, err := viewer.View(ctx, parent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Work.Version != parent.Version {
+		t.Fatal("handoff changed the work version")
+	}
+	if view.Incident == nil || !slices.Contains(view.Incident.Handoff.Checks, "VERIFY_CHANGE") ||
+		len(view.Incident.Handoff.Actions) != 1 || view.Incident.Handoff.Actions[0].ActionID != act.ID {
+		t.Fatalf("missing pending child action in handoff: %+v", view.Incident)
+	}
+	if len(view.Actions) != 0 {
+		t.Fatal("child must not become approvable on parent")
+	}
+}
+
+func TestClosedIncidentHandoffTracksImprovements(t *testing.T) {
+	e := newTest(t)
+	ctx := context.Background()
+	op := e.client("t1", "operator")
+	w, err := op.CreateWork(ctx, "close", workclient.CreateWork{Kind: "incident", Goal: goal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = op.Command(ctx, w.ID, "cancel", "cancel", nil, "test closure", w.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().UTC().Add(48 * time.Hour)
+	created, err := op.Improvements(ctx, w.ID, []workclient.Improvement{{Title: "Fix alert", Owner: "checkout", Due: &due}, {Title: "Rehearse rollback"}})
+	if err != nil || len(created) != 2 {
+		t.Fatalf("created %v %v", created, err)
+	}
+	v, err := op.View(ctx, w.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Incident == nil || !slices.Contains(v.Incident.Handoff.Checks, "ASSIGN_FOLLOW_UP") || len(v.Incident.Handoff.FollowUps) != 2 {
+		t.Fatalf("missing follow-ups: %+v", v.Incident)
+	}
+	found := false
+	for _, item := range v.Incident.Handoff.FollowUps {
+		if item.WorkID == created[0].ID && item.Owner == "checkout" && item.Due != nil && item.Due.Equal(due) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing assigned follow-up: %+v", v.Incident.Handoff.FollowUps)
+	}
+	if _, err := e.client("other", "viewer").View(ctx, w.ID); status(err) != http.StatusNotFound {
+		t.Fatalf("cross tenant %v", err)
 	}
 }
 

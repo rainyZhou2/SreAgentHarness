@@ -3,9 +3,11 @@ package incident
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
+	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/outcome"
@@ -19,6 +21,7 @@ var (
 
 type fakeStore struct {
 	children     []work.Work
+	actions      []action.Record
 	outcomes     map[string][]outcome.Evaluation
 	hypotheses   map[string][]evidence.Hypothesis
 	ledger       map[string][]evidence.Record
@@ -65,13 +68,14 @@ func incidentWork() work.Work {
 func childWork(id, role string, status work.Status) work.Work {
 	w := incidentWork()
 	w.ID, w.ParentID, w.Status = id, "inc", status
-	w.Goal.Labels = map[string]string{"child_key": role}
+	w.Goal.Labels = map[string]string{"child_key": role, "parent_generation": strconv.Itoa(w.Generation)}
 	return w
 }
 
 func evaluation(w work.Work, verdict, raw outcome.Verdict) outcome.Evaluation {
 	return outcome.Evaluation{ID: "eval-" + string(verdict), TenantID: w.TenantID, WorkID: w.ID,
-		Generation: w.Generation, SpecHash: w.Goal.Success.Hash(), Verdict: verdict, RawVerdict: raw, EvaluatedAt: testNow}
+		Generation: w.Generation, SpecHash: w.Goal.Success.Hash(), Verdict: verdict, RawVerdict: raw, EvaluatedAt: testNow,
+		Objectives: []outcome.ObjectiveResult{{ID: "healthy", Kind: outcome.KindState, Verdict: raw}}}
 }
 
 func projectForTest(t *testing.T, w work.Work, store *fakeStore) Projection {
@@ -263,7 +267,7 @@ func TestProjectionDoesNotMutateGoal(t *testing.T) {
 
 func postmortemWork(id, source string, status work.Status, stage int) work.Work {
 	return work.Work{ID: id, TenantID: "tenant", Kind: work.KindRequest, Status: status, Stage: stage,
-		Goal: work.GoalSpec{Labels: map[string]string{"source_work": source}}, Template: work.Template{ID: work.TemplatePostmortem,
+		Goal: work.GoalSpec{Labels: map[string]string{"source_work": source, "source_generation": "2"}}, Template: work.Template{ID: work.TemplatePostmortem,
 			Stages: []work.Stage{{ID: "draft", Type: work.StageRun}, {ID: "review", Type: work.StageConfirm}}}}
 }
 
@@ -311,5 +315,124 @@ func TestPostmortemOverflowFailsClosed(t *testing.T) {
 	_, err := Project(context.Background(), &fakeStore{postmortems: items}, incidentWork(), testNow)
 	if err == nil {
 		t.Fatal("truncated postmortem set projected as complete")
+	}
+}
+
+func TestSerialIncidentUsesItsOwnAdjudication(t *testing.T) {
+	w := incidentWork()
+	h, ledger := adjudicatedHypothesis(t, w, "bad deploy", evidence.RelCausedBy, false)
+	got := projectForTest(t, w, &fakeStore{hypotheses: map[string][]evidence.Hypothesis{w.ID: {h}}, ledger: map[string][]evidence.Record{w.ID: ledger}})
+	if got.RCA.Status != RCAConfirmed || len(got.RCA.Decisions) != 1 || got.RCA.Decisions[0].WorkID != w.ID {
+		t.Fatalf("serial RCA missing: %+v", got.RCA)
+	}
+}
+
+func TestRecoveryRejectsHumanOrMalformedProof(t *testing.T) {
+	w := incidentWork()
+	ev := evaluation(w, outcome.Satisfied, outcome.Satisfied)
+	broken := ev
+	broken.Objectives = nil
+	s := &fakeStore{outcomes: map[string][]outcome.Evaluation{w.ID: {broken, ev}}}
+	if got := projectForTest(t, w, s); got.Recovery.Status == RecoveryRecovered {
+		t.Error("malformed current observation revived a green result")
+	}
+	w.Goal.Success = &outcome.Spec{AllOf: []outcome.Objective{{ID: "ack", Kind: outcome.KindHuman}}}
+	if err := w.Goal.Success.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	ev = evaluation(w, outcome.Satisfied, outcome.Satisfied)
+	ev.Objectives = []outcome.ObjectiveResult{{ID: "ack", Kind: outcome.KindHuman, Verdict: outcome.Satisfied}}
+	s.outcomes[w.ID] = []outcome.Evaluation{ev}
+	if got := projectForTest(t, w, s); got.Recovery.Status == RecoveryRecovered {
+		t.Error("human confirmation was treated as observed recovery")
+	}
+}
+
+func TestIncidentRecoveryUsesFinalVerificationAndKeepsTelemetryGap(t *testing.T) {
+	w := incidentWork()
+	ev := evaluation(w, outcome.Satisfied, outcome.Satisfied)
+	w.Template.Stages = []work.Stage{{ID: "validate", Type: work.StageVerify, Verify: &work.VerifySpec{Spec: w.Goal.Success}}}
+	w.Goal.Success = nil
+	s := &fakeStore{outcomes: map[string][]outcome.Evaluation{w.ID: {ev}}}
+	if got := projectForTest(t, w, s); got.Recovery.Status != RecoveryRecovered {
+		t.Errorf("missing final verification: %+v", got.Recovery)
+	}
+	w = incidentWork()
+	child := childWork("mit", "mitigation", work.StatusSucceeded)
+	s.children = []work.Work{child}
+	s.outcomes[child.ID] = []outcome.Evaluation{evaluation(child, outcome.Satisfied, outcome.Satisfied)}
+	gap := evaluation(w, outcome.Inconclusive, outcome.Inconclusive)
+	s.outcomes[w.ID] = []outcome.Evaluation{gap}
+	got := projectForTest(t, w, s)
+	if got.Recovery.Outcome == nil || got.Recovery.Outcome.WorkID != w.ID || got.Recovery.Outcome.Verdict != outcome.Inconclusive || got.Recovery.Status == RecoveryImpactStopped {
+		t.Fatalf("child masked loss of parent telemetry: %+v", got.Recovery)
+	}
+}
+
+func TestReopenedIncidentExcludesPreviousChildren(t *testing.T) {
+	w := incidentWork()
+	stale := childWork("mit", "mitigation", work.StatusSucceeded)
+	stale.Goal.Labels["parent_generation"] = "1"
+	oldRCA := childWork("rca", "rca", work.StatusSucceeded)
+	delete(oldRCA.Goal.Labels, "parent_generation")
+	got := projectForTest(t, w, &fakeStore{children: []work.Work{stale, oldRCA}, outcomes: map[string][]outcome.Evaluation{stale.ID: {evaluation(stale, outcome.Satisfied, outcome.Satisfied)}}})
+	if len(got.Children) != 0 || got.Recovery.Outcome != nil || got.RCA.Status != RCANotStarted {
+		t.Fatalf("old children leaked into current incident: %+v", got)
+	}
+}
+
+func TestHandoffPrioritizesUnknownEffectsAndOverdueWork(t *testing.T) {
+	w := incidentWork()
+	w.Status = work.StatusSucceeded
+	due := testNow.Add(-time.Hour)
+	follow := work.Work{ID: "fix-1", TenantID: w.TenantID, Status: work.StatusActive, Goal: work.GoalSpec{Deadline: &due, Labels: map[string]string{"source_work": w.ID, "improvement": "true"}}}
+	failed := follow
+	failed.ID, failed.Status = "fix-2", work.StatusFailed
+	done := follow
+	done.ID, done.Status = "fix-3", work.StatusSucceeded
+	act := action.Record{Plan: action.Plan{ID: "unknown", WorkID: w.ID, TenantID: w.TenantID, Generation: w.Generation - 1}, State: action.StateEffectUnknown}
+	staleApproval := act
+	staleApproval.ID, staleApproval.State = "old", action.StateWaitingApproval
+	s := &fakeStore{actions: []action.Record{staleApproval, act}, postmortems: []work.Work{follow, done, failed}, outcomes: map[string][]outcome.Evaluation{w.ID: {evaluation(w, outcome.Satisfied, outcome.Satisfied)}}}
+	got := projectForTest(t, w, s)
+	h := got.Handoff
+	if len(h.Checks) == 0 || h.Checks[0] != "RECONCILE_EFFECT" || len(h.Actions) != 1 || h.Actions[0].ActionID != "unknown" || len(h.FollowUps) != 2 || !h.FollowUps[0].Overdue || h.FollowUps[1].Overdue || got.Recovery.Status != RecoveryRecovered {
+		t.Fatalf("incomplete or unsafe handoff: %+v", h)
+	}
+}
+
+func (f *fakeStore) ListActions(context.Context, string, string) ([]action.Record, error) {
+	return f.actions, f.err
+}
+func (f *fakeStore) ListChildActions(context.Context, string, string) ([]action.Record, error) {
+	return nil, f.err
+}
+
+func TestPriorPostmortemDoesNotCloseReopenedReview(t *testing.T) {
+	w := incidentWork()
+	prev := postmortemWork("old", w.ID, work.StatusSucceeded, 2)
+	prev.Goal.Labels["source_generation"] = "1"
+	if got := projectForTest(t, w, &fakeStore{postmortems: []work.Work{prev}}); got.Postmortem.Status != PostmortemNotStarted {
+		t.Fatalf("old review: %+v", got.Postmortem)
+	}
+}
+
+func TestRecoveryRejectsMismatchedChildAndCorruptParentEvidence(t *testing.T) {
+	w := incidentWork()
+	child := childWork("mit", "mitigation", work.StatusSucceeded)
+	store := &fakeStore{children: []work.Work{child}, outcomes: map[string][]outcome.Evaluation{
+		child.ID: {evaluation(child, outcome.Satisfied, outcome.Satisfied)},
+	}}
+	corrupt := evaluation(w, outcome.Satisfied, outcome.Satisfied)
+	corrupt.Objectives[0].Verdict = outcome.NotSatisfied
+	store.outcomes[w.ID] = []outcome.Evaluation{corrupt, evaluation(w, outcome.Satisfied, outcome.Satisfied)}
+	if got := projectForTest(t, w, store); got.Recovery.Status != RecoveryInsufficient {
+		t.Errorf("broken parent observation hidden by child: %+v", got.Recovery)
+	}
+	delete(store.outcomes, w.ID)
+	child.Goal.Success.AllOf[0].State.Predicate = "unrelated"
+	store.outcomes[child.ID] = []outcome.Evaluation{evaluation(child, outcome.Satisfied, outcome.Satisfied)}
+	if got := projectForTest(t, w, store); got.Recovery.Status == RecoveryImpactStopped {
+		t.Errorf("different acceptance criteria counted as mitigation: %+v", got.Recovery)
 	}
 }

@@ -410,3 +410,61 @@ func TestScopedWorkUpdatesRejectBeforeMutation(t *testing.T) {
 		}
 	}
 }
+
+type onFirstFlush struct {
+	*httptest.ResponseRecorder
+	once         sync.Once
+	afterHeaders func()
+}
+
+func (w *onFirstFlush) Flush() {
+	w.ResponseRecorder.Flush()
+	w.once.Do(w.afterHeaders)
+}
+
+func TestScopedHistoryAfterReplan(t *testing.T) {
+	e := newSecEnv(t)
+	op := caller{user: "oncall", roles: "operator"}
+	search := caller{user: "search", roles: "operator", scope: `{"resources":["service://prod/search"]}`}
+	checkout := caller{user: "checkout", roles: "operator", scope: `{"resources":["service://prod/checkout"]}`}
+	goal := func(subject string) map[string]any {
+		return map[string]any{"intent": "investigate", "subject_refs": []string{"service://prod/" + subject}}
+	}
+	body := map[string]any{"kind": "incident", "goal": goal("checkout")}
+	code, created := e.do(op, "POST", "/api/works", body, "Idempotency-Key", "create")
+	if code != http.StatusCreated {
+		t.Fatalf("create %d %v", code, created)
+	}
+	path := "/api/works/" + created["id"].(string)
+	replan := map[string]any{"type": "replan", "payload": map[string]any{"goal": goal("search")}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "GET", path+"/events/stream", nil)
+	req.Header.Set("X-Tenant", "t1")
+	req.Header.Set("X-User", checkout.user)
+	req.Header.Set("X-Roles", checkout.roles)
+	req.Header.Set("X-Scope", checkout.scope)
+	stream := &onFirstFlush{ResponseRecorder: httptest.NewRecorder(), afterHeaders: func() {
+		if code, v := e.do(op, "POST", path+"/commands", replan, "If-Match", `"1"`, "Idempotency-Key", "move"); code != http.StatusOK {
+			t.Fatalf("replan %d %v", code, v)
+		}
+	}}
+	e.mux.ServeHTTP(stream, req)
+	if stream.Code != http.StatusOK || !stream.Flushed || ctx.Err() != nil || strings.Contains(stream.Body.String(), "data:") {
+		t.Fatalf("expected stream to close on scope change, got %d %s", stream.Code, stream.Body.String())
+	}
+	if code, _ := e.do(checkout, "POST", "/api/works", body, "Idempotency-Key", "create"); code != http.StatusForbidden {
+		t.Errorf("create replay exposed amended goal: %d", code)
+	}
+	if code, _ := e.do(search, "GET", path, nil); code != http.StatusOK {
+		t.Errorf("current work %d", code)
+	}
+	for _, sub := range []string{"/goals", "/events", "/view", "/runs", "/actions"} {
+		if code, _ := e.do(search, "GET", path+sub, nil); code != http.StatusForbidden {
+			t.Errorf("cross-scope history %s returned %d", sub, code)
+		}
+		if code, _ := e.do(op, "GET", path+sub, nil); code != http.StatusOK {
+			t.Errorf("unscoped history %s returned %d", sub, code)
+		}
+	}
+}
