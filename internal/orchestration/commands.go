@@ -265,6 +265,17 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 		gen := cur.Generation + 1
 		m.Stage, m.Generation, m.ClearState, m.CancelAllWatches = &idx, &gen, true, true
 		if p.Goal != nil {
+			// Changing the goal cannot move a child or a review into another incident or generation.
+			for _, key := range []string{"parent_work", "child_key", "parent_generation", "source_work", "source_generation", "improvement"} {
+				if value, exists := cur.Goal.Labels[key]; exists {
+					if p.Goal.Labels == nil {
+						p.Goal.Labels = make(map[string]string)
+					}
+					p.Goal.Labels[key] = value
+				} else {
+					delete(p.Goal.Labels, key)
+				}
+			}
 			if err := p.Goal.Normalize(); err != nil {
 				return work.Work{}, err
 			}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -69,6 +71,13 @@ func (s *Service) CreateChild(ctx context.Context, req ChildRequest) (work.Work,
 	actorType := req.ActorType
 	if actorType == "" {
 		actorType = "user"
+	}
+	if parent.Generation > 1 || req.Goal.Labels["child_key"] != "" || req.Goal.Labels["parent_generation"] != "" {
+		req.Goal.Labels = maps.Clone(req.Goal.Labels)
+		if req.Goal.Labels == nil {
+			req.Goal.Labels = make(map[string]string)
+		}
+		req.Goal.Labels["parent_generation"] = strconv.Itoa(parent.Generation)
 	}
 	n := work.NewChild{ParentID: parent.ID, ParentGeneration: parent.Generation, Work: work.NewWork{TenantID: req.TenantID, Kind: kind, Title: req.Title, Goal: req.Goal,
 		Template: tpl, Queue: req.Queue, ActorType: actorType, ActorID: req.ActorID, IdempotencyKey: req.IdempotencyKey,
@@ -231,7 +240,7 @@ func (d *driver) spawnChild(ctx context.Context, stage work.Stage, c work.ChildS
 	intent := cpkit.Truncate(work.Render(firstNonEmpty(c.Intent, "${goal.intent}"), w, nil), work.MaxIntent)
 	subjectRefs := slices.Clone(w.Goal.SubjectRefs)
 	goal := work.GoalSpec{Intent: intent, Description: cpkit.Truncate(work.Render(c.Description, w, nil), work.MaxDescription),
-		SubjectRefs: subjectRefs, Constraints: c.Constraints, Labels: map[string]string{"parent_work": w.ID, "child_key": c.Key}}
+		SubjectRefs: subjectRefs, Constraints: c.Constraints, Labels: map[string]string{"parent_work": w.ID, "parent_generation": strconv.Itoa(w.Generation), "child_key": c.Key}}
 	goal.Success, err = c.InheritedSuccess(w.Goal)
 	if err != nil {
 		return work.Work{}, err

@@ -774,3 +774,18 @@ func TestSubscribeDrainsTerminalTransaction(t *testing.T) {
 		})
 	}
 }
+
+func TestReplanKeepsChildProvenance(t *testing.T) {
+	e := newTest(t)
+	ctx := context.Background()
+	op := e.client("t1", "operator")
+	parent, child := createTestSecondarySource(t, e, op)
+	goal := workclient.Goal{Intent: "revisit the source", SubjectRefs: child.Goal.SubjectRefs, Labels: map[string]string{"parent_generation": "56", "child_key": "rca"}}
+	replanned, err := op.Command(ctx, child.ID, "change", "replan", &workclient.CommandOpts{Goal: &goal}, "new observations", child.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replanned.Goal.Labels["child_key"] != "mitigation" || replanned.Goal.Labels["parent_generation"] != strconv.Itoa(parent.Generation) {
+		t.Fatalf("child provenance changed: %v", replanned.Goal.Labels)
+	}
+}
