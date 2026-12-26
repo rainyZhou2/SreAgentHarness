@@ -117,7 +117,9 @@ func checkConfig(cfg File) []governance.Check {
 		out = append(out, c)
 	}
 	add("config.event_sources", cfg.Work.ValidateEventSources(), "fix the work.event_sources section")
-	_, err := orchestration.NewCatalog(cfg.Work.Templates)
+	_, err := cfg.Work.DutyPolicies()
+	add("config.incident_policies", err, "fix work.incident_policies")
+	_, err = orchestration.NewCatalog(cfg.Work.Templates)
 	add("config.templates", err, "fix the work.templates section")
 	_, err = eventing.NewRouter(cfg.Work.CorrelationRules)
 	add("config.correlation_rules", err, "fix the work.correlation_rules section")

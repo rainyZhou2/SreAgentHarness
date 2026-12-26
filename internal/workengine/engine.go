@@ -32,6 +32,7 @@ import (
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/governance"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/notify"
 	"go-sre-harness/internal/obs"
@@ -53,6 +54,7 @@ import (
 
 // Config is the "work" section of the config file.
 type Config struct {
+	IncidentPolicies []duty.Policy `json:"incident_policies,omitempty"`
 	// Templates add to (or override) the built-in templates.
 	Templates []work.Template `json:"templates,omitempty"`
 	// CorrelationRules route ingested events to Works (first match wins).
@@ -213,6 +215,7 @@ type Options struct {
 
 // Engine is an assembled control plane.
 type Engine struct {
+	dutyPolicies   duty.Policies
 	API            *workapi.API
 	Service        *orchestration.Service
 	Orch           *orchestration.Orchestrator
@@ -388,6 +391,19 @@ func New(o Options) (*Engine, error) {
 			rt = recovery
 		}
 	}
+	policies, err := o.Config.DutyPolicies()
+	if err != nil {
+		return nil, err
+	}
+	if len(policies) > 0 {
+		if !o.Flags.Actions || o.Flags.ActionDryRun || o.Flags.Shadow {
+			for key, p := range policies {
+				p.RelayURL = ""
+				policies[key] = p
+			}
+		}
+		o.Store = o.Store.WithIncidentPolicies(policies)
+	}
 	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Shadow: o.Flags.Shadow, Clock: clock,
 		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws)}
@@ -403,6 +419,7 @@ func New(o Options) (*Engine, error) {
 	}
 	ev.Events = newEventWindows(o.Store, recoveryTargets, o.Config.EventSources)
 	e := &Engine{
+		dutyPolicies:   policies,
 		Service:        svc,
 		Ingestor:       ing,
 		SourceRecovery: sourceRecovery,
@@ -463,6 +480,14 @@ func (e *Engine) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return e.Orch.Run(ctx) })
 	g.Go(func() error { return e.Reconciler.Run(ctx) })
+	if len(e.dutyPolicies) > 0 {
+		g.Go(func() error {
+			sender := notify.NewIncidentRelay()
+			defer sender.Close()
+			worker := orchestration.DutyWorker{Store: e.store, Clock: e.store.Clock, Log: e.log, Metrics: e.metrics, Policies: e.dutyPolicies, Sender: sender}
+			return worker.Run(ctx)
+		})
+	}
 	if e.SourceRecovery != nil {
 		g.Go(func() error { return e.SourceRecovery.Run(ctx) })
 	}
@@ -589,4 +614,19 @@ func extensionEvents(operator []eventing.Rule, exts []plugin.WorkExtension) ([]e
 		}
 	}
 	return rules, sources, nil
+}
+
+func (c Config) DutyPolicies() (duty.Policies, error) {
+	policies, err := duty.Compile(c.IncidentPolicies)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range policies {
+		if p.RelayURL != "" {
+			if err := notify.ValidateRelay(p.RelayURL); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return policies, nil
 }

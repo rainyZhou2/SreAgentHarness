@@ -16,6 +16,7 @@ import (
 // enums only: never tenant, work id, run id, subject or free text — those
 // go to spans, logs and the audit log.
 type Metrics struct {
+	duties      obs.Counter
 	ticks       obs.Counter
 	transitions obs.Counter
 	stages      obs.Counter
@@ -78,6 +79,7 @@ var (
 // NewMetrics registers the metrics on reg and a gauge of Works by status.
 func NewMetrics(reg *obs.Registry, store *cpsql.Store) *Metrics {
 	m := &Metrics{
+		duties:      reg.Counter("harness_incident_duty_total", "Incident timer passes and publication results.", "result"),
 		ticks:       reg.Counter("harness_work_ticks_total", "Work processing passes by result.", "result"),
 		transitions: reg.Counter("harness_work_transitions_total", "Work status transitions.", "kind", "to"),
 		stages:      reg.Counter("harness_work_stage_total", "Work stage lifecycle events.", "type", "result"),
