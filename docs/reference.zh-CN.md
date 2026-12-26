@@ -104,6 +104,8 @@ docker compose -f deploy/docker-compose.yml up --build
 
 所有业务接口统一使用无代次的 `/api` 根路径，客户端只配置服务 Base URL；`GET /api/service` 返回整包 Release Version 与 Build Revision。`POST /api/runs`、`GET /api/runs/{id}/events/stream`（SSE）、`POST /api/runs/{id}/commands`（审批 / 暂停 / 取消）、`/api/sessions…`、`/api/memories…`、`/api/eval…`、`/api/evolution…`、`/api/extensions…`、`/api/triggers…`、`/api/reasoning…`、`GET /api/runs/{id}/attachments/{index}`、`/healthz`、`/metrics`。
 
+`GET /api/works/{id}/view` 返回只读快照。事故的 `incident.handoff` 包含按优先级排列的 `checks`、待核对的 `actions` 和尚未完成的 `follow_ups`。清单为空时先检查 `incomplete`。用 `incident.projected_at` 判断快照时间，子任务变化未必改变父 Work 版本。旧版响应缺少该字段时可隐藏面板。清单中的建议不授予执行权限。Work 列表先按资源范围过滤再分页，超出范围的详情请求返回 403。读取当前 Work 按最新目标鉴权，读取历史或交接快照需要覆盖所有轮次的目标资源。重新规划导致越权时，事件流会关闭。详见[值班交接](../plugins/sre/OPERATIONS.zh-CN.md#值班交接)。
+
 通过 `GET /api/works/{id}/experience` 读取事故记录。审批人通过 `POST /api/works/{id}/experience/review` 提交绑定证据的复核。租户级指标见 `GET /api/incident-metrics`。另见 [Go 客户端](../pkg/workclient/)和[复核流程](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐)。
 
 ## 生产部署基线
