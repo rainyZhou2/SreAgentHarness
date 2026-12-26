@@ -110,6 +110,24 @@ docker compose -f deploy/docker-compose.yml up --build
 
 通过 `GET /api/works/{id}/experience` 读取事故记录。审批人通过 `POST /api/works/{id}/experience/review` 提交绑定证据的复核。租户级指标见 `GET /api/incident-metrics`。另见 [Go 客户端](../pkg/workclient/)和[复核流程](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐)。
 
+### 服务可靠性
+
+在任务中心展开“服务可靠性”，输入精确的服务标识。Viewer 也可以调用 `GET /api/reliability?service=service%3A%2F%2Fprod%2Fchat`。默认查询最近 168 个完整小时。可用 RFC 3339 整点指定 `from` 和 `until`，左闭右开，最多 31 天。超过 500 条发布记录时缩小范围。报告合并权限内的发布账本与按小时上报的指标。先看 `missing_hours`、`toil_hours` 和 `risks`，总量只覆盖已上报时段。
+
+拥有服务权限的 Approver 每小时核对数据后调用 `POST /api/reliability/windows`。[请求示例](reference.md#service-reliability)包含入口、计费、容量、复核、人工耗时和灰度对照。首次写入返回 201，相同内容重试返回 200，同一服务同一小时变更内容返回 422。也可用 [Go 客户端](../pkg/workclient/reliability.go)的 `RecordServiceWindow` 和 `ServiceReliability`。仅上传汇总数与不含敏感信息的标识，原始凭证留在来源系统。
+
+- `target_ppm` 使用百万分比。入口有效请求须满足同一业务 SLO。错误预算消耗率为未达标请求数除以允许的错误请求数。缺失小时、目标变化或分母为零时该比率为空。另查剩余额度及最近一小时消耗。
+- 业务影响秒数按受损区间并集计算。GPU 秒包含空闲占用，实际费用按微美元记录，单位成本以总有效请求数作分母。容量余量取末小时就绪容量扣除回退预留，再扣除预测与峰值需求中的较大值。计划发布用 `planned_at`，发布后按同一变更 ID 同时报送灰度与对照组。任一小时或合并后的达标率差为负均提示退化。
+- 复核计数需独立核实并显式填零。误报率以已复核的唯一告警为分母，重复通知另计。人工介入与重复事故以事故为分母，按首次发生小时归档一次。人工操作按稳定标识上报次数及总人秒，每类扣除首次后计重复次数。未知观测留空，无人工操作或发布时显式传空数组。
+
+### 离线策略对照
+
+运行 `harness work-bench reliability internal/workbench/testdata/reliability.json -out comparison.json`。[测试输入](../internal/workbench/testdata/reliability.json)在虚拟时钟上比较两套扩容策略。替换为脱敏的每秒入口流量和明确的 GPU 单价，先回放原始流量，再按指定倍数施压。就绪前计费但不接流量，超出当秒容量的请求计为失败。模拟不推断人工复核结果，始终输出 `hold` 并返回 1。
+
+实测时按[输入契约](../internal/workbench/reliability.go)用 `pairs` 替换 `replay`。每对填写 `origin`（`historical` 或 `isolated_load`）、`stratum`、`seconds` 和 `baseline`、`candidate`。每次运行填写独立的 `id`、`policy`、同一对共享的 `traffic_hash`（`sha256:` 加 64 位小写十六进制）、入口请求计数、影响秒数、GPU 秒与费用、`ready_seconds` 及 `review`。每对使用独立流量，两端保持集群配置和请求结构一致。工具核对声明的标识和计数，实测来源仍需人工核验。
+
+评估前结合区域、版本、请求结构与高峰负载选定至少两组样本。为每种来源的每一组设置最少配对数（至少两对）、请求数、已复核告警数和事故数。报告列出分母与候选减基线的差值。任一组退化、证据缺失、样本不足或总体没有收益均返回 1。返回 0 仅表示可进入人工复核，输入非法返回 2。工具不会写入控制器。
+
 ## 生产部署基线
 
 - **健康检查** 使用 `GET /healthz` 检查进程存活，`GET /readyz` 检查就绪。团队模式下就绪检查给 PostgreSQL 两秒响应时间，失败返回 503。Worker 和 Scheduler 通过指标端口提供这两个接口。本地模式不检查 PostgreSQL。
@@ -128,7 +146,9 @@ docker compose -f deploy/docker-compose.yml up --build
 
 在升级到 0047 或回退旧版本前，暂停分池扩容和切流，核对未结预留。旧实例不会参与新增的容量锁。所有派发实例升级并连接同一个 PostgreSQL 控制库后，再按[分池扩容步骤](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容)恢复派发。
 
-先备份并运行 `harness migrate` 至 [0049_improvement_deadlines](../migrations/0049_improvement_deadlines.sql)。本次升级回填未结整改期限并创建到期及来源索引，预留写锁和复制延迟窗口。混合部署和回退时暂停整改写入，保留新增列和索引，恢复后复核未结期限。所有写入实例统一版本后再配置值班策略。[0048](../migrations/0048_incident_duty.sql) 新增值班表和到期索引，无需批量回填。分池伸缩执行器升级到 v5，旧待执行提案需重新审批，已下发操作先核对结果。回退前核对在途通报、停止调度并移除新配置，保留 0049 结构。0041、0044、0045、0046、0047 和 0048 的启动兼容视图只覆盖迁移历史，旧实例无法维护人员和投递状态。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
+先备份并运行 `harness migrate` 至 [0050_service_windows](../migrations/0050_service_windows.sql)。新建租户隔离的服务观测表，无需回填。SQLite 打开库时执行对应迁移。API 副本全部升级后再上报，回退前停止上报并保留新表。
+
+跨越 [0049_improvement_deadlines](../migrations/0049_improvement_deadlines.sql) 时需回填未结整改期限并创建到期及来源索引，预留写锁和复制延迟窗口。混合部署和回退时暂停整改写入，保留新增列和索引，恢复后复核未结期限。所有写入实例统一版本后再配置值班策略。[0048](../migrations/0048_incident_duty.sql) 新增值班表和到期索引，无需批量回填。分池伸缩执行器升级到 v5，旧待执行提案需重新审批，已下发操作先核对结果。回退前核对在途通报、停止调度并移除新配置，保留 0050 结构。0041、0044、0045、0046、0047、0048 和 0049 的启动兼容视图只覆盖迁移历史，旧实例无法维护人员和投递状态。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
 
 ## 生产控制平面
 

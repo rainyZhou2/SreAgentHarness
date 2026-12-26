@@ -109,6 +109,33 @@ For a root incident covered by `work.incident_policies`, `incident.duty` contain
 
 Read the incident record with `GET /api/works/{id}/experience`. Approvers submit evidence-bound reviews through `POST /api/works/{id}/experience/review`. Use `GET /api/incident-metrics` for tenant metrics. See the [Go client](../pkg/workclient/) and [review procedure in Chinese](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐).
 
+### Service reliability
+
+In Tasks, open **Service reliability** and enter the exact service reference. Viewers can also call `GET /api/reliability?service=service%3A%2F%2Fprod%2Fchat`. The default is the last 168 complete UTC hours. Supply RFC 3339 `from` (inclusive) and `until` (exclusive) on hour boundaries for 1–744 hours. Narrow the range if the change ledger exceeds 500 releases. The response combines scoped releases with hourly observations. All counts cover observed hours only. Check `missing_hours`, `toil_hours` and `risks` before interpreting them.
+
+An approver with access to the service posts one finalized record per hour to `POST /api/reliability/windows`. Use a stable source identifier and the same service, policy and billing scope throughout. A new record returns 201, an identical retry returns 200 and an attempt to replace it returns 422. The [Go SDK](../pkg/workclient/reliability.go) exposes `RecordServiceWindow` and `ServiceReliability`. Only send aggregate counters and opaque IDs. Keep the underlying review and billing evidence at the source.
+
+```json
+{"service":"service://prod/chat","start":"2026-10-02T08:00:00Z","source":"edge-billing-42","target_ppm":999000,
+ "requests":10000,"good_requests":9994,"impact_seconds":17,"gpu_seconds":7200,"gpu_cost_usd_micros":5000000,"ready_seconds":80,
+ "capacity":{"peak_rps":110,"forecast_rps":130,"ready_rps":200,"rollback_rps":50},
+ "review":{"alerts":3,"reviewed":3,"false_positives":1,"duplicate_alerts":6,"incidents":2,"interventions":1,"repeat_incidents":1},
+ "toil":[{"operation":"verify-routing","count":3,"seconds":240}],
+ "releases":[{"change_id":"v42","canary":{"requests":200,"good_requests":199},"control":{"requests":200,"good_requests":200}}]}
+```
+
+- Count distinct requests meeting the ingress SLO. Burn is bad requests divided by allowed bad requests at the target in parts per million. Gaps or a target change invalidate period burn. A zero allowance leaves burn undefined. Check the remaining allowance and the last complete hour separately.
+- Report union time of business impact, billed GPU seconds including idle allocations, and actual GPU cost in millionths of USD. Unit cost uses summed good requests. Omit unknown measurements. Null values signal unavailable data or a zero denominator. End-of-period headroom subtracts the rollback reserve and the greater of forecast and peak demand from ready capacity. For a scheduled change use `planned_at`. After rollout include both cohorts under the same change ID. A negative hourly or pooled good-rate difference flags regression.
+- Use independently reviewed counts. False positives use reviewed unique alerts. Duplicate notifications are separate. Interventions and recurrences use incidents. Count an incident once in its opening hour. For manual work provide aggregate person-seconds by stable operation. Repetitions exclude the first occurrence per operation in the period. Use empty arrays for confirmed absence of tasks or releases.
+
+### Offline policy comparison
+
+Run `harness work-bench reliability internal/workbench/testdata/reliability.json -out comparison.json`. The [fixture](../internal/workbench/testdata/reliability.json) exercises the virtual scale-out model. Supply anonymized per-second arrival counts and an explicit GPU price. It replays the same trace against both policies, then repeats it at the specified stress multiplier. Excess requests fail in that second. Provisioning consumes GPU time before capacity is ready. Missing samples are invalid. Simulations always return `hold` (exit 1).
+
+For measured comparisons replace `replay` with `pairs` following the [study input](../internal/workbench/reliability.go). Each pair has `origin` (`historical` or `isolated_load`), `stratum`, `seconds` and two runs under `baseline` and `candidate`. Each run supplies a unique `id`, `policy`, matching `traffic_hash` (`sha256:` plus 64 lowercase hex digits), the five traffic, duration and GPU counters above, `ready_seconds` and `review`. Use a fresh trace per pair. Keep cluster configuration and the workload identical across arms. Archive raw results, trace hashes and independent adjudications outside the input. The command checks declared identity and counts. It does not authenticate external measurements.
+
+Preselect at least two representative strata covering workload mix, region, version and peak demand. Specify minimum pairs (at least two), requests, reviewed alerts and incidents for **each origin and stratum** before evaluating. The report includes pooled denominators and candidate minus baseline differences. A regression, incomplete evidence, insufficient coverage or no overall benefit returns `hold`. Exit 0 means `review`, allowing human assessment only. Invalid input returns 2. The command never writes to a controller.
+
 ## Production deployment baseline
 
 - **Process health.** Use `GET /healthz` for liveness and `GET /readyz` for readiness. In team mode readiness checks PostgreSQL with a two-second deadline and returns 503 on failure. Worker and scheduler expose these routes on the metrics listener. Local mode has no PostgreSQL check.
@@ -128,13 +155,15 @@ Read the incident record with `GET /api/works/{id}/experience`. Approvers submit
 
 Pause pool scaling and traffic shifts and reconcile outstanding reservations before crossing the 0047 capacity migration or reverting to older binaries. Older dispatchers do not participate in the new capacity locks. Resume these operations only after all dispatchers run the upgraded version against the same PostgreSQL control database. See the [rollout procedure in Chinese](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容).
 
-Run `harness migrate` through [0049_improvement_deadlines](../migrations/0049_improvement_deadlines.sql) before starting the new API and workers. Schedule a maintenance window for the open follow-up deadline backfill and indexes on `agent_works`. Pause improvement writes during mixed-version operation and rollback. Retain the new column and indexes, and reconcile outstanding deadlines before reactivation. Older binaries cannot enforce assignment or machine acceptance.
+Back up the database and run `harness migrate` through [0050_service_windows](../migrations/0050_service_windows.sql) before starting the new API and workers. This adds an empty tenant-scoped table with no backfill. Enable imports after all API replicas have upgraded. Stop imports before rollback and retain the table. SQLite applies the matching change when opening the database.
+
+For upgrades crossing [0049_improvement_deadlines](../migrations/0049_improvement_deadlines.sql), schedule a maintenance window for the open follow-up deadline backfill and indexes on `agent_works`. Pause improvement writes during mixed-version operation and rollback. Retain the new column and indexes, and reconcile outstanding deadlines before reactivation. Older binaries cannot enforce assignment or machine acceptance.
 
 `GET /api/incident-metrics` separates publication, remediation, prediction coverage, independent review coverage, inconclusive and overturned conclusions. High priority or R2/R3 improvements need an owner, a future due date and a machine goal. Use `reassign` on open follow-ups or `reopen` on closed ones with `payload.assignment` containing `generation`, `owner` and `due`. Both commands require operator and approver roles, `If-Match` and an idempotency key. Overdue and reopened items require a different owner.
 
 Migration [0048_incident_duty](../migrations/0048_incident_duty.sql) adds the duty ledger and deadline index without backfilling historical incidents. Upgrade all writers before activation. Reconcile outstanding notices, remove new configuration and stop delivery workers before downgrading. Legacy binaries cannot renew delivery leases or update assignments. Serving scale executor v5 requires new approvals for pending v4 plans. Inspect dispatched effects first.
 
-Migration 0049 provides startup compatibility views for the 0041, 0044, 0045, 0046, 0047 and 0048 runtimes. These views cover migration history only. Check the [compatibility tests](../migrations/runtime_schema_test.go) before a mixed-version rollout.
+Migration 0050 provides startup compatibility views for the 0041, 0044, 0045, 0046, 0047, 0048 and 0049 runtimes. These views cover migration history only. Check the [compatibility tests](../migrations/runtime_schema_test.go) before a mixed-version rollout.
 
 Give each historical runtime its own PostgreSQL login with its existing runtime privileges. Keep automatic migration disabled for runtime Pods. Run the migration Job with the canonical connection and a login that has `CREATE` on the database to create the compatibility schemas. Let the new Pods use the canonical schema.
 
@@ -147,11 +176,11 @@ ALTER ROLE harness_runtime_0041 IN DATABASE harness
   SET search_path TO harness_compat_0041, public;
 ```
 
-For other supported versions, substitute `harness_compat_0044`, `harness_compat_0045`, `harness_compat_0046`, `harness_compat_0047` or `harness_compat_0048` and the corresponding login. The views expose actual migration entries through each certified baseline while the database remains at 0049. Work and action records continue to use the same application tables. A later migration requires a compatibility review and view update before these old binaries can start again.
+For other supported versions, substitute `harness_compat_0044`, `harness_compat_0045`, `harness_compat_0046`, `harness_compat_0047`, `harness_compat_0048` or `harness_compat_0049` and the corresponding login. The views expose actual migration entries through each certified baseline while the database remains at 0050. Work and action records continue to use the same application tables. A later migration requires a compatibility review and view update before these old binaries can start again.
 
 #### Retirement gate for a rollback to 0041
 
-Keep the PostgreSQL schema at 0049 so the action and Work fences stay active. Install [the Kubernetes retirement gate](../deploy/k8s/compensation-retirement-gate.yaml) and reserve one compatible scheduler before rolling the regular schedulers back. Create a StatefulSet named `harness-compensation-scheduler` in `sre-harness` using the Pod template of a working 0044 or newer scheduler with compensation processing enabled. Use its headless Service of the same name, the selector `app: harness-compensation-scheduler`, and the `OnDelete` update strategy. Wait for ordinal zero to be Ready. The policy protects that replica and permits positive replica counts.
+Keep the PostgreSQL schema at 0050 so the action and Work fences stay active. Install [the Kubernetes retirement gate](../deploy/k8s/compensation-retirement-gate.yaml) and reserve one compatible scheduler before rolling the regular schedulers back. Create a StatefulSet named `harness-compensation-scheduler` in `sre-harness` using the Pod template of a working 0044 or newer scheduler with compensation processing enabled. Use its headless Service of the same name, the selector `app: harness-compensation-scheduler`, and the `OnDelete` update strategy. Wait for ordinal zero to be Ready. The policy protects that replica and permits positive replica counts.
 
 Prepare the `harness-compensation-retirement` Secret with a `database-url` for a dedicated PostgreSQL login on the canonical schema. Grant the login only `EXECUTE` on `approve_compensation_scheduler_retirement()` in addition to schema and database access. Create [the retirement Job](../deploy/k8s/compensation-retirement-job.yaml) with the current image when requesting the final shutdown. It waits through approval, execution, and manual reconciliation. PostgreSQL approves retirement and closes admission of new guarded compensations in the same transaction. The Job publishes approval to the Kubernetes policy, which then permits the final scale-to-zero or deletion. Keep ConfigMap write access restricted to the Job and platform administrators.
 
