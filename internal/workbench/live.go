@@ -157,17 +157,12 @@ func (d Decision) run(ctx context.Context, model string, tenant string, gen Gene
 	} else {
 		info.Model, info.Request, info.Usage, info.TTFT = res.ResolvedModel, res.ModelRequestID, res.Usage, res.TTFT
 		info.ResponseHash = cpkit.HashBytes([]byte(res.Text))
-		text := strings.TrimSpace(res.Text)
-		if strings.HasPrefix(text, "```json") && strings.HasSuffix(text, "```") {
-			text = strings.TrimSuffix(strings.TrimPrefix(text, "```json"), "```")
-		}
-		var answer struct {
+		type decisionAnswer struct {
 			Choice *int   `json:"choice"`
 			Reason string `json:"reason"`
 		}
-		dec := json.NewDecoder(strings.NewReader(text))
-		dec.DisallowUnknownFields()
-		if len(text) > 16384 || res.FinishReason != "end_turn" || dec.Decode(&answer) != nil || dec.Decode(new(any)) != io.EOF || answer.Choice == nil || *answer.Choice < 0 || *answer.Choice > len(d.Options) || strings.TrimSpace(answer.Reason) == "" {
+		answer, decodeErr := gateway.DecodeDecision[decisionAnswer](res)
+		if decodeErr != nil || answer.Choice == nil || *answer.Choice < 0 || *answer.Choice > len(d.Options) || strings.TrimSpace(answer.Reason) == "" {
 			info.Failure = "invalid model decision"
 		} else {
 			info.Choice, info.Reason = *answer.Choice, cpkit.Truncate(answer.Reason, 1000)
