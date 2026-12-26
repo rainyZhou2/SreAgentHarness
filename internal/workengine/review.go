@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/gateway"
@@ -29,16 +30,21 @@ type ReviewGrant struct {
 type ReviewEvidence struct {
 	ObservedAt time.Time       `json:"observed_at"`
 	Data       json.RawMessage `json:"data"`
+	Trial      *ReviewTrial    `json:"candidate_trial,omitempty"`
 }
 type ModelReviewer struct {
-	Gateway      *gateway.Gateway
-	Alias, Actor string
-	Grants       []ReviewGrant
+	Gateway                *gateway.Gateway
+	Alias, Actor           string
+	Grants                 []ReviewGrant
+	RequireCorrectionTrial bool
 }
 
 var ErrReviewScope = errors.New("no current delegated review authority")
 
 func (g ReviewGrant) permits(w work.Work, a action.Record, obs ReviewEvidence, now time.Time) bool {
+	return g.matches(w, a, now) && obs.valid(now)
+}
+func (g ReviewGrant) matches(w work.Work, a action.Record, now time.Time) bool {
 	stage, ok := w.CurrentStage()
 	if !ok || !w.Template.RequireMachineSuccess || w.Goal.Success == nil || a.Approvals < 1 ||
 		g.TemplateVersion <= 0 || g.TemplateVersion != w.Template.Version || g.ActionVersion == "" || g.ActionVersion != a.ActionVersion ||
@@ -49,13 +55,15 @@ func (g ReviewGrant) permits(w work.Work, a action.Record, obs ReviewEvidence, n
 		a.State != action.StateWaitingApproval || a.DryRun || a.CompensatesID != "" || a.IntentHash == "" || a.TargetUID == "" || a.TargetVersion == "" ||
 		a.Risk != domain.RiskR1 && a.Risk != domain.RiskR2 || a.Preflight == nil || !a.Preflight.Allowed || a.Preflight.Preview == nil ||
 		g.Action != a.ActionName || g.Target != a.TargetRef || !slices.Contains(w.Goal.SubjectRefs, a.TargetRef) ||
-		!now.Before(a.ExpiresAt) || obs.ObservedAt.After(now) || now.Sub(obs.ObservedAt) > 45*time.Second ||
-		len(obs.Data) < 3 || len(obs.Data) > 64<<10 || obs.Data[0] != '{' {
+		!now.Before(a.ExpiresAt) {
 		return false
 	}
 	diffs := a.Preflight.Preview.Diffs
+	return len(diffs) == 1 && diffs[0] == g.Diff && g.Diff.Field != "" && g.Diff.Before != g.Diff.After
+}
+func (obs ReviewEvidence) valid(now time.Time) bool {
 	var fields map[string]json.RawMessage
-	return len(diffs) == 1 && diffs[0] == g.Diff && g.Diff.Field != "" && g.Diff.Before != g.Diff.After && domain.CheckDecisionJSON(obs.Data) == nil && json.Unmarshal(obs.Data, &fields) == nil && len(fields) > 0
+	return !obs.ObservedAt.After(now) && now.Sub(obs.ObservedAt) <= 45*time.Second && len(obs.Data) >= 3 && len(obs.Data) <= 64<<10 && obs.Data[0] == '{' && domain.CheckDecisionJSON(obs.Data) == nil && json.Unmarshal(obs.Data, &fields) == nil && len(fields) > 0
 }
 
 type reviewVote struct {
@@ -72,7 +80,7 @@ func decodeVote(r gateway.Response, hash string) (reviewVote, error) {
 	return v, nil
 }
 
-func (r ModelReviewer) allowed(w work.Work, a action.Record, obs ReviewEvidence) bool {
+func (r ModelReviewer) authorized(w work.Work, a action.Record) bool {
 	if strings.TrimSpace(r.Actor) == "" || r.Actor != strings.TrimSpace(r.Actor) || r.Actor == w.OwnerActor || r.Actor == a.ProposedBy || r.Gateway == nil || r.Alias == "" || len(r.Grants) > 256 {
 		return false
 	}
@@ -82,7 +90,7 @@ func (r ModelReviewer) allowed(w work.Work, a action.Record, obs ReviewEvidence)
 		}
 	}
 	now := time.Now().UTC()
-	return slices.ContainsFunc(r.Grants, func(g ReviewGrant) bool { return g.permits(w, a, obs, now) })
+	return slices.ContainsFunc(r.Grants, func(g ReviewGrant) bool { return g.matches(w, a, now) })
 }
 
 const reviewInstruction = `Independently review one proposed operation.
@@ -92,12 +100,20 @@ Compare like time ranges and denominators.
 Distinguish contemporaneous observations from cumulative counters, earlier incidents and unverified agent claims.
 Explain any discrepancies, reject unresolved conflicts.
 For corrections evaluate the controlled finding, alternatives and measurable post_change_acceptance.
+A candidate_trial compares the proposed change to the present configuration under matched inputs in isolation. Exposures count affected candidate requests. Assess it separately from the original path reproduction and current live traffic. It cannot replace post-change verification.
 The runtime checks acceptance after dispatch, independent of the action arguments.
 Distinguish healthy diverted traffic from evidence about the original route.
 Reject unsupported or conflicting proposals.
 Only output one JSON object with decision ("approve" or "reject"), intent_hash (copy the card's exact intent_hash), and reason (brief evidence-based rationale).`
 
 func (e *Engine) ReviewPending(ctx context.Context, r ModelReviewer, tenant, id string, obs ReviewEvidence) (action.Record, error) {
+	if !obs.valid(time.Now()) {
+		return action.Record{}, ErrReviewScope
+	}
+	return e.review(ctx, r, tenant, id, func(context.Context, work.Work, action.Record) (ReviewEvidence, error) { return obs, nil })
+}
+
+func (e *Engine) review(ctx context.Context, r ModelReviewer, tenant, id string, observe ReviewObserver) (action.Record, error) {
 	var zero action.Record
 	if e.Service == nil || e.Actions == nil || e.Actions.DryRun || e.store == nil {
 		return zero, ErrReviewScope
@@ -110,7 +126,7 @@ func (e *Engine) ReviewPending(ctx context.Context, r ModelReviewer, tenant, id 
 	if err != nil {
 		return zero, err
 	}
-	if !r.allowed(w, a, obs) {
+	if !r.authorized(w, a) {
 		return zero, ErrReviewScope
 	}
 	var proof *evidence.Record
@@ -120,6 +136,19 @@ func (e *Engine) ReviewPending(ctx context.Context, r ModelReviewer, tenant, id 
 			return zero, err
 		}
 		proof = &rec
+	}
+	a, err = e.store.ClaimReview(ctx, tenant, id, a.Version)
+	if err != nil {
+		return zero, err
+	}
+	ctx, stop := context.WithTimeout(ctx, 55*time.Second)
+	defer stop()
+	obs, err := observe(ctx, w, a)
+	if err != nil {
+		return zero, fmt.Errorf("collect review evidence: %w", err)
+	}
+	if !r.permits(w, a, obs) {
+		return zero, ErrReviewScope
 	}
 	payload, err := json.Marshal(struct {
 		Card       action.ApprovalCard `json:"card"`
@@ -146,7 +175,7 @@ func (e *Engine) ReviewPending(ctx context.Context, r ModelReviewer, tenant, id 
 	if err != nil {
 		return zero, err
 	}
-	if !r.allowed(current, a, obs) || current.Goal.Success.Hash() != w.Goal.Success.Hash() {
+	if !r.permits(current, a, obs) || current.Goal.Success.Hash() != w.Goal.Success.Hash() {
 		return zero, ErrReviewScope
 	}
 	if proof != nil {
@@ -158,12 +187,9 @@ func (e *Engine) ReviewPending(ctx context.Context, r ModelReviewer, tenant, id 
 			return zero, ErrReviewScope
 		}
 	}
-	result, err := e.Actions.Decide(ctx, tenant, a.ID, r.Actor, v.Decision, v.Hash, v.Reason, current.OwnerActor)
+	digest, err := cpkit.Hash(json.RawMessage(payload))
 	if err != nil {
-		return result, err
+		return zero, err
 	}
-	if result.State != action.StateWaitingApproval {
-		err = e.store.WakeWork(ctx, tenant, w.ID, "approval", "system", r.Actor, nil)
-	}
-	return result, err
+	return e.Actions.DecideReviewed(ctx, tenant, a.ID, action.ReviewedDecision{ActionVersion: a.Version, WorkVersion: current.Version, Approver: r.Actor, Decision: v.Decision, IntentHash: v.Hash, Comment: v.Reason, WorkOwner: current.OwnerActor, ReviewDigest: digest})
 }

@@ -28,6 +28,25 @@ func TestDelegatedReviewScope(t *testing.T) {
 	if !grant.permits(w, a, obs, now) {
 		t.Fatal("valid approval request")
 	}
+	reviewer := ModelReviewer{Gateway: new(gateway.Gateway), Alias: "review", Actor: "reviewer", Grants: []ReviewGrant{grant}, RequireCorrectionTrial: true}
+	w.Kind = work.KindIncident
+	if !reviewer.permits(w, a, obs) {
+		t.Fatal("incident relief rejected")
+	}
+	correction := w
+	correction.Kind = work.KindChange
+	if reviewer.permits(correction, a, obs) {
+		t.Fatal("missing mandatory candidate evidence")
+	}
+	reviewer.RequireCorrectionTrial = false
+	if !reviewer.permits(correction, a, obs) {
+		t.Fatal("legacy review authority rejected")
+	}
+	a.ApprovalLog = []action.Approval{{ApproverID: reviewer.Actor}}
+	if reviewer.permits(w, a, obs) {
+		t.Fatal("duplicate vote allowed")
+	}
+	a.ApprovalLog = nil
 	for i := range 16 {
 		b, x, g, v := a, w, grant, obs
 		switch i {
