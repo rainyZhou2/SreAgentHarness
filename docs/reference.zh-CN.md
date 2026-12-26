@@ -108,7 +108,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 匹配 `work.incident_policies` 的根事故通过 `incident.duty` 展示角色、期限、影响和通报。`incident.symptom_seconds` 记录从症状到发现、签收、止损和持续恢复的各段耗时，未知时为 `null`。向 `POST /api/works/{id}/commands` 发送 `type=incident`、`payload.incident.operation` 和当前 `generation`，携带 `If-Match` 与 `Idempotency-Key`。对外授权要求作者以外的操作员同时具备审批权。
 
-通过 `GET /api/works/{id}/experience` 读取事故记录。审批人通过 `POST /api/works/{id}/experience/review` 提交绑定证据的复核。租户级指标见 `GET /api/incident-metrics`。另见 [Go 客户端](../pkg/workclient/)和[复核流程](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐)。
+通过 `GET /api/works/{id}/experience` 读取事故记录。审批人通过 `POST /api/works/{id}/experience/review` 提交绑定证据的复核。租户级指标见 `GET /api/incident-metrics`。`subject` 按当前目标归属筛选。读取样本需具备历次目标、子任务和关联整改的资源权限。分页游标指向本页最后一条可见事故。另见 [Go 客户端](../pkg/workclient/)和[复核流程](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐)。
 
 ### 服务可靠性
 
@@ -117,7 +117,7 @@ docker compose -f deploy/docker-compose.yml up --build
 拥有服务权限的 Approver 每小时核对数据后调用 `POST /api/reliability/windows`。[请求示例](reference.md#service-reliability)包含入口、计费、容量、复核、人工耗时和灰度对照。首次写入返回 201，相同内容重试返回 200，同一服务同一小时变更内容返回 422。也可用 [Go 客户端](../pkg/workclient/reliability.go)的 `RecordServiceWindow` 和 `ServiceReliability`。仅上传汇总数与不含敏感信息的标识，原始凭证留在来源系统。
 
 - `target_ppm` 使用百万分比。入口有效请求须满足同一业务 SLO。错误预算消耗率为未达标请求数除以允许的错误请求数。缺失小时、目标变化或分母为零时该比率为空。另查剩余额度及最近一小时消耗。
-- 业务影响秒数按受损区间并集计算。GPU 秒包含空闲占用，实际费用按微美元记录，单位成本以总有效请求数作分母。容量余量取末小时就绪容量扣除回退预留，再扣除预测与峰值需求中的较大值。计划发布用 `planned_at`，发布后按同一变更 ID 同时报送灰度与对照组。任一小时或合并后的达标率差为负均提示退化。
+- 业务影响秒数按受损区间并集计算。GPU 秒包含空闲占用，实际费用按微美元记录，单位成本以总有效请求数作分母。容量余量取末小时就绪容量扣除回退预留，再扣除预测与峰值需求中的较大值。计划发布用 `planned_at`，发布后按同一变更 ID 同时报送灰度与对照组。任一小时或合并后的达标率差为负均提示退化。即便汇总差为零，仍需核对 `regressed_hours`。任一组无流量的小时列入 `unpaired_hours`，不参与合并对照。
 - 复核计数需独立核实并显式填零。误报率以已复核的唯一告警为分母，重复通知另计。人工介入与重复事故以事故为分母，按首次发生小时归档一次。人工操作按稳定标识上报次数及总人秒，每类扣除首次后计重复次数。未知观测留空，无人工操作或发布时显式传空数组。
 
 ### 离线策略对照
@@ -125,6 +125,8 @@ docker compose -f deploy/docker-compose.yml up --build
 运行 `harness work-bench reliability internal/workbench/testdata/reliability.json -out comparison.json`。[测试输入](../internal/workbench/testdata/reliability.json)在虚拟时钟上比较两套扩容策略。替换为脱敏的每秒入口流量和明确的 GPU 单价，先回放原始流量，再按指定倍数施压。就绪前计费但不接流量，超出当秒容量的请求计为失败。模拟不推断人工复核结果，始终输出 `hold` 并返回 1。
 
 实测时按[输入契约](../internal/workbench/reliability.go)用 `pairs` 替换 `replay`。每对填写 `origin`（`historical` 或 `isolated_load`）、`stratum`、`seconds` 和 `baseline`、`candidate`。每次运行填写独立的 `id`、`policy`、同一对共享的 `traffic_hash`（`sha256:` 加 64 位小写十六进制）、入口请求计数、影响秒数、GPU 秒与费用、`ready_seconds` 及 `review`。每对使用独立流量，两端保持集群配置和请求结构一致。工具核对声明的标识和计数，实测来源仍需人工核验。
+
+实测输入的顶层字段 `tuning_traffic_hashes` 列出两套策略调参使用的流量摘要，合并去重后最多 2048 条。只有双方都没有使用调参流量时才填 `[]`。未提供清单或与评估流量重叠时，返回 `hold` 并标记 `tuning_set_unknown` 或 `tuning_overlap`。此检查只比较已声明的摘要。误报、重复告警或人工介入的绝对次数增加也会阻止进入复核，即使扩大分母后比率有所下降。
 
 评估前结合区域、版本、请求结构与高峰负载选定至少两组样本。为每种来源的每一组设置最少配对数（至少两对）、请求数、已复核告警数和事故数。报告列出分母与候选减基线的差值。任一组退化、证据缺失、样本不足或总体没有收益均返回 1。返回 0 仅表示可进入人工复核，输入非法返回 2。工具不会写入控制器。
 
