@@ -24,7 +24,7 @@ func (p promAPI) checkIngress(ctx context.Context, ing *IngressConfig, scaleIn b
 			}
 			expr := fmt.Sprintf("min(timestamp(%s{%s}))", metric, sel)
 			t, ok, err := p.scalarAt(ctx, expr, at)
-			if err != nil || !ok || !(t >= float64(at.Add(-ingressFreshness).Unix()) && t <= float64(at.Unix()+1)) {
+			if err != nil || !ok || !(t >= float64(at.Add(-inferenceFreshness).Unix()) && t <= float64(at.Unix()+1)) {
 				return capability.NotApplied("missing or stale ingress counters for %s", id)
 			}
 		}

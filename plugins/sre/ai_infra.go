@@ -123,6 +123,50 @@ var inferenceQueries = []string{"ttft_p95", "ttft_p99", "ttft_request_rate", "qu
 	"tokens_per_gpu_second", "hourly_cost_usd", "stream_break_rate", "stream_break_ratio",
 	"ingress_effective_rps", "ingress_satisfied_rps", "ingress_satisfied_ratio"}
 
+const inferenceFreshness = time.Minute
+
+// A vanished replica can still contribute to rate for five minutes. Only
+// aggregate rates whose label set is present at the evaluation step.
+func inferenceRate(metric, selector string) string {
+	series := metric + "{" + selector + "}"
+	return "rate(" + series + "[5m]) and " + series
+}
+
+func inferenceSumRate(metric, selector string) string {
+	return freshInference("sum("+inferenceRate(metric, selector)+")", selector, metric)
+}
+
+func inferenceGauge(aggregate, metric, selector string) string {
+	series := metric + "{" + selector + "}"
+	// An invalid reading must not offset a backlog on another replica.
+	expr := fmt.Sprintf("%s(%s) and (min(%s) >= 0)", aggregate, series, series)
+	return freshSeries(expr, series)
+}
+
+func inferenceQuantile(q, metric, selector string) string {
+	expr := fmt.Sprintf("histogram_quantile(%s, sum by (le) (%s))", q, inferenceRate(metric, selector))
+	return freshInference(expr, selector, metric)
+}
+
+// Prometheus timestamps expressions at evaluation time. Check every input
+// series at its original scrape time before accepting the aggregate.
+func freshInference(expr, sel string, metrics ...string) string {
+	for _, metric := range metrics {
+		if metric != "" {
+			expr = freshSeries(expr, metric+"{"+sel+"}")
+		}
+	}
+	return expr
+}
+
+func freshSeries(expr, series string) string {
+	return fmt.Sprintf("%s and (min(timestamp(%s)) >= time() - %d)", expr, series, inferenceFreshness/time.Second)
+}
+
+func (s InferenceService) ttftCount() string {
+	return strings.TrimSuffix(s.metric("ttft"), "_bucket") + "_count"
+}
+
 func (s InferenceService) expr(query string) (string, error) {
 	if e, ok, err := s.exprIngress(query); ok || err != nil {
 		return e, err
@@ -130,31 +174,21 @@ func (s InferenceService) expr(query string) (string, error) {
 	if e, ok, err := s.exprDiagnosis(query); ok || err != nil {
 		return e, err
 	}
-	m := engines[s.Engine]
-	for key, dst := range map[string]*string{"ttft": &m.ttft, "queue": &m.queue, "running": &m.running, "kv": &m.kv, "gen": &m.gen} {
-		if v := s.Metrics[key]; v != "" {
-			*dst = v
-		}
-	}
-	sel := "{" + s.Selector + "}"
 	switch query {
-	case "ttft_p95", "ttft_p99":
-		q := "0.95"
-		if query == "ttft_p99" {
-			q = "0.99"
-		}
-		return fmt.Sprintf("histogram_quantile(%s, sum by (le) (rate(%s%s[5m])))", q, m.ttft, sel), nil
+	case "ttft_p95":
+		return inferenceQuantile("0.95", s.metric("ttft"), s.Selector), nil
+	case "ttft_p99":
+		return inferenceQuantile("0.99", s.metric("ttft"), s.Selector), nil
 	case "ttft_request_rate":
-		count := strings.TrimSuffix(m.ttft, "_bucket") + "_count"
-		return fmt.Sprintf("sum(rate(%s%s[5m]))", count, sel), nil
+		return inferenceSumRate(s.ttftCount(), s.Selector), nil
 	case "queue_depth":
-		return fmt.Sprintf("sum(%s%s)", m.queue, sel), nil
+		return inferenceGauge("sum", s.metric("queue"), s.Selector), nil
 	case "running":
-		return fmt.Sprintf("sum(%s%s)", m.running, sel), nil
+		return inferenceGauge("sum", s.metric("running"), s.Selector), nil
 	case "kv_cache_usage":
-		return fmt.Sprintf("max(%s%s)", m.kv, sel), nil
+		return inferenceGauge("max", s.metric("kv"), s.Selector), nil
 	case "gen_tokens_per_s":
-		return fmt.Sprintf("sum(rate(%s%s[5m]))", m.gen, sel), nil
+		return inferenceSumRate(s.metric("gen"), s.Selector), nil
 	}
 	return "", fmt.Errorf("unknown inference query %q (supported: %s)", query, strings.Join(inferenceQueries, ", "))
 }

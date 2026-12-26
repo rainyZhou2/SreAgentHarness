@@ -68,6 +68,12 @@ func (s InferenceService) metric(key string) string {
 		return v
 	}
 	switch m := engines[s.Engine]; key {
+	case "ttft":
+		return m.ttft
+	case "gen":
+		return m.gen
+	case "kv":
+		return m.kv
 	case "queue":
 		return m.queue
 	case "running":
@@ -163,12 +169,16 @@ func (s InferenceService) gpuCountExpr() (string, error) {
 		}
 		series = append(series, `DCGM_FI_DEV_GPU_UTIL{namespace="`+ns+`",pod=~"`+labelValue(regexp.QuoteMeta(name))+`-.*"}`)
 	}
-	return "count(" + strings.Join(series, " or ") + ")", nil
+	expr := "count(" + strings.Join(series, " or ") + ")"
+	for _, pool := range series {
+		expr = freshSeries(expr, pool)
+	}
+	return expr, nil
 }
 
 // exprDiagnosis renders the inference diagnosis queries; ok is false for a query it does not own.
 func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
-	sel := "{" + s.Selector + "}"
+	sel := s.Selector
 	need := func(key string) (string, error) {
 		m := s.metric(key)
 		if m == "" {
@@ -181,7 +191,7 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		if err != nil {
 			return "", true, err
 		}
-		return fmt.Sprintf("histogram_quantile(0.95, sum by (le) (rate(%s%s[5m])))", m, sel), true, nil
+		return inferenceQuantile("0.95", m, sel), true, nil
 	}
 	pool := func(p *ServingPool, name string) (string, bool, error) {
 		if p == nil {
@@ -191,7 +201,7 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		if err != nil {
 			return "", true, err
 		}
-		return fmt.Sprintf("sum(%s{%s})", m, p.Selector), true, nil
+		return inferenceGauge("sum", m, p.Selector), true, nil
 	}
 	switch query {
 	case "tpot_p95":
@@ -200,17 +210,24 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		return quantile("e2e")
 	case "prompt_tokens_per_s":
 		m, err := need("prompt")
-		return fmt.Sprintf("sum(rate(%s%s[5m]))", m, sel), true, err
+		if err != nil {
+			return "", true, err
+		}
+		return inferenceSumRate(m, sel), true, nil
 	case "cache_hit_rate":
 		if m := s.metric("cache_hit_rate"); m != "" {
-			return fmt.Sprintf("avg(%s%s)", m, sel), true, nil
+			return inferenceGauge("avg", m, sel), true, nil
 		}
 		hits, err := need("cache_hits")
 		if err != nil {
 			return "", true, err
 		}
 		queries, err := need("cache_queries")
-		return fmt.Sprintf("sum(rate(%s%s[5m])) / sum(rate(%s%s[5m]))", hits, sel, queries, sel), true, err
+		if err != nil {
+			return "", true, err
+		}
+		expr := fmt.Sprintf("sum(%s) / sum(%s)", inferenceRate(hits, sel), inferenceRate(queries, sel))
+		return freshInference(expr, sel, hits, queries), true, nil
 	case "prefill_queue":
 		return pool(s.Prefill, "prefill")
 	case "decode_queue":
@@ -223,31 +240,29 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 		if err != nil {
 			return "", true, err
 		}
-		gen := s.Metrics["gen"]
-		if gen == "" {
-			gen = engines[s.Engine].gen
-		}
-		return fmt.Sprintf("sum(rate(%s%s[5m])) / %s", gen, sel, g), true, nil
+		gen := s.metric("gen")
+		expr := fmt.Sprintf("sum(%s) / (%s)", inferenceRate(gen, sel), g)
+		return freshInference(expr, sel, gen), true, nil
 	case "hourly_cost_usd":
 		if s.Cost == nil {
 			return "", true, fmt.Errorf("inference: %s has no cost model", s.Ref)
 		}
 		g, err := s.gpuCountExpr()
-		return fmt.Sprintf("%s * %g", g, s.Cost.GPUHourUSD), true, err
+		return fmt.Sprintf("(%s) * %g", g, s.Cost.GPUHourUSD), true, err
 	case "stream_break_rate":
 		m, err := need("stream_breaks")
-		return fmt.Sprintf("sum(rate(%s%s[5m]))", m, sel), true, err
+		if err != nil {
+			return "", true, err
+		}
+		return inferenceSumRate(m, sel), true, nil
 	case "stream_break_ratio":
 		m, err := need("stream_breaks")
 		if err != nil {
 			return "", true, err
 		}
-		ttft := s.Metrics["ttft"]
-		if ttft == "" {
-			ttft = engines[s.Engine].ttft
-		}
-		count := strings.TrimSuffix(ttft, "_bucket") + "_count"
-		return fmt.Sprintf("clamp_max(sum(rate(%s%s[5m])) / (sum(rate(%s%s[5m])) > 0), 1)", m, sel, count, sel), true, nil
+		count := s.ttftCount()
+		expr := fmt.Sprintf("clamp_max(sum(%s) / (sum(%s) > 0), 1)", inferenceRate(m, sel), inferenceRate(count, sel))
+		return freshInference(expr, sel, m, count), true, nil
 	}
 	return "", false, nil
 }

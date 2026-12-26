@@ -10,8 +10,6 @@ import (
 	"go-sre-harness/internal/outcome"
 )
 
-const ingressFreshness = time.Minute
-
 // Ingress acceptance modes.
 const (
 	IngressModeShadow  = "shadow"
@@ -198,16 +196,16 @@ func (s *InferenceService) validateIngress() error {
 }
 
 func (ing *IngressConfig) effectiveExpr(sel string) string {
-	total := fmt.Sprintf("sum(rate(%s{%s}[5m]))", ing.TotalMetric, sel)
+	total := "sum(" + inferenceRate(ing.TotalMetric, sel) + ")"
 	if ing.CanceledMetric == "" {
 		return total
 	}
-	canceled := fmt.Sprintf("sum(rate(%s{%s}[5m]))", ing.CanceledMetric, sel)
+	canceled := "sum(" + inferenceRate(ing.CanceledMetric, sel) + ")"
 	return fmt.Sprintf("clamp_min(%s - %s, 0)", total, canceled)
 }
 
 func (ing *IngressConfig) satisfiedExpr(sel string) string {
-	return fmt.Sprintf("sum(rate(%s{%s}[5m]))", ing.SatisfiedMetric, sel)
+	return "sum(" + inferenceRate(ing.SatisfiedMetric, sel) + ")"
 }
 
 func (ing *IngressConfig) ratioExpr(sel string, minRPS float64) string {
@@ -228,19 +226,8 @@ func (ing *IngressConfig) stratumSelector(st IngressStratum) string {
 	return ing.Selector + "," + st.Selector
 }
 
-// Range evaluations timestamp the result at the query step, even when rate
-// still uses old counter samples. Filter on the underlying scrape times.
-func freshIngress(expr, sel string, metrics ...string) string {
-	for _, metric := range metrics {
-		if metric != "" {
-			expr += fmt.Sprintf(" and (min(timestamp(%s{%s})) >= time() - %d)", metric, sel, ingressFreshness/time.Second)
-		}
-	}
-	return expr
-}
-
 func (ing *IngressConfig) freshRatio(sel string, minRPS float64) string {
-	return freshIngress(ing.ratioExpr(sel, minRPS), sel, ing.TotalMetric, ing.CanceledMetric, ing.SatisfiedMetric)
+	return freshInference(ing.ratioExpr(sel, minRPS), sel, ing.TotalMetric, ing.CanceledMetric, ing.SatisfiedMetric)
 }
 
 // exprIngress resolves ingress_* queries on the "inference" metric source.
@@ -259,9 +246,9 @@ func (s InferenceService) exprIngress(query string) (string, bool, error) {
 	}
 	switch {
 	case query == "ingress_effective_rps":
-		return freshIngress(ing.effectiveExpr(sel), sel, ing.TotalMetric, ing.CanceledMetric), true, nil
+		return freshInference(ing.effectiveExpr(sel), sel, ing.TotalMetric, ing.CanceledMetric), true, nil
 	case query == "ingress_satisfied_rps":
-		return freshIngress(ing.satisfiedExpr(sel), sel, ing.SatisfiedMetric), true, nil
+		return freshInference(ing.satisfiedExpr(sel), sel, ing.SatisfiedMetric), true, nil
 	case query == "ingress_satisfied_ratio":
 		return ing.freshRatio(sel, ing.MinEffectiveRPS), true, nil
 	case strings.HasPrefix(query, "ingress_stratum_ratio:"):
@@ -311,7 +298,7 @@ func IngressRecoveryGoal(s InferenceService) (outcome.Spec, error) {
 		})
 	}
 	for j := range spec.AllOf {
-		spec.AllOf[j].Freshness = cpkit.Duration(ingressFreshness)
+		spec.AllOf[j].Freshness = cpkit.Duration(inferenceFreshness)
 	}
 	return spec, nil
 }
