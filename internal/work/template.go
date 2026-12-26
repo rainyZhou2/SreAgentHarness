@@ -495,10 +495,8 @@ func (s *Stage) normalize(l *Limits) error {
 			}
 			for _, name := range a.Allowed {
 				b := a.TargetByAction[name]
-				for _, ref := range []string{b.Subject, b.Target} {
-					if normalized, err := cpkit.NormalizeRef(ref); err != nil || normalized != ref {
-						return fmt.Errorf("invalid target binding for %q", name)
-					}
+				if !b.valid() {
+					return fmt.Errorf("invalid target binding for %q", name)
 				}
 			}
 		}

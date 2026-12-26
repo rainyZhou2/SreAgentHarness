@@ -16,17 +16,19 @@ type EventGoalKey struct {
 }
 
 type EventGoal struct {
-	Key      EventGoalKey      `json:"key"`
-	Success  outcome.Spec      `json:"success"`
-	Shadow   *outcome.Spec     `json:"shadow,omitempty"`
-	StageID  string            `json:"stage_id,omitempty"`
-	Targets  map[string]string `json:"targets,omitempty"`
-	Subjects []string          `json:"subjects,omitempty"`
+	Key        EventGoalKey        `json:"key"`
+	Success    outcome.Spec        `json:"success"`
+	Shadow     *outcome.Spec       `json:"shadow,omitempty"`
+	StageID    string              `json:"stage_id,omitempty"`
+	Targets    map[string]string   `json:"targets,omitempty"`
+	TargetSets map[string][]string `json:"target_sets,omitempty"`
+	Subjects   []string            `json:"subjects,omitempty"`
 }
 
 type ActionTarget struct {
-	Subject string `json:"subject"`
-	Target  string `json:"target"`
+	Subject    string   `json:"subject"`
+	Target     string   `json:"target,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
 }
 
 func (n *NewWork) BindEventGoal(g EventGoal) error {
@@ -76,7 +78,12 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 			n.Subjects = append(n.Subjects, SubjectLink{Kind: "subject", ID: target})
 		}
 	}
-	if len(g.Targets) == 0 {
+	if len(g.TargetSets) > 0 {
+		if err := g.ValidateScope(); err != nil {
+			return err
+		}
+	}
+	if len(g.Targets)+len(g.TargetSets) == 0 {
 		n.Template, n.Goal.Success, n.Goal.Shadow = tpl, success, shadow
 		return nil
 	}
@@ -91,25 +98,32 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 		a.TargetByAction = make(map[string]ActionTarget)
 		var allowed []string
 		for _, name := range a.Allowed {
-			ref, ok := g.Targets[name]
-			if !ok {
+			binding := ActionTarget{Subject: g.Key.Subject}
+			if ref, ok := g.Targets[name]; ok {
+				target, err := cpkit.NormalizeRef(ref)
+				if err != nil {
+					return invalidf("target for %q: %v", name, err)
+				}
+				binding.Target = target
+			} else if candidates, ok := g.TargetSets[name]; ok {
+				binding.Candidates = slices.Clone(candidates)
+				slices.Sort(binding.Candidates)
+			} else {
 				continue
 			}
-			target, err := cpkit.NormalizeRef(ref)
-			if err != nil {
-				return invalidf("target for %q: %v", name, err)
-			}
 			allowed = append(allowed, name)
-			a.TargetByAction[name] = ActionTarget{Subject: g.Key.Subject, Target: target}
-			if !slices.Contains(n.Goal.SubjectRefs, target) {
-				n.Goal.SubjectRefs = append(n.Goal.SubjectRefs, target)
-				n.Subjects = append(n.Subjects, SubjectLink{Kind: "subject", ID: target})
+			a.TargetByAction[name] = binding
+			for _, target := range binding.refs() {
+				if !slices.Contains(n.Goal.SubjectRefs, target) {
+					n.Goal.SubjectRefs = append(n.Goal.SubjectRefs, target)
+					n.Subjects = append(n.Subjects, SubjectLink{Kind: "subject", ID: target})
+				}
 			}
 		}
 		if len(allowed) == 0 {
 			return invalidf("stage %q allows no configured action", g.StageID)
 		}
-		if len(allowed) != len(g.Targets) {
+		if len(allowed) != len(g.Targets)+len(g.TargetSets) {
 			return invalidf("stage %q has unknown target action", g.StageID)
 		}
 		a.Allowed = allowed
@@ -117,6 +131,32 @@ func (n *NewWork) BindEventGoal(g EventGoal) error {
 		return nil
 	}
 	return invalidf("no proposal stage %q", g.StageID)
+}
+
+func (b ActionTarget) refs() []string {
+	if b.Target != "" {
+		return []string{b.Target}
+	}
+	return b.Candidates
+}
+
+func (b ActionTarget) valid() bool {
+	if (b.Target == "") == (len(b.Candidates) == 0) || len(b.Candidates) > MaxSubjects {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, ref := range append([]string{b.Subject}, b.refs()...) {
+		if n, err := cpkit.NormalizeRef(ref); err != nil || n != ref || strings.Contains(ref, "*") {
+			return false
+		}
+	}
+	for _, ref := range b.Candidates {
+		if seen[ref] {
+			return false
+		}
+		seen[ref] = true
+	}
+	return true
 }
 
 func (a ActionSpec) ProposalTarget(name, ref string, subjects []string) (string, bool) {
@@ -127,7 +167,16 @@ func (a ActionSpec) ProposalTarget(name, ref string, subjects []string) (string,
 		return ref, true
 	}
 	b, ok := a.TargetByAction[name]
-	if !ok || (ref != b.Subject && ref != b.Target) || !slices.Contains(subjects, b.Subject) || !slices.Contains(subjects, b.Target) {
+	if !ok || !slices.Contains(subjects, b.Subject) {
+		return "", false
+	}
+	if len(b.Candidates) > 0 {
+		if !b.valid() || !slices.Contains(b.Candidates, ref) || !slices.Contains(subjects, ref) {
+			return "", false
+		}
+		return ref, true
+	}
+	if (ref != b.Subject && ref != b.Target) || !slices.Contains(subjects, b.Target) {
 		return "", false
 	}
 	return b.Target, true
@@ -140,12 +189,20 @@ func (g EventGoal) ValidateScope() error {
 	if key.TenantID == "" || strings.TrimSpace(key.TenantID) != key.TenantID || strings.Contains(key.TenantID, "*") || key.TemplateID == "" {
 		return invalidf("event goal requires a tenant and template")
 	}
-	if (len(g.Targets) > 0) != (g.StageID != "") {
+	if (len(g.Targets)+len(g.TargetSets) > 0) != (g.StageID != "") {
 		return invalidf("stage_id and targets must be provided together")
 	}
 	refs := append([]string{key.Subject}, g.Subjects...)
 	for _, ref := range g.Targets {
 		refs = append(refs, ref)
+	}
+	for name, candidates := range g.TargetSets {
+		_, duplicate := g.Targets[name]
+		b := ActionTarget{Subject: key.Subject, Candidates: candidates}
+		if name == "" || duplicate || !b.valid() {
+			return invalidf("invalid candidate targets for %q", name)
+		}
+		refs = append(refs, candidates...)
 	}
 	if len(refs) > MaxSubjects {
 		return invalidf("too many event goal subjects")

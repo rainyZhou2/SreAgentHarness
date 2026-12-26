@@ -42,6 +42,7 @@ func extensionCatalog(cfg Config, extensions []plugin.WorkExtension) (*orchestra
 					continue
 				}
 				goal.Targets = nil
+				goal.TargetSets = nil
 			}
 			if _, exists := goals[key]; exists {
 				return nil, nil, fmt.Errorf("duplicate event goal for %+v", key)

@@ -15,9 +15,9 @@ func (k *kubernetes) WorkTemplates() []work.Template {
 
 // ServiceReleaseIncidentTemplate runs two read-only specialist branches
 // (application version vs infrastructure/dependency) sharing the pinned world
-// snapshot and Work budget before proposing a bounded rollback or traffic shift.
+// snapshot and Work budget before proposing a bounded rollback, scale change or traffic shift.
 func ServiceReleaseIncidentTemplate() work.Template {
-	const verifyRates = "For error ratios, aggregate the error numerator and the denominator across all outcomes to the same labels and time window before division. " +
+	const verifyRates = "Prefer prometheus.error_ratio when available. For error ratios, aggregate the error numerator and the denominator across all outcomes to the same labels and time window before division. " +
 		"PromQL otherwise matches error series to themselves. Cite both rates and flag missing or zero traffic as unknown. "
 	return work.Template{
 		ID:                    "service-release-incident",
@@ -36,11 +36,13 @@ func ServiceReleaseIncidentTemplate() work.Template {
 						Required: true,
 						AllowedTools: []string{
 							"prometheus.query",
+							"prometheus.error_ratio",
 							"prometheus.query_range",
 							"gitops.history",
 							"argocd.app_status",
 							"k8s.describe",
 							"k8s.events",
+							"k8s.log_summary",
 							"kubernetes.get",
 							"kubernetes.events",
 							"otel.traces",
@@ -51,8 +53,8 @@ func ServiceReleaseIncidentTemplate() work.Template {
 								"Use k8s.describe with include_history for the last retained image when available. " +
 								"Compare old and new deployment revisions under comparable traffic and request distributions. " +
 								verifyRates +
-								"Do not confirm a release as the root cause from temporal overlap alone; record supporting and refuting evidence. " +
-								"Propose deployment.rollback only when rollback target and safety preconditions hold and regional failover lacks headroom. " +
+								"Compare competing causes, seek disconfirming observations, and use pod log summaries when available. Do not confirm a release as the root cause from temporal overlap alone; record supporting and refuting evidence. " +
+								"Consider authorized scale only for measured capacity pressure. Propose deployment.rollback only when rollback target and safety preconditions hold and regional failover lacks headroom. " +
 								"Do not perform production writes.",
 						},
 					},
@@ -60,11 +62,13 @@ func ServiceReleaseIncidentTemplate() work.Template {
 						Role: "infra_dependency",
 						AllowedTools: []string{
 							"prometheus.query",
+							"prometheus.error_ratio",
 							"prometheus.query_range",
 							"otel.traces",
 							"otel.dependencies",
 							"k8s.describe",
 							"k8s.events",
+							"k8s.log_summary",
 							"kubernetes.get",
 							"kubernetes.events",
 							"cmdb.service",

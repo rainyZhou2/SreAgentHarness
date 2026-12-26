@@ -781,6 +781,14 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			d.o.Metrics.limit("max_cost_usd")
 			return d.block(fmt.Sprintf("cost budget exceeded (%.2f USD >= %.2f USD)", float64(w.CostMicros)/1e6, max)), nil
 		}
+		var prior []action.Record
+		if w.Replans > 0 && w.Generation > 1 && w.Kind == work.KindIncident {
+			records, err := d.o.Store.ListActions(ctx, w.TenantID, w.ID)
+			if err != nil {
+				return step{}, err
+			}
+			prior = records
+		}
 		remainingUSD := sharedRemainingCostUSD(w)
 		holds, reason, err := d.o.admit(ctx, w, stage, len(specs))
 		if err != nil {
@@ -792,6 +800,7 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 		st.Holds = holds
 		summaries, err := d.summaries(ctx)
 		if err != nil {
+			d.o.releaseHolds(ctx, w.TenantID, holds)
 			return step{}, err
 		}
 		var links []work.RunLink
@@ -815,7 +824,7 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 				d.o.releaseHolds(ctx, w.TenantID, holds)
 				return d.fail(stage, work.OnFailBlock, fmt.Sprintf("agent %s allowed_tools has empty intersection with parent constraints", a.Role)), nil
 			}
-			extraPrompt := plan.text[a.Role]
+			extraPrompt := plan.text[a.Role] + proposalScope(w.Template, stage.ID, scope) + priorMitigations(w.Generation, prior, scope)
 			if pinned.PromptNote != "" {
 				if extraPrompt != "" {
 					extraPrompt = pinned.PromptNote + "\n\n" + extraPrompt
