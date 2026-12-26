@@ -105,6 +105,8 @@ All business endpoints share the unversioned `/api` root; clients configure only
 
 `GET /api/works/{id}/view` returns a read-only snapshot. For incidents, `incident.handoff` contains ordered `checks`, pending `actions` and outstanding `follow_ups`. Check `incomplete` before relying on an empty list. Use `incident.projected_at` to date the snapshot. The Work version alone does not track changes in child records. Clients can omit this panel when reading older responses. A check never authorizes an action. Work lists apply resource scope before pagination. Out-of-scope detail requests return 403. The current Work uses the latest goal. Reading history or the handoff requires access to subjects from every generation. The event stream closes if a replan puts the Work outside that scope. See the [handoff procedure in Chinese](../plugins/sre/OPERATIONS.zh-CN.md#值班交接).
 
+For a root incident covered by `work.incident_policies`, `incident.duty` contains the current assignments, deadlines, impact and notice. `incident.symptom_seconds` reports detection, acknowledgement, mitigation and sustained recovery independently. A missing interval is `null`. Send `{"type":"incident","payload":{"incident":{"operation":"claim","generation":1,"role":"commander"}}}` to `POST /api/works/{id}/commands` with the actual generation, `If-Match` version and a distinct `Idempotency-Key`. Publication requires an operator with approval rights other than the author.
+
 Read the incident record with `GET /api/works/{id}/experience`. Approvers submit evidence-bound reviews through `POST /api/works/{id}/experience/review`. Use `GET /api/incident-metrics` for tenant metrics. See the [Go client](../pkg/workclient/) and [review procedure in Chinese](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐).
 
 ## Production deployment baseline
@@ -124,9 +126,11 @@ Read the incident record with `GET /api/works/{id}/experience`. Approvers submit
 
 ### PostgreSQL runtime rollback
 
-Pause pool scaling and traffic shifts and reconcile outstanding reservations before upgrading to 0047 or reverting to older binaries. Older dispatchers do not participate in the new capacity locks. Resume these operations only after all dispatchers run the upgraded version against the same PostgreSQL control database. See the [rollout procedure in Chinese](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容).
+Pause pool scaling and traffic shifts and reconcile outstanding reservations before crossing the 0047 capacity migration or reverting to older binaries. Older dispatchers do not participate in the new capacity locks. Resume these operations only after all dispatchers run the upgraded version against the same PostgreSQL control database. See the [rollout procedure in Chinese](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容).
 
-Migration [0047_gpu_placement](../migrations/0047_gpu_placement.sql) provides startup compatibility views for the 0041, 0044, 0045 and 0046 runtimes. These views cover migration history only. Check the [compatibility tests](../migrations/runtime_schema_test.go) before a mixed-version rollout.
+Run `harness migrate` before enabling duty policies. Migration [0048_incident_duty](../migrations/0048_incident_duty.sql) adds the duty ledger and deadline index without backfilling historical incidents. Upgrade all writers before activation. Reconcile outstanding notices, remove new configuration and stop delivery workers before downgrading. Legacy binaries cannot renew delivery leases or update assignments. Serving scale executor v5 requires new approvals for pending v4 plans. Inspect dispatched effects first.
+
+Migration 0048 provides startup compatibility views for the 0041, 0044, 0045, 0046 and 0047 runtimes. These views cover migration history only. Check the [compatibility tests](../migrations/runtime_schema_test.go) before a mixed-version rollout.
 
 Give each historical runtime its own PostgreSQL login with its existing runtime privileges. Keep automatic migration disabled for runtime Pods. Run the migration Job with the canonical connection and a login that has `CREATE` on the database to create the compatibility schemas. Let the new Pods use the canonical schema.
 
@@ -139,11 +143,11 @@ ALTER ROLE harness_runtime_0041 IN DATABASE harness
   SET search_path TO harness_compat_0041, public;
 ```
 
-For other supported versions, substitute `harness_compat_0044`, `harness_compat_0045` or `harness_compat_0046` and the corresponding login. The views expose actual migration entries through each certified baseline while the database remains at 0047. Work and action records continue to use the same application tables. A later migration requires a compatibility review and view update before these old binaries can start again.
+For other supported versions, substitute `harness_compat_0044`, `harness_compat_0045`, `harness_compat_0046` or `harness_compat_0047` and the corresponding login. The views expose actual migration entries through each certified baseline while the database remains at 0048. Work and action records continue to use the same application tables. A later migration requires a compatibility review and view update before these old binaries can start again.
 
 #### Retirement gate for a rollback to 0041
 
-Keep the PostgreSQL schema at 0047 so the action and Work fences stay active. Install [the Kubernetes retirement gate](../deploy/k8s/compensation-retirement-gate.yaml) and reserve one compatible scheduler before rolling the regular schedulers back. Create a StatefulSet named `harness-compensation-scheduler` in `sre-harness` using the Pod template of a working 0044 or newer scheduler with compensation processing enabled. Use its headless Service of the same name, the selector `app: harness-compensation-scheduler`, and the `OnDelete` update strategy. Wait for ordinal zero to be Ready. The policy protects that replica and permits positive replica counts.
+Keep the PostgreSQL schema at 0048 so the action and Work fences stay active. Install [the Kubernetes retirement gate](../deploy/k8s/compensation-retirement-gate.yaml) and reserve one compatible scheduler before rolling the regular schedulers back. Create a StatefulSet named `harness-compensation-scheduler` in `sre-harness` using the Pod template of a working 0044 or newer scheduler with compensation processing enabled. Use its headless Service of the same name, the selector `app: harness-compensation-scheduler`, and the `OnDelete` update strategy. Wait for ordinal zero to be Ready. The policy protects that replica and permits positive replica counts.
 
 Prepare the `harness-compensation-retirement` Secret with a `database-url` for a dedicated PostgreSQL login on the canonical schema. Grant the login only `EXECUTE` on `approve_compensation_scheduler_retirement()` in addition to schema and database access. Create [the retirement Job](../deploy/k8s/compensation-retirement-job.yaml) with the current image when requesting the final shutdown. It waits through approval, execution, and manual reconciliation. PostgreSQL approves retirement and closes admission of new guarded compensations in the same transaction. The Job publishes approval to the Kubernetes policy, which then permits the final scale-to-zero or deletion. Keep ConfigMap write access restricted to the Job and platform administrators.
 

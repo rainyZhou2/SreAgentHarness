@@ -106,6 +106,8 @@ docker compose -f deploy/docker-compose.yml up --build
 
 `GET /api/works/{id}/view` 返回只读快照。事故的 `incident.handoff` 包含按优先级排列的 `checks`、待核对的 `actions` 和尚未完成的 `follow_ups`。清单为空时先检查 `incomplete`。用 `incident.projected_at` 判断快照时间，子任务变化未必改变父 Work 版本。旧版响应缺少该字段时可隐藏面板。清单中的建议不授予执行权限。Work 列表先按资源范围过滤再分页，超出范围的详情请求返回 403。读取当前 Work 按最新目标鉴权，读取历史或交接快照需要覆盖所有轮次的目标资源。重新规划导致越权时，事件流会关闭。详见[值班交接](../plugins/sre/OPERATIONS.zh-CN.md#值班交接)。
 
+匹配 `work.incident_policies` 的根事故通过 `incident.duty` 展示角色、期限、影响和通报。`incident.symptom_seconds` 记录从症状到发现、签收、止损和持续恢复的各段耗时，未知时为 `null`。向 `POST /api/works/{id}/commands` 发送 `type=incident`、`payload.incident.operation` 和当前 `generation`，携带 `If-Match` 与 `Idempotency-Key`。对外授权要求作者以外的操作员同时具备审批权。
+
 通过 `GET /api/works/{id}/experience` 读取事故记录。审批人通过 `POST /api/works/{id}/experience/review` 提交绑定证据的复核。租户级指标见 `GET /api/incident-metrics`。另见 [Go 客户端](../pkg/workclient/)和[复核流程](../plugins/sre/OPERATIONS.zh-CN.md#事故复核与推荐)。
 
 ## 生产部署基线
@@ -126,7 +128,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 在升级到 0047 或回退旧版本前，暂停分池扩容和切流，核对未结预留。旧实例不会参与新增的容量锁。所有派发实例升级并连接同一个 PostgreSQL 控制库后，再按[分池扩容步骤](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容)恢复派发。
 
-迁移 [0047_gpu_placement](../migrations/0047_gpu_placement.sql) 为 0041、0044、0045 和 0046 提供启动时使用的迁移历史视图。回退旧二进制时保持数据库结构在 0047。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
+先运行 `harness migrate` 至 [0048_incident_duty](../migrations/0048_incident_duty.sql)，所有写入实例统一版本后再配置值班策略。此迁移新增值班表和到期索引，无需批量回填。分池伸缩执行器升级到 v5，旧待执行提案需重新审批，已下发操作先核对结果。回退前核对在途通报、停止调度并移除新配置，保留 0048 结构。0041、0044、0045、0046 和 0047 的启动兼容视图只覆盖迁移历史，旧实例无法维护人员和投递状态。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
 
 ## 生产控制平面
 
