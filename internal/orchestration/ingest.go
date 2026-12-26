@@ -217,10 +217,6 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		}
 	}
 	dec.Late = policy.Late(&env, now)
-	firedWork, err := in.fireWatches(ctx, rec)
-	if err != nil {
-		return "", "", "", err
-	}
 	var alertProjection *alerting.Projection
 	if alerting.SupportedEvent(env) {
 		input, err := alerting.NewInput(env, rec.InboxID, in.AlertPolicy)
@@ -242,6 +238,16 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 	rule, ok := in.Router.Route(&env)
 	if ok {
 		dec.RuleName, dec.RuleVersion = rule.Name, rule.Version()
+	}
+	// Grouped notifications may repeat resolutions from an earlier incident.
+	// Keep their projections for audit without waking or attaching to a Work.
+	if env.Type == alerting.EventResolved && alertProjection != nil && alertProjection.Instance.Resolution != alerting.ResolutionMatched {
+		dec.Reason = "alert resolution did not match an active episode: " + alertProjection.Instance.Resolution
+		return "", cpsql.CorrNoWork, eventing.StateIgnored, nil
+	}
+	firedWork, err := in.fireWatches(ctx, rec)
+	if err != nil {
+		return "", "", "", err
 	}
 	if !ok || rule.Action == "ignore" {
 		if firedWork != "" {
@@ -397,7 +403,7 @@ func (in *Ingestor) attachPrior(ctx context.Context, rule eventing.Rule, group s
 		return
 	}
 	for _, p := range prior {
-		if p.InboxID == rec.InboxID || p.Decision != cpsql.CorrNoWork {
+		if p.InboxID == rec.InboxID || p.Decision != cpsql.CorrNoWork || p.Envelope.Type == alerting.EventResolved {
 			continue
 		}
 		pe := p.Envelope

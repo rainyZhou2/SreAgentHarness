@@ -168,3 +168,34 @@ func TestAlertDistinguishesSameEpisodeRetryFromTrueRecurrence(t *testing.T) {
 		t.Fatalf("expected recurrence occurrence on new Work decision, got %+v %v", decRec, err)
 	}
 }
+
+func TestUnmatchedResolutionCannotJoinServiceIncident(t *testing.T) {
+	rule := symptomAlertRule(eventing.ActionCreate)
+	rule.Key = eventing.KeySubject
+	rule.Lookback = cpkit.Duration(time.Hour)
+	h := newHarness(t, domain.RiskR1, rule)
+	const subject = "service://prod/checkout"
+	orphan := ingestAlert(t, h, "earlier", alerting.EventResolved, subject, "latency", nil)
+	h.clock.Add(time.Minute)
+	firing := ingestAlert(t, h, "active", alerting.EventFiring, subject, "errors", nil)
+	if firing.WorkID == "" {
+		t.Fatal(firing)
+	}
+	read, err := h.store.GetEvent(h.ctx, "t1", orphan.InboxID)
+	if err != nil || read.WorkID != "" {
+		t.Errorf("lookback linked orphan: %q %v", read.WorkID, err)
+	}
+	other := ingestAlert(t, h, "unrelated", alerting.EventResolved, subject, "latency", nil)
+	if other.WorkID != "" || other.State != eventing.StateIgnored {
+		t.Errorf("unmatched resolution: %q %s", other.WorkID, other.State)
+	}
+	late, _, err := h.ing.Ingest(h.ctx, eventing.Envelope{ID: cpkit.NewID(), TenantID: "t1", Source: "alertmanager", Type: alerting.EventResolved, SubjectRef: subject, DedupKey: "active", OccurredAt: h.clock.Now().Add(-time.Minute), Labels: map[string]string{"alertname": "HighLatency", "symptom": "errors", "impact_scope": "paid-search"}})
+	if err != nil || late.WorkID != "" || late.State != eventing.StateIgnored {
+		t.Errorf("late resolution: %q %s %v", late.WorkID, late.State, err)
+	}
+	h.clock.Add(time.Minute)
+	matched := ingestAlert(t, h, "active", alerting.EventResolved, subject, "errors", nil)
+	if matched.WorkID != firing.WorkID || matched.Decision != cpsql.CorrAttached {
+		t.Errorf("matched resolution: %q %s", matched.WorkID, matched.Decision)
+	}
+}
