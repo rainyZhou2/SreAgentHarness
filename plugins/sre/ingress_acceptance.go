@@ -9,6 +9,8 @@ import (
 	"go-sre-harness/internal/outcome"
 )
 
+const ingressFreshness = time.Minute
+
 // Ingress acceptance modes.
 const (
 	IngressModeShadow  = "shadow"
@@ -184,7 +186,8 @@ func (ing *IngressConfig) ratioExpr(sel string, minRPS float64) string {
 		// omits the sample and Outcome marks the window INCONCLUSIVE.
 		eff = fmt.Sprintf("(%s >= %g)", eff, minRPS)
 	}
-	return fmt.Sprintf("clamp_max(%s / %s, 1)", ing.satisfiedExpr(sel), eff)
+	// Mismatched counters must not turn into a perfect recovery sample.
+	return fmt.Sprintf("((%s / %s) >= 0) <= 1", ing.satisfiedExpr(sel), eff)
 }
 
 // exprIngress resolves ingress_* queries on the "inference" metric source.
@@ -259,7 +262,7 @@ func IngressRecoveryGoal(s InferenceService) (outcome.Spec, error) {
 		})
 	}
 	for j := range spec.AllOf {
-		spec.AllOf[j].Freshness = cpkit.Duration(time.Minute)
+		spec.AllOf[j].Freshness = cpkit.Duration(ingressFreshness)
 	}
 	return spec, nil
 }

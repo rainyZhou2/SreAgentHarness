@@ -205,3 +205,37 @@ func TestIngressShadowAndEnforceEventGoalBinding(t *testing.T) {
 	}
 	_ = http.StatusOK
 }
+
+func TestIncidentCompoundGatewayAndBackendFailure(t *testing.T) {
+	s := ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", Selector: `region="west"`})
+	spec, err := IngressRecoveryGoal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	samples := recoverySamples{"ttft_p95": 1.2, "tpot_p95": 0.04, "queue_depth": 12, "ingress_effective_rps": 4, "ingress_satisfied_ratio": 0.995, "ingress_stratum_ratio:west": 0.35}
+	ev := outcome.Evaluator{Metrics: outcome.MetricSourceMap{"inference": samples}}
+	evaluate := func() outcome.Evaluation { return ev.Evaluate(ctx, spec, outcome.Input{Now: time.Now().UTC()}) }
+	got := evaluate()
+	if got.RawVerdict != outcome.NotSatisfied || !strings.Contains(strings.Join(got.Reasons, " "), "stratum_west") || !strings.Contains(strings.Join(got.Reasons, " "), "ttft") {
+		t.Fatalf("compound failure missing from evidence: %v", got.Reasons)
+	}
+	samples["ttft_p95"], samples["queue_depth"] = 0.2, 1
+	if evaluate().RawVerdict != outcome.NotSatisfied {
+		t.Fatal("backend recovery hid regional failure")
+	}
+	samples["ingress_stratum_ratio:west"] = 1
+	samples["ingress_effective_rps"] = 0
+	if evaluate().RawVerdict == outcome.Satisfied {
+		t.Fatal("zero demand accepted")
+	}
+	if err := s.validateIngress(); err != nil {
+		t.Fatal(err)
+	}
+	expr := s.Ingress.ratioExpr(s.Ingress.Selector, s.Ingress.MinEffectiveRPS)
+	if strings.Contains(expr, "clamp_max") || !strings.Contains(expr, "<= 1") {
+		t.Fatal("inconsistent denominator can become a perfect score", expr)
+	}
+}

@@ -5,27 +5,52 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/api"
+	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/capability"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/localstore"
 	"go-sre-harness/internal/orchestration"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
+	"go-sre-harness/internal/workapi"
 	"go-sre-harness/internal/workbench"
 	"go-sre-harness/internal/workengine"
 	"go-sre-harness/internal/world"
 )
 
 func TestInferenceBreachPinsMachineGoal(t *testing.T) {
+	runInferenceBreach(t, "")
+}
+
+func TestIncidentSignedGatewayAndReadback(t *testing.T) {
+	runInferenceBreach(t, "healthy")
+}
+
+func TestIncidentSignedDriftAfterApproval(t *testing.T) {
+	for _, change := range []string{"generation", "controller", "gateway"} {
+		t.Run(change, func(t *testing.T) { runInferenceBreach(t, change) })
+	}
+}
+
+func runInferenceBreach(t *testing.T, scenario string) {
+	t.Helper()
+	ingress := scenario != ""
 	tpl := InferenceLatencyTemplate()
 	for _, name := range []string{"serving.scale_prefill", "serving.scale_decode"} {
 		if !slices.Contains(tpl.Stages[1].Action.Allowed, name) {
@@ -46,14 +71,32 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	dryRun := false
 	fk := &fakeKube{gpus: 1, pendingRollout: true, gen: 7, image: "checkout:v2", anno: map[string]string{revisionAnno: "2", replicaOwner: "sre-harness"}}
 	ksrv := serve(t, fk.handler)
+	var gatewayReads atomic.Int32
+	var unavailable atomic.Bool
 	prom := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		v := "6"
+		if expr := r.URL.Query().Get("query"); strings.Contains(expr, "gateway_") {
+			gatewayReads.Add(1)
+			if unavailable.Load() && strings.Contains(expr, "west") {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if strings.Contains(expr, "satisfied") {
+				v = "0.8"
+			}
+			if strings.Contains(expr, "timestamp(") {
+				v = strconv.FormatInt(time.Now().Unix(), 10)
+			}
+		}
 		if r.URL.Query().Get("query") == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))" {
 			v = strconv.FormatInt(time.Now().Unix(), 10)
 		}
 		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{vec(v, map[string]string{})}}})
 	})
 	svc := InferenceService{Ref: "service://prod/model", Engine: "vllm", Selector: `namespace="prod"`, TTFTSLO: 0.5, TPOTSLO: 0.05, GPUsPerReplica: 1, Cost: &CostModel{GPUHourUSD: 4, MaxHourlyUSD: 64}, Prefill: &ServingPool{Ref: "deployment://prod/checkout", Selector: `role="prefill"`, MaxReplicas: 8}}
+	if ingress {
+		svc.Ingress = ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", Selector: `region="west"`}).Ingress
+	}
 	set, err := Build(Config{Tenant: "acme", Kubernetes: &KubernetesConfig{HTTPConfig: capability.HTTPConfig{URL: ksrv.URL}, DryRun: &dryRun, Namespaces: []string{"prod"}}, AIInfra: &AIInfraConfig{Prometheus: capability.HTTPConfig{URL: prom.URL}, Inference: []InferenceService{svc}}}, capability.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -63,12 +106,22 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 		Flags: workengine.Flags{Engine: true, Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true,
 			ActionAllowlist: []string{"serving.scale_prefill"}, ActionScope: []string{svc.Prefill.Ref}},
 	}
+	if ingress {
+		options.Config.IncidentPolicies = []duty.Policy{{Tenant: "acme", Subject: svc.Ref, EscalateTo: "oncall", Levels: []duty.Level{{Name: "normal"}}, AckSeconds: 60, HandoffSeconds: 300, UpdateSeconds: 600, SymptomSource: "inference", SymptomType: "inference.ttft_breach"}}
+		options.Config.EventSources = map[string]eventing.SourcePolicy{"inference": {SecretEnv: "TEST_INGRESS_SIGNING", RequireSigned: true}}
+		t.Setenv("TEST_INGRESS_SIGNING", cpkit.NewID())
+	}
 	engine, err := workengine.New(options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ev := eventing.Envelope{ID: "breach", TenantID: "acme", Source: "inference", Type: "inference.ttft_breach", SubjectRef: svc.Ref, DedupKey: "one", OccurredAt: time.Now().UTC(), Labels: map[string]string{"slo": "999", "target": "deployment://prod/other"}}
-	rec, _, err := engine.Ingestor.Ingest(ctx, ev)
+	var rec eventing.Record
+	if ingress {
+		rec = ingestSignedBreach(t, engine.API, s, ev)
+	} else {
+		rec, _, err = engine.Ingestor.Ingest(ctx, ev)
+	}
 	if err != nil || rec.WorkID == "" {
 		t.Fatalf("ingest %v %+v", err, rec)
 	}
@@ -79,7 +132,19 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	if w.Goal.Success == nil || !w.Template.RequireMachineSuccess {
 		t.Fatalf("missing recovery goal: %+v", w.Goal)
 	}
+	if ingress {
+		state, err := s.IncidentDuty(ctx, "acme", w.ID)
+		if err != nil || state == nil || state.FirstSymptomAt == nil || !state.FirstSymptomAt.Equal(ev.OccurredAt) || state.DetectedAt == nil {
+			t.Fatal(state, err)
+		}
+	}
 	want := map[string]float64{"ttft_p95": 0.5, "tpot_p95": 0.05, "hourly_cost_usd": 64, "ttft_request_rate": 0}
+	if ingress {
+		delete(want, "ttft_request_rate")
+		want["ingress_effective_rps"] = 1
+		want["ingress_satisfied_ratio"] = 0.99
+		want["ingress_stratum_ratio:west"] = 0.99
+	}
 	for _, obj := range w.Goal.Success.AllOf {
 		if obj.TargetRef != svc.Ref || obj.Optional {
 			t.Errorf("unexpected objective %+v", obj)
@@ -98,7 +163,11 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	if !slices.Equal(a.Allowed, []string{"serving.scale_prefill"}) || a.TargetByAction["serving.scale_prefill"].Target != svc.Prefill.Ref {
 		t.Fatalf("unrestricted actions: %+v", a)
 	}
-	checkRecoveryReplay(t, w, svc.Ref)
+	if !ingress {
+		checkRecoveryReplay(t, w, svc.Ref)
+	} else if !slices.ContainsFunc(w.Goal.Success.AllOf, func(o outcome.Objective) bool { return o.ID == "stratum_west" }) {
+		t.Fatal("unbound gateway stratum")
+	}
 	env := plugin.WorkEnv{
 		UpsertEntity: func(ctx context.Context, e world.Entity) error {
 			_, err := s.UpsertEntity(ctx, e, time.Now())
@@ -140,6 +209,19 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	if _, err := resumed.Actions.Decide(ctx, "acme", got.ID, "approver", "approve", got.IntentHash, "", w.OwnerActor); err != nil {
 		t.Fatal(err)
 	}
+	preflightReads := gatewayReads.Load()
+	switch scenario {
+	case "controller":
+		fk.mu.Lock()
+		fk.anno[replicaOwner] = "other"
+		fk.mu.Unlock()
+	case "generation":
+		fk.mu.Lock()
+		fk.gen++
+		fk.mu.Unlock()
+	case "gateway":
+		unavailable.Store(true)
+	}
 	if err := s.WakeWork(ctx, "acme", w.ID, "approval", "user", "approver", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +237,15 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	fk.mu.Lock()
 	patches, replicas := len(fk.patches), fk.replicas
 	fk.mu.Unlock()
+	if ingress && scenario != "healthy" {
+		if patches != 0 || updated.State != action.StateRejected && updated.State != action.StateFailed {
+			t.Fatalf("drift after approval: state=%s, patches=%d", updated.State, patches)
+		}
+		if holds, err := s.ActiveReservations(ctx, "acme", 20); err != nil || len(holds) != 0 {
+			t.Fatal(holds, err)
+		}
+		return
+	}
 	if patches != 1 || replicas != 4 || updated.State != action.StateVerifying {
 		t.Fatalf("after handoff: writes=%d replicas=%d state=%s reason=%s err=%s", patches, replicas, updated.State, updated.Reason, updated.LastError)
 	}
@@ -173,6 +264,9 @@ func TestInferenceBreachPinsMachineGoal(t *testing.T) {
 	verified, err := resumed.Actions.VerifyEffect(ctx, "acme", got.ID, time.Now().Add(time.Minute))
 	if err != nil || verified.State != action.StateVerified {
 		t.Fatalf("ready after handoff: %s %v", verified.State, err)
+	}
+	if ingress && (preflightReads == 0 || gatewayReads.Load() <= preflightReads) {
+		t.Fatalf("gateway evidence was not rechecked at preflight and dispatch: %d", gatewayReads.Load())
 	}
 	if holds, err = s.ActiveReservations(ctx, "acme", 20); err != nil || len(holds) != 0 {
 		t.Fatalf("holds after convergence: %+v %v", holds, err)
@@ -223,4 +317,41 @@ func checkRecoveryReplay(t *testing.T, w work.Work, service string) {
 			t.Fatal("recovered with no traffic")
 		}
 	}
+}
+
+func ingestSignedBreach(t *testing.T, api *workapi.API, s *cpsql.Store, ev eventing.Envelope) eventing.Record {
+	t.Helper()
+	mux := http.NewServeMux()
+	api.Register(mux)
+	data, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first string
+	for _, want := range []int{403, 202, 200} {
+		req := httptest.NewRequest("POST", "/api/events", bytes.NewReader(data))
+		if want != 403 {
+			req.Header.Set(eventing.SignatureHeader, eventing.Sign([]byte(os.Getenv("TEST_INGRESS_SIGNING")), data))
+		}
+		principal := auth.Principal{Tenant: ev.TenantID, Subject: "ingress", Roles: []auth.Role{auth.Service}, Scope: &auth.Scope{Resources: []string{ev.SubjectRef}}}
+		out := httptest.NewRecorder()
+		mux.ServeHTTP(out, req.WithContext(auth.WithPrincipal(req.Context(), principal)))
+		if out.Code != want {
+			t.Fatalf("ingest %d %s", out.Code, out.Body.String())
+		}
+		if want != 403 {
+			var item struct {
+				ID string `json:"inbox_id"`
+			}
+			if err := json.Unmarshal(out.Body.Bytes(), &item); err != nil || item.ID == "" || first != "" && first != item.ID {
+				t.Fatal("duplicate created a second inbox item", err)
+			}
+			first = item.ID
+		}
+	}
+	rec, err := s.GetEvent(t.Context(), ev.TenantID, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
 }

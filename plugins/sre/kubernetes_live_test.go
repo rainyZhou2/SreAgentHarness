@@ -352,23 +352,15 @@ func recoverLiveKubeEffect(t *testing.T, ctx context.Context, ex action.Executor
 			t.Fatal(err)
 		}
 	}
-	var tmpl work.Template
-	for _, candidate := range work.Builtin() {
-		if candidate.ID == "incident" {
-			tmpl = candidate
-			break
-		}
-	}
-	w, _, err := db.CreateWork(ctx, work.NewWork{TenantID: tenant, Title: "Recover interrupted deployment rollback",
-		Kind: work.KindIncident, Template: tmpl, Goal: work.GoalSpec{Intent: "Roll back the deployment"},
-		IdempotencyKey: cpkit.NewID(), Now: now})
-	if err != nil {
-		t.Fatal(err)
-	}
+	w := signedDeploymentIncident(t, db, tenant, p.TargetRef)
 	active := work.StatusActive
 	if _, err := db.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: w.ID, Status: &active,
 		ActorType: "system", ActorID: "review", Now: now}); err != nil {
 		t.Fatal(err)
+	}
+	gateway := os.Getenv("HARNESS_INCIDENT_GATEWAY")
+	if gateway != "" {
+		requireGateway(t, ctx, gateway)
 	}
 	rt := runtime(db)
 	rec, err := rt.Propose(ctx, action.ProposeRequest{TenantID: tenant, WorkID: w.ID, Generation: w.Generation,
@@ -379,6 +371,9 @@ func recoverLiveKubeEffect(t *testing.T, ctx context.Context, ex action.Executor
 	if approved, err := rt.Decide(ctx, tenant, rec.ID, "reviewer", "approve", rec.IntentHash, "", "requester"); err != nil ||
 		approved.State != action.StateReady {
 		t.Fatalf("approve: state=%s err=%v", approved.State, err)
+	}
+	if gateway != "" {
+		requireGateway(t, ctx, gateway)
 	}
 	if lost, err := rt.Execute(ctx, tenant, rec.ID); err != nil || lost.State != action.StateEffectUnknown {
 		t.Fatalf("reply loss: state=%s err=%v", lost.State, err)
@@ -395,5 +390,17 @@ func recoverLiveKubeEffect(t *testing.T, ctx context.Context, ex action.Executor
 	if got, err := rt.VerifyEffect(ctx, tenant, rec.ID, now.Add(time.Minute)); err != nil || got.State != action.StateVerifying {
 		t.Fatalf("deployment has not converged: state=%s err=%v", got.State, err)
 	}
+	if gateway != "" {
+		requireGateway(t, ctx, gateway)
+		t.Log("incident gateway and deployment readback completed")
+	}
 	return rec.Plan
+}
+
+func TestIncidentGatewayProbe(t *testing.T) {
+	path := os.Getenv("HARNESS_INCIDENT_GATEWAY")
+	if path == "" {
+		t.Skip("requires an explicit gateway configuration")
+	}
+	requireGateway(t, t.Context(), path)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +114,54 @@ func TestServingScalePinnedPhysicalTarget(t *testing.T) {
 	if pf, _ := a.Preflight(context.Background(), p); !pf.Allowed || pf.TargetVersion != "7" {
 		t.Errorf("physical target: %+v", pf)
 	}
+	service.Selector = `namespace="prod"`
+	service.Ingress = ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", Selector: `region="west"`}).Ingress
+	if err := service.validateIngress(); err != nil {
+		t.Fatal(err)
+	}
+	i.byRef[service.Ref] = service
+	for _, failure := range []string{"zero", "missing-region", "no-rollback", "stale"} {
+		service.Prefill.MinReplicas = 1
+		if failure == "no-rollback" {
+			service.Prefill.MinReplicas = 4
+		}
+		metrics, err := capability.NewClient(capability.HTTPConfig{URL: "http://prom.test", HTTP: &http.Client{Transport: kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+			query := r.URL.Query().Get("query")
+			value := "6"
+			if strings.Contains(query, "satisfied") {
+				value = "0.95"
+			}
+			if strings.Contains(query, "timestamp(") {
+				value = strconv.FormatInt(time.Now().Unix(), 10)
+			}
+			if failure == "zero" && strings.Contains(query, "gateway_requests_total") {
+				value = "0"
+			}
+			if failure == "stale" && strings.Contains(query, "gateway_") && strings.Contains(query, "timestamp(") {
+				value = "1"
+			}
+			if failure == "missing-region" && strings.Contains(query, "west") {
+				return kubeResponse(200, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			}
+			return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%s"]}]}}`, value))
+		})}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		i.p = promAPI{metrics}
+		if pf, err := a.Preflight(ctx, p); err != nil || pf.Allowed {
+			t.Errorf("%s approval: %+v %v", failure, pf, err)
+		}
+		if _, err := a.Execute(ctx, p, "after-approval"); !errors.Is(err, action.ErrNotApplied) || writes != 0 {
+			t.Fatalf("%s after approval: %v, writes %d", failure, err, writes)
+		}
+		if failure == "no-rollback" {
+			if err := i.p.checkIngress(ctx, service.Ingress, true); !errors.Is(err, action.ErrNotApplied) {
+				t.Fatal("scale-in allowed despite regional degradation", err)
+			}
+		}
+	}
+	service.Prefill.MinReplicas = 1
 	for _, change := range []func(*action.Plan){func(p *action.Plan) { p.TargetVersion = "6" }, func(p *action.Plan) { p.TargetUID = "old" }, func(p *action.Plan) { p.TargetRef = service.Ref }} {
 		stale := p
 		change(&stale)

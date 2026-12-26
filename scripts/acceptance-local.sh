@@ -53,3 +53,6 @@ scripts/kubernetes-acceptance.sh --context acceptance --namespace "$ns" | tee "$
 for suite in AcceptanceScope Deployment ScaleCompensation; do
   grep -q "^--- PASS: TestKubernetes${suite}AgainstAPIServer " "$scratch/kubernetes.log"
 done
+if [[ -n ${HARNESS_INCIDENT_GATEWAY:-} ]]; then
+  grep -q 'incident gateway and deployment readback completed' "$scratch/kubernetes.log"
+fi

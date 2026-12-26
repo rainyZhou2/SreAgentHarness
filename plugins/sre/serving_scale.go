@@ -23,7 +23,7 @@ type servingScale struct {
 }
 
 func (a *servingScale) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "4" + a.configHash, ResourceKinds: []string{"deployment"},
+	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "5" + a.configHash, ResourceKinds: []string{"deployment"},
 		Risk:        domain.RiskR2,
 		Description: "Set the replicas of the " + a.pool + " pool of a prefill/decode-separated inference service, within its capacity and cost guards.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"replicas":{"type":"integer","minimum":1}},` +
@@ -100,6 +100,12 @@ func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, erro
 	}
 	if step := sp.to - sp.cur; step > sp.pool.MaxStep || -step > sp.pool.MaxStep {
 		return sp, capability.NotApplied("scaling %d -> %d exceeds %d replicas per action", sp.cur, sp.to, sp.pool.MaxStep)
+	}
+	if p.CompensatesID == "" && (sp.cur < max(1, sp.pool.MinReplicas) || sp.cur > sp.pool.MaxReplicas) {
+		return sp, capability.NotApplied("current replica count is outside the permitted rollback range")
+	}
+	if err := a.i.p.checkIngress(ctx, sp.svc.Ingress, sp.to < sp.cur); err != nil {
+		return sp, err
 	}
 	if sp.to > sp.cur {
 		sp.resources, err = a.scaleOutBudget(ctx, sp)
