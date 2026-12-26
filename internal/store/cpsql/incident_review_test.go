@@ -200,3 +200,33 @@ func TestIncidentCommandCommitsOneReceipt(t *testing.T) {
 		}
 	})
 }
+
+func TestIncidentReviewRechecksExpiryUnderLock(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		w := mustCreate(t, s, tenant())
+		until := t0.Add(time.Hour)
+		ev, _, err := s.AddEvidence(ctx, evidence.Record{TenantID: w.TenantID, WorkID: w.ID, SourceType: evidence.SourceHuman, SourceRef: "review://2", Quality: evidence.QualityValid, CapturedAt: t0, ExpiresAt: &until})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, status := range []work.Status{work.StatusActive, work.StatusFailed} {
+			w, err = s.ApplyWork(ctx, work.Mutation{TenantID: w.TenantID, WorkID: w.ID, Status: &status, ActorType: "system", ActorID: "test", Now: t0})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		sample, err := (experience.Source{Ledger: s}).Read(ctx, w, t0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := experience.Assessment{Fingerprint: sample.Fingerprint, Review: experience.Review{Evidence: ev.ID, Truth: evidence.HypothesisKey("cause")}}
+		if err := sample.ValidateReview(req.Review); err != nil {
+			t.Fatal(err)
+		}
+		s.Clock = func() time.Time { return until }
+		if _, err := s.ReviewIncident(ctx, w, "alice", req); !errors.Is(err, work.ErrInvalid) {
+			t.Fatalf("expired proof %v", err)
+		}
+	})
+}

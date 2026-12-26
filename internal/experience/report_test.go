@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/incident"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
@@ -189,5 +191,56 @@ func TestReopenRetainsPriorRisksWithoutReusingOldHypotheses(t *testing.T) {
 }
 
 func (recoveryHistory) IncidentDuty(context.Context, string, string) (*duty.State, error) {
+	return nil, nil
+}
+
+func TestInvestigationMetricsSeparatePublicationFromAcceptance(t *testing.T) {
+	samples := []Sample{
+		{WorkID: "a", Status: work.StatusFailed, Postmortem: &incident.PostmortemView{Status: incident.PostmortemPublished}, Remediation: &incident.Remediation{Total: 2, Accepted: 1, Overdue: 1}, Prediction: "wrong", Review: &Review{Truth: "different"}},
+		{WorkID: "b", Status: work.StatusSucceeded, Remediation: &incident.Remediation{Total: 1, Accepted: 1}, Prediction: "match", Review: &Review{Truth: "match"}},
+		{WorkID: "c", Status: work.StatusSucceeded, ReviewStale: true, Review: &Review{Truth: "invalid"}},
+		{WorkID: "d", Status: work.StatusSucceeded, Incomplete: true},
+		{WorkID: "e", Status: work.StatusCancelled},
+	}
+	r := Summarize(samples)
+	if r.RCA.Samples != 2 || *r.RCA.Value != 0.5 || r.RCACoverage.Samples != 3 || *r.RCACoverage.Value != 2.0/3 || *r.ReviewCoverage.Value != 2.0/3 || *r.Inconclusive.Value != 1.0/3 || len(r.Overturned) != 1 || r.Overturned[0].WorkID != "a" || *r.OverturnRate.Value != 0.5 {
+		t.Fatalf("rca: %+v", r)
+	}
+	if r.Published.Samples != 3 || *r.Published.Value != 1.0/3 || r.Completed.Samples != 2 || *r.Completed.Value != 0.5 || r.Improvements.Total != 3 || r.Improvements.Accepted != 2 || r.Improvements.Overdue != 1 {
+		t.Fatalf("follow ups: %+v", r)
+	}
+}
+func TestIndependentReviewRejectsCopiedAndExpiredEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	scope := evidence.DecisionScope{TenantID: "t", WorkID: "root", Generation: 1}
+	proof := evidence.Record{ID: cpkit.NewID(), TenantID: "t", WorkID: "root", SourceType: evidence.SourceHuman, SourceRef: "review://case", Quality: evidence.QualityValid, CapturedAt: now.Add(-time.Hour), ContentHash: "new", IndependenceGroup: "separate"}
+	for _, tc := range []string{"valid", "group", "hash", "source", "run", "inference", "expired", "future"} {
+		ev := proof
+		switch tc {
+		case "group":
+			ev.IndependenceGroup = "same"
+		case "hash":
+			ev.ContentHash = "same"
+		case "source":
+			ev.SourceRef = "obs://used"
+		case "run":
+			ev.RunID = "model"
+		case "inference":
+			ev.Kind = evidence.KindInference
+		case "expired":
+			ev.ExpiresAt = &now
+		case "future":
+			ev.CapturedAt = now.Add(time.Second)
+		}
+		d := Detail{Sample: Sample{Status: work.StatusFailed}, at: now, references: evidence.NewReferenceResolver(scope, []evidence.Record{ev})}
+		d.rememberEvidence(evidence.Record{IndependenceGroup: "same", SourceRef: "obs://used", ContentHash: "same"})
+		err := d.ValidateReview(Review{Evidence: ev.ID, Truth: evidence.HypothesisKey("new")})
+		if (err == nil) != (tc == "valid") {
+			t.Fatalf("%s: %v", tc, err)
+		}
+	}
+}
+
+func (recoveryHistory) PostmortemsFor(context.Context, string, string) ([]work.Work, error) {
 	return nil, nil
 }

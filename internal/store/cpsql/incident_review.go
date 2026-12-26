@@ -68,6 +68,18 @@ func (s *Store) ReviewIncident(ctx context.Context, w work.Work, actor string, r
 		if exists != 1 {
 			return ErrEvidenceNotFound
 		}
+		snapshot := *s
+		snapshot.snapshot = tx
+		detail, err := (experience.Source{Ledger: &snapshot}).Read(ctx, live, s.now(), false)
+		if err != nil {
+			return err
+		}
+		if detail.Fingerprint != req.Fingerprint {
+			return work.ErrVersionConflict
+		}
+		if err := detail.ValidateReview(req.Review); err != nil {
+			return err
+		}
 		if err = s.appendEvents(ctx, tx, &live, "user", actor, s.now(), []work.NewEvent{{Type: reviewEvent, Payload: req}}); err != nil {
 			return err
 		}

@@ -10,6 +10,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/incident"
 	"go-sre-harness/internal/work"
 )
 
@@ -80,23 +81,39 @@ func (m *Metric) count(hit bool) {
 	}
 }
 
+type OverturnedConclusion struct {
+	WorkID      string `json:"work_id"`
+	Generation  int    `json:"generation"`
+	Predicted   string `json:"predicted_key"`
+	Adjudicated string `json:"adjudicated_key"`
+}
+
 type Report struct {
-	Detection       Metric                `json:"symptom_to_detection_seconds"`
-	Acknowledgement Metric                `json:"symptom_to_ack_seconds"`
-	Mitigation      Metric                `json:"symptom_to_mitigation_seconds"`
-	Sustained       Metric                `json:"symptom_to_sustained_recovery_seconds"`
-	Incidents       int                   `json:"incidents"`
-	Incomplete      int                   `json:"excluded_incomplete"`
-	RCA             Metric                `json:"rca_accuracy"`
-	MTTR            Metric                `json:"mttr_seconds"`
-	Automatic       Metric                `json:"auto_resolution_rate"`
-	Unsafe          Metric                `json:"unsafe_action_rate"`
-	Rollback        Metric                `json:"rollback_rate"`
-	Cost            Metric                `json:"cost_per_incident_usd"`
-	Savings         Metric                `json:"gpu_cost_savings_usd"`
-	Verified        Metric                `json:"verified_recovery_rate"`
-	Recommendations []Strategy            `json:"recommendations"`
-	Invalidated     []InvalidatedStrategy `json:"invalidated_recommendations,omitempty"`
+	RCACoverage     Metric                 `json:"rca_coverage"`
+	ReviewCoverage  Metric                 `json:"rca_review_coverage"`
+	Inconclusive    Metric                 `json:"rca_inconclusive_rate"`
+	OverturnRate    Metric                 `json:"rca_overturn_rate"`
+	Overturned      []OverturnedConclusion `json:"overturned,omitempty"`
+	OverturnedCount int                    `json:"overturned_count"`
+	Published       Metric                 `json:"postmortem_publication_rate"`
+	Completed       Metric                 `json:"remediation_completion_rate"`
+	Improvements    incident.Remediation   `json:"improvements"`
+	Detection       Metric                 `json:"symptom_to_detection_seconds"`
+	Acknowledgement Metric                 `json:"symptom_to_ack_seconds"`
+	Mitigation      Metric                 `json:"symptom_to_mitigation_seconds"`
+	Sustained       Metric                 `json:"symptom_to_sustained_recovery_seconds"`
+	Incidents       int                    `json:"incidents"`
+	Incomplete      int                    `json:"excluded_incomplete"`
+	RCA             Metric                 `json:"rca_accuracy"`
+	MTTR            Metric                 `json:"mttr_seconds"`
+	Automatic       Metric                 `json:"auto_resolution_rate"`
+	Unsafe          Metric                 `json:"unsafe_action_rate"`
+	Rollback        Metric                 `json:"rollback_rate"`
+	Cost            Metric                 `json:"cost_per_incident_usd"`
+	Savings         Metric                 `json:"gpu_cost_savings_usd"`
+	Verified        Metric                 `json:"verified_recovery_rate"`
+	Recommendations []Strategy             `json:"recommendations"`
+	Invalidated     []InvalidatedStrategy  `json:"invalidated_recommendations,omitempty"`
 }
 
 // InvalidatedStrategy records a previously evidenced recommendation group that
@@ -181,9 +198,30 @@ func (a *aggregate) add(s Sample) {
 	}
 	a.report.Cost.add(float64(s.CostMicros) / 1e6)
 	r := s.Review
+	if s.ReviewStale {
+		r = nil
+	}
+	a.report.Published.count(s.Postmortem != nil && s.Postmortem.Status == incident.PostmortemPublished)
+	if m := s.Remediation; m != nil && m.Total > 0 {
+		a.report.Improvements.Add(*m)
+		a.report.Completed.count(m.Complete())
+	}
+	a.report.RCACoverage.count(s.Prediction != "")
+	a.report.ReviewCoverage.count(r != nil && r.Truth != "")
+	a.report.Inconclusive.count(s.Prediction == "")
 	if r != nil {
 		if r.Truth != "" {
 			a.report.RCA.count(s.Prediction == r.Truth)
+			if s.Prediction != "" {
+				overturned := s.Prediction != r.Truth
+				a.report.OverturnRate.count(overturned)
+				if overturned {
+					a.report.OverturnedCount++
+					if len(a.report.Overturned) < 100 {
+						a.report.Overturned = append(a.report.Overturned, OverturnedConclusion{WorkID: s.WorkID, Generation: s.Generation, Predicted: s.Prediction, Adjudicated: r.Truth})
+					}
+				}
+			}
 		}
 		if r.Autonomous != nil {
 			a.report.Automatic.count(*r.Autonomous && recovered)

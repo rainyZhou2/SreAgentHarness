@@ -19,6 +19,7 @@ import (
 )
 
 type Ledger interface {
+	PostmortemsFor(context.Context, string, string) ([]work.Work, error)
 	IncidentDuty(context.Context, string, string) (*duty.State, error)
 	workeval.Ledger
 	WorkGraph(context.Context, string, string) (work.Graph, error)
@@ -61,9 +62,11 @@ type Measurement struct {
 	Value      float64    `json:"value"`
 }
 type Sample struct {
-	SymptomSeconds   *duty.Timing `json:"symptom_seconds,omitempty"`
-	GoalHash         string       `json:"goal_hash,omitempty"`
-	TemplateHash     string       `json:"template_hash"`
+	Postmortem       *incident.PostmortemView `json:"postmortem,omitempty"`
+	Remediation      *incident.Remediation    `json:"remediation,omitempty"`
+	SymptomSeconds   *duty.Timing             `json:"symptom_seconds,omitempty"`
+	GoalHash         string                   `json:"goal_hash,omitempty"`
+	TemplateHash     string                   `json:"template_hash"`
 	lastSeq          int64
 	EvidenceSnapshot string        `json:"evidence_snapshot"`
 	Scope            []string      `json:"resource_scope"`
@@ -100,6 +103,8 @@ type Source struct {
 	Observations func(context.Context, string, string) ([]Observation, bool, error)
 }
 type Detail struct {
+	at   time.Time
+	used map[string]bool
 	Sample
 	references          *evidence.ReferenceResolver
 	Effects             []Effect      `json:"effects,omitempty"`
@@ -121,6 +126,7 @@ func recovery(w work.Work, current []outcome.Evaluation) *float64 {
 
 func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details bool) (Detail, error) {
 	var d Detail
+	d.at = at
 	if (w.Kind != work.KindIncident && w.Kind != work.KindAIInfra) || w.ParentID != "" {
 		return d, fmt.Errorf("%w: expected root incident", work.ErrInvalid)
 	}
@@ -206,9 +212,18 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 			}
 		}
 	}
+	rcaWorks := map[string]bool{w.ID: true}
+	for _, child := range incident.CurrentChildren(w, parts) {
+		if child.Goal.Labels["child_key"] == "rca" {
+			rcaWorks[child.ID] = true
+		}
+	}
 	confirmed := map[string]bool{}
 	contested := false
 	for _, h := range d.Hypotheses {
+		if !rcaWorks[h.WorkID] {
+			continue
+		}
 		if h.Verdict == evidence.DecisionConfirmed {
 			confirmed[h.Key] = true
 		}
@@ -229,6 +244,24 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 	if err != nil {
 		return d, err
 	}
+	// Later progress must not change the independent diagnosis fingerprint.
+	related, err := src.Ledger.PostmortemsFor(ctx, w.TenantID, w.ID)
+	if err != nil {
+		return d, err
+	}
+	pm, remediation, err := incident.Progress(w, related, at)
+	if err != nil {
+		return d, err
+	}
+	d.Postmortem, d.Remediation = &pm, &remediation
+	for _, item := range related {
+		if item.TenantID != w.TenantID || item.Goal.Labels["source_work"] != w.ID {
+			return d, work.ErrInvalid
+		}
+		d.Scope = append(d.Scope, item.Goal.SubjectRefs...)
+	}
+	slices.Sort(d.Scope)
+	d.Scope = slices.Compact(d.Scope)
 	review, err := src.Ledger.IncidentReview(ctx, w.TenantID, w.ID)
 	if err != nil {
 		return d, err
@@ -375,19 +408,33 @@ func (src Source) collect(ctx context.Context, d *Detail, w work.Work, at time.T
 	if len(ledger) >= evidence.MaxDecisionEvidence {
 		d.Incomplete = true
 	}
+	scope := evidence.DecisionScope{TenantID: t, WorkID: id, Generation: w.Generation}
+	resolver := evidence.NewReferenceResolver(scope, ledger)
 	if id == d.WorkID {
 		d.EvidenceSnapshot, err = cpkit.Hash(ledger)
 		if err != nil {
 			return err
 		}
-		d.references = evidence.NewReferenceResolver(evidence.DecisionScope{TenantID: t, WorkID: id, Generation: w.Generation}, ledger)
+		d.references = resolver
 	}
 	for _, h := range hs {
+		for _, refs := range [][]string{h.Supporting, h.Refuting} {
+			for _, ref := range refs {
+				if ev, err := resolver.Resolve(ref, ""); err == nil {
+					d.rememberEvidence(ev)
+				}
+			}
+		}
+		if h.Decision != nil && h.Decision.DecisionScope == scope && h.Decision.Input != nil {
+			for _, ev := range h.Decision.Input.Evidence {
+				d.rememberEvidence(ev)
+			}
+		}
 		if h.Category != evidence.CatRootCause {
 			continue
 		}
 		entry := Hypothesis{WorkID: id, Key: h.Key, Statement: h.Statement, Supporting: h.Supporting, Refuting: h.Refuting}
-		if h.ValidDecisionFor(evidence.DecisionScope{TenantID: t, WorkID: id, Generation: w.Generation}, ledger, at) {
+		if h.ValidDecisionFor(scope, ledger, at) {
 			entry.Verdict = h.Decision.Verdict
 		}
 		d.Hypotheses = append(d.Hypotheses, entry)
@@ -403,10 +450,13 @@ func (d Detail) ValidateReview(r Review) error {
 		return work.ErrInvalid
 	}
 	ev, err := d.references.Resolve("evidence:"+r.Evidence, "")
-	if err != nil || ev.ID != r.Evidence || !ev.Usable() || ev.SourceType == evidence.SourceRun {
+	if err != nil || ev.ID != r.Evidence || !ev.UsableAt(d.at) || ev.SourceType == evidence.SourceRun || ev.RunID != "" || ev.Kind == evidence.KindInference {
 		return work.ErrInvalid
 	}
 	if r.Truth != "" {
+		if d.used["group:"+ev.Group()] || d.used["hash:"+ev.ContentHash] || d.used["source:"+ev.SourceRef] || ev.ArtifactRef != "" && d.used["artifact:"+ev.ArtifactRef] {
+			return work.ErrInvalid
+		}
 		for _, h := range d.Hypotheses {
 			for _, ref := range []string{ev.ID, "evidence:" + ev.ID, ev.SourceRef} {
 				if ref != "" && (slices.Contains(h.Supporting, ref) || slices.Contains(h.Refuting, ref)) {
@@ -416,4 +466,22 @@ func (d Detail) ValidateReview(r Review) error {
 		}
 	}
 	return nil
+}
+
+func (d *Detail) rememberEvidence(ev evidence.Record) {
+	if d.used == nil {
+		d.used = map[string]bool{}
+	}
+	if ev.Group() != "" {
+		d.used["group:"+ev.Group()] = true
+	}
+	if ev.ContentHash != "" {
+		d.used["hash:"+ev.ContentHash] = true
+	}
+	if ev.SourceRef != "" {
+		d.used["source:"+ev.SourceRef] = true
+	}
+	if ev.ArtifactRef != "" {
+		d.used["artifact:"+ev.ArtifactRef] = true
+	}
 }
