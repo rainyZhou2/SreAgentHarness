@@ -149,6 +149,7 @@ func (p *prometheus) RegisterWorld(r capability.WorldRegistry) error {
 
 func (p *prometheus) RegisterTools(r capability.ToolRegistry) error {
 	for _, t := range []tools.Tool{
+		p.ratioTool(),
 		&tools.Func{Desc: tools.Descriptor{Name: "prometheus.query", Version: "1", Risk: domain.RiskR0, Trust: "T3",
 			Source: "native", TargetArg: "query", Description: "Run a read-only PromQL instant query (bounded series).",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)},
@@ -205,8 +206,9 @@ func expand(tpl string, vars map[string]string) (string, error) {
 }
 
 type promMatrix struct {
-	Status string `json:"status"`
-	Data   struct {
+	Warnings []string `json:"warnings"`
+	Status   string   `json:"status"`
+	Data     struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
 			Metric map[string]string `json:"metric"`

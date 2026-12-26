@@ -42,6 +42,7 @@ type KubernetesConfig struct {
 	// change per action (default 2: at most double or halve).
 	MaxReplicas    int     `json:"max_replicas,omitempty"`
 	MaxScaleFactor float64 `json:"max_scale_factor,omitempty"`
+	LogSummary     bool    `json:"log_summary,omitempty"`
 	// MaxPods bounds the pods collected per namespace (default 2000).
 	MaxPods int `json:"max_pods,omitempty"`
 }
@@ -397,6 +398,11 @@ func (c *kubernetes) RegisterEvents(r capability.EventRegistry) error {
 }
 
 func (c *kubernetes) RegisterTools(r capability.ToolRegistry) error {
+	if c.cfg.LogSummary {
+		if err := r.AddTool(c.logTool()); err != nil {
+			return err
+		}
+	}
 	for _, t := range []tools.Tool{
 		&tools.Func{Desc: tools.Descriptor{Name: "k8s.describe", Version: "1", Risk: domain.RiskR0, Trust: "T2", Source: "native",
 			TargetArg: "kind,namespace,name", Description: "Summarize a Deployment, Pod or Node. For a Deployment, include_history also looks up the last retained image for the named container (default: first).",
