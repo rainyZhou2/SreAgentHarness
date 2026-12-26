@@ -33,10 +33,12 @@ type DecisionRef struct {
 
 // RCAView aggregates the incident's own adjudications and its direct RCA children.
 type RCAView struct {
-	Status         RCAStatus     `json:"status"`
-	RootCauseKnown bool          `json:"root_cause_known"`
-	Decisions      []DecisionRef `json:"decisions,omitempty"`
-	OpenHypotheses int           `json:"open_hypotheses"`
+	Candidates          []Candidate   `json:"candidates,omitempty"`
+	CandidatesTruncated bool          `json:"candidates_truncated,omitempty"`
+	Status              RCAStatus     `json:"status"`
+	RootCauseKnown      bool          `json:"root_cause_known"`
+	Decisions           []DecisionRef `json:"decisions,omitempty"`
+	OpenHypotheses      int           `json:"open_hypotheses"`
 }
 
 type InvestigationLedger interface {
@@ -90,9 +92,17 @@ func Investigate(ctx context.Context, store InvestigationLedger, root work.Work,
 			return Investigation{}, fmt.Errorf("RCA Work %s evidence: %w", child.ID, err)
 		}
 		scope := evidence.DecisionScope{TenantID: child.TenantID, WorkID: child.ID, Generation: child.Generation}
+		resolver := evidence.NewReferenceResolver(scope, ledger)
 		for _, h := range hypotheses {
 			valid := h.ValidDecisionFor(scope, ledger, now)
 			result.Findings = append(result.Findings, Finding{WorkID: child.ID, Hypothesis: h, Current: valid})
+			if h.Decision == nil || h.Decision.DecisionScope == scope {
+				if len(out.Candidates) < evidence.MaxHypotheses {
+					out.Candidates = append(out.Candidates, describeCandidate(child.ID, h, valid, resolver, now))
+				} else {
+					out.CandidatesTruncated = true
+				}
+			}
 			if h.Category != evidence.CatRootCause {
 				continue
 			}
@@ -106,7 +116,7 @@ func Investigate(ctx context.Context, store InvestigationLedger, root work.Work,
 			out.Decisions = append(out.Decisions, ref)
 			switch h.Decision.Verdict {
 			case evidence.DecisionConfirmed:
-				confirmed[h.Statement] = ref
+				confirmed[h.Key] = ref
 			case evidence.DecisionProbable:
 				probable = true
 				out.OpenHypotheses++

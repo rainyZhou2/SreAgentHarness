@@ -25,12 +25,17 @@ type PendingAction struct {
 }
 
 type FollowUp struct {
-	WorkID  string      `json:"work_id"`
-	Title   string      `json:"title"`
-	Status  work.Status `json:"status"`
-	Owner   string      `json:"owner,omitempty"`
-	Due     *time.Time  `json:"due,omitempty"`
-	Overdue bool        `json:"overdue,omitempty"`
+	Version         int64       `json:"version"`
+	Generation      int         `json:"generation"`
+	HighRisk        bool        `json:"high_risk,omitempty"`
+	NeedsAssignment bool        `json:"needs_assignment,omitempty"`
+	NeedsGoal       bool        `json:"needs_goal,omitempty"`
+	WorkID          string      `json:"work_id"`
+	Title           string      `json:"title"`
+	Status          work.Status `json:"status"`
+	Owner           string      `json:"owner,omitempty"`
+	Due             *time.Time  `json:"due,omitempty"`
+	Overdue         bool        `json:"overdue,omitempty"`
 }
 
 func actionCheck(a action.Record, current bool) string {
@@ -102,18 +107,18 @@ func handoff(root work.Work, view Projection, children []work.Work, actions []ac
 		}
 	}
 	for _, w := range related {
-		if w.TenantID != root.TenantID || w.Goal.Labels["source_work"] != root.ID || w.Goal.Labels["improvement"] != "true" || w.Status == work.StatusSucceeded {
+		if w.TenantID != root.TenantID || w.Goal.Labels["source_work"] != root.ID || !w.IsImprovement() || w.ParentID != "" || accepted(w) {
 			continue
 		}
-		f := FollowUp{WorkID: w.ID, Title: w.Title, Status: w.Status, Owner: strings.TrimSpace(w.Goal.Labels["owner"]), Due: w.Goal.Deadline}
+		f := FollowUp{Version: w.Version, Generation: w.Generation, HighRisk: w.HighRiskImprovement(), NeedsGoal: w.HighRiskImprovement() && !w.MachineSuccess(), NeedsAssignment: w.NeedsAssignment(view.ProjectedAt) || w.Status.Terminal(), WorkID: w.ID, Title: w.Title, Status: w.Status, Owner: strings.TrimSpace(w.Goal.Labels["owner"]), Due: w.Goal.Deadline}
 		if w.Status.Terminal() {
 			checks["REVIEW_FAILED_FOLLOW_UP"] = true
 		} else {
-			f.Overdue = f.Due != nil && !view.ProjectedAt.Before(*f.Due)
+			f.Overdue = w.ImprovementOverdue(view.ProjectedAt)
 			if f.Overdue {
 				checks["OVERDUE_FOLLOW_UP"] = true
 			}
-			if f.Owner == "" || f.Due == nil {
+			if f.NeedsAssignment {
 				checks["ASSIGN_FOLLOW_UP"] = true
 			}
 		}

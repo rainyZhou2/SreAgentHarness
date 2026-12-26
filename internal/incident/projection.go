@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/evidenceplan"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
@@ -18,6 +19,7 @@ import (
 
 // Store is the read-only ledger needed by the projector.
 type Store interface {
+	LatestEvidencePlan(context.Context, string, string) (*evidenceplan.RecordedPlan, error)
 	ListActions(context.Context, string, string) ([]action.Record, error)
 	ListChildActions(context.Context, string, string) ([]action.Record, error)
 	Children(ctx context.Context, tenantID, parentID string) ([]work.Work, error)
@@ -47,6 +49,7 @@ type Projection struct {
 	Generation                  int                     `json:"generation"`
 	Recovery                    RecoveryView            `json:"recovery"`
 	RCA                         RCAView                 `json:"rca"`
+	Remediation                 Remediation             `json:"remediation"`
 	Postmortem                  PostmortemView          `json:"postmortem"`
 	CausedBy                    *CauseView              `json:"caused_by,omitempty"`
 	SecondaryIncidents          []SecondaryIncidentView `json:"secondary_incidents"`
@@ -134,12 +137,15 @@ func (in Snapshot) Project(ctx context.Context, store Store, incident work.Work,
 	if err != nil {
 		return Projection{}, err
 	}
+	if err := investigation.attachPlans(ctx, store, incident, children, now); err != nil {
+		return Projection{}, fmt.Errorf("incident evidence plans: %w", err)
+	}
 	out.RCA = investigation.RCA
 	postmortems, err := store.PostmortemsFor(ctx, incident.TenantID, incident.ID)
 	if err != nil {
 		return Projection{}, fmt.Errorf("incident %s postmortems: %w", incident.ID, err)
 	}
-	out.Postmortem, err = projectPostmortem(incident, postmortems)
+	out.Postmortem, out.Remediation, err = Progress(incident, postmortems, now)
 	if err != nil {
 		return Projection{}, err
 	}

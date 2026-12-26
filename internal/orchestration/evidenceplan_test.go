@@ -10,6 +10,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/evidenceplan"
 	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/projection/workview"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/work"
 )
@@ -183,4 +184,46 @@ func TestEvidencePlanDisabled(t *testing.T) {
 	if g := h.goals(); len(g) != 2 || strings.Contains(g[1], "Evidence plan") || checks.calls != 0 {
 		t.Fatalf("disabled planning: calls=%d goals=%v", checks.calls, g)
 	}
+}
+
+func TestPlannedReadOnlyChecksInIncidentView(t *testing.T) {
+	h := newHarness(t, domain.RiskR1)
+	h.orch.Checks = &fakeChecks{}
+	h.useTemplates(twoRunTemplate(work.Stage{ID: "dig", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Find the root cause"}}))
+	w := h.create("rca", nil)
+	h.settle(w.ID, work.StatusActive)
+	h.runs.finishAll(competing, true)
+	h.tickUntil(2)
+	assertChecks := func(want bool) {
+		t.Helper()
+		err := h.store.WithWorkView(h.ctx, func(l workview.Ledger) error {
+			v, err := workview.Project(h.ctx, l, w.TenantID, w.ID, h.clock.Now(), func(string) bool { return true })
+			if err != nil {
+				return err
+			}
+			got := false
+			for _, c := range v.Incident.RCA.Candidates {
+				for _, check := range c.ReadOnlyChecks {
+					if check.Tool == "deployment.restart" || check.Tool == "secret.cpu_dump" {
+						t.Fatalf("unsafe suggestion %+v", check)
+					}
+					if check.Tool == "k8s.cpu_throttling" || check.Tool == "trace.rpc_latency" {
+						got = true
+					}
+				}
+			}
+			if got != want || v.Incident.RCA.RootCauseKnown {
+				t.Fatalf("checks %+v want %v", v.Incident.RCA, want)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertChecks(true)
+	if _, err := h.command(w.ID, work.CmdReplan, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertChecks(false)
 }

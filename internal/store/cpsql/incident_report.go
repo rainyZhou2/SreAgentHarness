@@ -3,7 +3,10 @@ package cpsql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 
+	"go-sre-harness/internal/evidenceplan"
 	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/projection/workview"
 	"go-sre-harness/internal/work"
@@ -85,4 +88,21 @@ func (s *Store) IncidentCauseTarget(ctx context.Context, tenant, id, key, reques
 		return work.Work{}, nil, false, err
 	}
 	return target, subjects, replay, nil
+}
+
+func (s *Store) LatestEvidencePlan(ctx context.Context, tenant, id string) (*evidenceplan.RecordedPlan, error) {
+	var raw jb
+	err := s.reader().QueryRowContext(ctx, s.q(`SELECT payload FROM work_events
+ WHERE tenant_id=? AND work_id=? AND type=? ORDER BY event_seq DESC LIMIT 1`), tenant, id, evidenceplan.EventPlanned).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var event evidenceplan.RecordedPlan
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return nil, err
+	}
+	return &event, nil
 }

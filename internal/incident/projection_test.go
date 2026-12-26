@@ -10,6 +10,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
+	"go-sre-harness/internal/evidenceplan"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 )
@@ -435,4 +436,42 @@ func TestRecoveryRejectsMismatchedChildAndCorruptParentEvidence(t *testing.T) {
 	if got := projectForTest(t, w, store); got.Recovery.Status == RecoveryImpactStopped {
 		t.Errorf("different acceptance criteria counted as mitigation: %+v", got.Recovery)
 	}
+}
+
+func TestInvestigationDisplaysBothSidesAndFreshness(t *testing.T) {
+	root := incidentWork()
+	h, ledger := adjudicatedHypothesis(t, root, "deploy", evidence.RelCausedBy, true)
+	store := &fakeStore{hypotheses: map[string][]evidence.Hypothesis{root.ID: {h}}, ledger: map[string][]evidence.Record{root.ID: ledger}}
+	c := projectForTest(t, root, store).RCA.Candidates[0]
+	if c.Verdict != evidence.DecisionContested || len(c.Supporting) != 1 || len(c.Refuting) != 1 || !c.Supporting[0].CapturedAt.Equal(testAt) || len(c.NextChecks) == 0 {
+		t.Fatalf("missing investigation detail %+v", c)
+	}
+	end := testAt.Add(time.Nanosecond)
+	ledger[0].ExpiresAt = &end
+	c = projectForTest(t, root, store).RCA.Candidates[0]
+	if c.Verdict != "" || c.Supporting[0].State != "expired" || len(c.Gaps) == 0 || len(c.NextChecks) == 0 {
+		t.Fatalf("stale investigation %+v", c)
+	}
+}
+
+func TestRemediationCountsCurrentGenerationOnly(t *testing.T) {
+	root := incidentWork()
+	root.Generation = 2
+	var related []work.Work
+	due := testNow.Add(-time.Hour)
+	for i, status := range []work.Status{work.StatusSucceeded, work.StatusActive, work.StatusCancelled, work.StatusFailed, work.StatusSucceeded} {
+		gen := "2"
+		if i == 4 {
+			gen = "1"
+		}
+		related = append(related, work.Work{ID: strconv.Itoa(i), TenantID: root.TenantID, Status: status, Goal: work.GoalSpec{Deadline: &due, Labels: map[string]string{"source_work": root.ID, "improvement": "true", "source_generation": gen}}})
+	}
+	got := projectForTest(t, root, &fakeStore{postmortems: related})
+	m := got.Remediation
+	if m.Total != 4 || m.Accepted != 1 || m.Cancelled != 1 || m.Failed != 1 || m.Overdue != 1 || m.Unassigned != 1 || m.Complete() {
+		t.Fatalf("counts %+v", m)
+	}
+}
+func (*fakeStore) LatestEvidencePlan(context.Context, string, string) (*evidenceplan.RecordedPlan, error) {
+	return nil, nil
 }

@@ -3,6 +3,8 @@ package incident
 import (
 	"fmt"
 	"strconv"
+	"strings"
+	"time"
 
 	"go-sre-harness/internal/work"
 )
@@ -27,14 +29,13 @@ type PostmortemView struct {
 
 func projectPostmortem(incident work.Work, postmortems []work.Work) (PostmortemView, error) {
 	if len(postmortems) > 200 {
-		return PostmortemView{}, fmt.Errorf("incident %s has more than 200 postmortem records", incident.ID)
+		return PostmortemView{}, fmt.Errorf("incident %s has more than 200 postmortem records: %w", incident.ID, work.ErrLimit)
 	}
 	for _, candidate := range postmortems {
-		gen := candidate.Goal.Labels["source_generation"]
-		if candidate.TenantID != incident.TenantID || (gen != strconv.Itoa(incident.Generation) && !(gen == "" && incident.Generation == 1)) {
+		if !belongsToGeneration(incident, candidate) || candidate.IsImprovement() {
 			continue
 		}
-		if candidate.Template.ID != work.TemplatePostmortem || candidate.Goal.Labels["source_work"] != incident.ID {
+		if candidate.Template.ID != work.TemplatePostmortem {
 			continue
 		}
 		view := PostmortemView{Status: PostmortemDrafting, WorkID: candidate.ID, WorkStatus: candidate.Status}
@@ -54,4 +55,70 @@ func projectPostmortem(incident work.Work, postmortems []work.Work) (PostmortemV
 		return view, nil
 	}
 	return PostmortemView{Status: PostmortemNotStarted}, nil
+}
+
+func belongsToGeneration(root, w work.Work) bool {
+	gen := w.Goal.Labels["source_generation"]
+	return w.TenantID == root.TenantID && w.ParentID == "" && w.Goal.Labels["source_work"] == root.ID && (gen == strconv.Itoa(root.Generation) || gen == "" && root.Generation == 1)
+}
+
+type Remediation struct {
+	Total      int `json:"total"`
+	Accepted   int `json:"accepted"`
+	Failed     int `json:"failed"`
+	Cancelled  int `json:"cancelled"`
+	Overdue    int `json:"overdue"`
+	Unassigned int `json:"unassigned"`
+	Unverified int `json:"unverified"`
+}
+
+func (m Remediation) Complete() bool { return m.Total > 0 && m.Accepted == m.Total }
+
+func (m *Remediation) Add(other Remediation) {
+	m.Total += other.Total
+	m.Accepted += other.Accepted
+	m.Failed += other.Failed
+	m.Cancelled += other.Cancelled
+	m.Overdue += other.Overdue
+	m.Unassigned += other.Unassigned
+	m.Unverified += other.Unverified
+}
+func accepted(w work.Work) bool {
+	return w.Status == work.StatusSucceeded && (!w.HighRiskImprovement() || w.MachineSuccess())
+}
+
+// Progress keeps publication and acceptance independent, including when
+// a previous generation still has pending handoff responsibilities.
+func Progress(root work.Work, related []work.Work, now time.Time) (PostmortemView, Remediation, error) {
+	pm, err := projectPostmortem(root, related)
+	var m Remediation
+	if err != nil {
+		return pm, m, err
+	}
+	for _, w := range related {
+		if !belongsToGeneration(root, w) || !w.IsImprovement() {
+			continue
+		}
+		m.Total++
+		switch w.Status {
+		case work.StatusSucceeded:
+			if accepted(w) {
+				m.Accepted++
+			} else {
+				m.Unverified++
+			}
+		case work.StatusFailed:
+			m.Failed++
+		case work.StatusCancelled:
+			m.Cancelled++
+		default:
+			if w.ImprovementOverdue(now) {
+				m.Overdue++
+			}
+			if strings.TrimSpace(w.Goal.Labels["owner"]) == "" || w.Goal.Deadline == nil {
+				m.Unassigned++
+			}
+		}
+	}
+	return pm, m, nil
 }

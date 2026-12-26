@@ -22,7 +22,7 @@ type CheckSource interface {
 }
 
 // EventEvidencePlanned records the checks planned for a stage's runs.
-const EventEvidencePlanned = "work.evidence_planned"
+const EventEvidencePlanned = evidenceplan.EventPlanned
 
 // evidencePlan is what planning hands to the run starts.
 type evidencePlan struct {

@@ -34,6 +34,13 @@ import (
 // Version identifies the scoring rule recorded with every plan.
 const Version = "heuristic-v1"
 
+const EventPlanned = "work.evidence_planned"
+
+type RecordedPlan struct {
+	Generation int  `json:"generation"`
+	Plan       Plan `json:"plan"`
+}
+
 // Operator labels on tool descriptors (set through tool overlays).
 const (
 	// LabelTopics lists what a check can tell apart ("cpu,throttling,cfs").
