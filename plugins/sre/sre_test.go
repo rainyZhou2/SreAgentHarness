@@ -884,7 +884,7 @@ func TestInferenceTTFTBreachAndMetricSource(t *testing.T) {
 		t.Fatalf("slo fact: %+v", f)
 	}
 	src := set.MetricSources()["inference"]
-	now := time.Now()
+	now := time.Unix(1762682400, 0) // Match the last Prometheus fixture step.
 	res, err := src.QueryRange(ctx, outcome.MetricQuery{Query: "ttft_p95", TargetRef: "deployment://prod/llama", Start: now.Add(-10 * time.Minute), End: now})
 	if err != nil || len(res.Samples) != 3 || res.Samples[0].V != 2.4 {
 		t.Fatalf("query range: %+v %v", res, err)

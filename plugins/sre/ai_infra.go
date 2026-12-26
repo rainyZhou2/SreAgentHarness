@@ -240,16 +240,20 @@ func (p promAPI) scalarAt(ctx context.Context, expr string, at time.Time) (float
 	return ss[0].Value, true, nil
 }
 
+func promStepSeconds(span time.Duration) int64 {
+	return max(15, int64(span/(120*time.Second)))
+}
+
 func (p promAPI) rangeQuery(ctx context.Context, expr string, q outcome.MetricQuery) (outcome.MetricResult, error) {
 	span := q.End.Sub(q.Start)
 	if span <= 0 || span > 24*time.Hour {
 		return outcome.MetricResult{}, fmt.Errorf("range must be within (0, 24h]")
 	}
-	step := max(span/120, 15*time.Second)
+	step := promStepSeconds(span)
 	var m promMatrix
 	if err := p.c.Get(ctx, "/api/v1/query_range", url.Values{"query": {expr},
 		"start": {strconv.FormatInt(q.Start.Unix(), 10)}, "end": {strconv.FormatInt(q.End.Unix(), 10)},
-		"step": {strconv.Itoa(int(step.Seconds()))}}, &m); err != nil {
+		"step": {strconv.FormatInt(step, 10)}}, &m); err != nil {
 		return outcome.MetricResult{}, err
 	}
 	if m.Status != "success" {
@@ -737,7 +741,20 @@ func (i *inference) QueryRange(ctx context.Context, q outcome.MetricQuery) (outc
 	if err != nil {
 		return outcome.MetricResult{}, err
 	}
-	return i.p.rangeQuery(ctx, expr, q)
+	res, err := i.p.rangeQuery(ctx, expr, q)
+	if err != nil || len(res.Samples) == 0 {
+		return res, err
+	}
+	// The scrape guard already allows one minute of lag. Do not grant a
+	// second freshness interval when Prometheus omits the tail of a range.
+	step := promStepSeconds(q.End.Sub(q.Start))
+	end := q.End.Unix()
+	last := end - (end-q.Start.Unix())%step
+	sample := res.Samples[len(res.Samples)-1]
+	if !sample.T.Equal(time.Unix(last, 0)) || math.IsInf(sample.V, 0) {
+		return outcome.MetricResult{EvidenceRef: res.EvidenceRef}, fmt.Errorf("inference: missing final sample for %s", q.Query)
+	}
+	return res, nil
 }
 
 // snapshot is the current serving state of one service.

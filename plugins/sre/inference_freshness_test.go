@@ -1,8 +1,14 @@
 package sre
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"go-sre-harness/internal/capability"
+	"go-sre-harness/internal/outcome"
 )
 
 func TestInferenceServingSamplesCheckUnderlyingScrapeTimes(t *testing.T) {
@@ -88,5 +94,47 @@ func TestInferenceFreshnessUsesEachPoolAndBothCacheCounters(t *testing.T) {
 				t.Errorf("%s can use stale %s GPU observations: %s", query, pool, expr)
 			}
 		}
+	}
+}
+
+func TestInferenceRecoveryNeedsLatestPrometheusStep(t *testing.T) {
+	const target = "service://prod/chat"
+	now := time.Unix(1800000000, 750000000)
+	for _, tc := range []struct {
+		name, last string
+		want       outcome.Verdict
+	}{
+		{"fresh", "0.1", outcome.Satisfied},
+		{"stale tail", "", outcome.Inconclusive},
+		{"infinite tail", "+Inf", outcome.Inconclusive},
+		{"missing traffic", "NaN", outcome.Inconclusive},
+		{"current breach", "1.2", outcome.NotSatisfied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
+				tail := ""
+				if tc.last != "" {
+					tail = fmt.Sprintf(`,[%d,"%s"]`, now.Unix(), tc.last)
+				}
+				return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[{"values":[[%d,"0.1"],[%d,"0.1"],[%d,"0.1"]%s]}]}}`, now.Unix()-60, now.Unix()-45, now.Unix()-30, tail))
+			})
+			svc := InferenceService{Ref: target, Engine: "sglang", Selector: `job="chat"`, TTFTSLO: .5}
+			caps, err := newAIInfra(AIInfraConfig{
+				Prometheus: capability.HTTPConfig{URL: "http://prom.test", HTTP: &http.Client{Transport: transport}},
+				Inference:  []InferenceService{svc},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := outcome.Evaluator{Metrics: outcome.MetricSourceMap{"inference": caps[0].(*inference)}}
+			spec := InferenceSuccess(svc)
+			if err := spec.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			ev := e.Evaluate(t.Context(), spec, outcome.Input{Now: now})
+			if ev.RawVerdict != tc.want {
+				t.Fatalf("got %s, want %s: %v", ev.RawVerdict, tc.want, ev.Reasons)
+			}
+		})
 	}
 }
