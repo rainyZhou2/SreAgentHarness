@@ -46,7 +46,7 @@ func (p promAPI) checkIngress(ctx context.Context, ing *IngressConfig, scaleIn b
 	}
 	for _, slice := range ing.Strata {
 		if !slice.Optional {
-			if err := check(slice.ID, slice.Selector, slice.MinEffectiveRPS, slice.MinSatisfiedRatio); err != nil {
+			if err := check(slice.ID, ing.stratumSelector(slice), slice.MinEffectiveRPS, slice.MinSatisfiedRatio); err != nil {
 				return err
 			}
 		}

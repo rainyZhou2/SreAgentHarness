@@ -98,6 +98,9 @@ func TestIncidentSignedDeployment(t *testing.T) {
 		if r.Method != "GET" || r.URL.Path != "/api/v1/query" {
 			t.Error("unexpected probe request")
 		}
+		if strings.Contains(q, `region="west"`) && !strings.Contains(q, `service="checkout",region="west"`) {
+			t.Errorf("unscoped stratum query: %s", q)
+		}
 		v := "4"
 		if strings.Contains(q, "satisfied") {
 			v = "0.9"

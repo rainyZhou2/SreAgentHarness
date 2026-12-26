@@ -239,3 +239,56 @@ func TestIncidentCompoundGatewayAndBackendFailure(t *testing.T) {
 		t.Fatal("inconsistent denominator can become a perfect score", expr)
 	}
 }
+
+func TestIngressCounterAndServiceIsolation(t *testing.T) {
+	s := ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", Selector: `region="west"`})
+	if err := s.validateIngress(); err != nil {
+		t.Fatal(err)
+	}
+	expr, err := s.expr("ingress_stratum_ratio:west")
+	if err != nil || !strings.Contains(expr, s.Selector+`,region="west"`) || strings.Contains(expr, "or vector(0)") || !strings.Contains(expr, "timestamp(") {
+		t.Error(expr, err)
+	}
+	for _, edit := range []func(*IngressConfig){
+		func(c *IngressConfig) { c.TotalMetric = c.SatisfiedMetric },
+		func(c *IngressConfig) { c.CanceledMetric = c.TotalMetric },
+	} {
+		bad := s.clone()
+		edit(bad.Ingress)
+		if bad.validateIngress() == nil {
+			t.Error("identical counters accepted")
+		}
+	}
+}
+
+func TestIngressRegionalTargetUsesOwningService(t *testing.T) {
+	const target = "service://prod/chat-west"
+	root := ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", TargetRef: target, Selector: `region="west"`})
+	prom := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		if !strings.Contains(q, root.Selector+`,region="west"`) {
+			t.Errorf("unexpected region expression: %s", q)
+		}
+		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "matrix", "result": []any{}}})
+	})
+	cfg := AIInfraConfig{Prometheus: capability.HTTPConfig{URL: prom.URL}, Inference: []InferenceService{root}}
+	caps, err := newAIInfra(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	q := outcome.MetricQuery{TargetRef: target, Query: "ingress_stratum_ratio:west", Start: at.Add(-time.Minute), End: at}
+	if _, err := caps[0].(*inference).QueryRange(t.Context(), q); err != nil {
+		t.Errorf("configured target: %v", err)
+	}
+	q.TargetRef = root.Ref
+	if _, err := caps[0].(*inference).QueryRange(t.Context(), q); err == nil {
+		t.Error("stratum read under an undeclared target")
+	}
+	region := ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", Selector: `region="other"`})
+	region.Ref = target
+	cfg.Inference = append(cfg.Inference, region)
+	if _, err := newAIInfra(cfg, nil); err == nil {
+		t.Error("ambiguous regional metric accepted")
+	}
+}

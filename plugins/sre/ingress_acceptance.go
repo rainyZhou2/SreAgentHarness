@@ -2,6 +2,7 @@ package sre
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -66,6 +67,34 @@ type IngressStratum struct {
 	Optional          bool    `json:"optional,omitempty"`
 }
 
+type stratumKey struct {
+	target string
+	id     string
+}
+
+func (st IngressStratum) target(service string) string {
+	if st.TargetRef != "" {
+		return st.TargetRef
+	}
+	return service
+}
+
+// The objective's target labels regional evidence. Its query still belongs
+// to the service that declared the counters and preflight selector.
+func (i *inference) bindStrata(s InferenceService) error {
+	if s.Ingress == nil {
+		return nil
+	}
+	for _, st := range s.Ingress.Strata {
+		key := stratumKey{target: st.target(s.Ref), id: st.ID}
+		if previous, exists := i.strata[key]; exists {
+			return fmt.Errorf("ai_infra: ambiguous ingress stratum %s for %s in %s and %s", st.ID, key.target, previous, s.Ref)
+		}
+		i.strata[key] = s.Ref
+	}
+	return nil
+}
+
 func (c *IngressConfig) clone() *IngressConfig {
 	if c == nil {
 		return nil
@@ -106,17 +135,20 @@ func (s *InferenceService) validateIngress() error {
 	if ing.CanceledMetric != "" && !metricNameRe.MatchString(ing.CanceledMetric) {
 		return fmt.Errorf("ingress.canceled_metric is not a metric name")
 	}
+	if ing.TotalMetric == ing.SatisfiedMetric || ing.CanceledMetric == ing.TotalMetric || ing.CanceledMetric == ing.SatisfiedMetric {
+		return fmt.Errorf("ingress counters must use distinct metrics")
+	}
 	if ing.MinSatisfiedRatio == 0 {
 		ing.MinSatisfiedRatio = 0.99
 	}
-	if ing.MinSatisfiedRatio <= 0 || ing.MinSatisfiedRatio > 1 {
+	if !(ing.MinSatisfiedRatio > 0 && ing.MinSatisfiedRatio <= 1) {
 		return fmt.Errorf("ingress.min_satisfied_ratio must be within (0, 1]")
 	}
 	if ing.MinEffectiveRPS == 0 {
 		ing.MinEffectiveRPS = 0.1
 	}
-	if ing.MinEffectiveRPS < 0 {
-		return fmt.Errorf("ingress.min_effective_rps must not be negative")
+	if !(ing.MinEffectiveRPS > 0) || math.IsInf(ing.MinEffectiveRPS, 0) {
+		return fmt.Errorf("ingress.min_effective_rps must be positive and finite")
 	}
 	switch ing.Mode {
 	case "":
@@ -152,14 +184,14 @@ func (s *InferenceService) validateIngress() error {
 		if st.MinSatisfiedRatio == 0 {
 			st.MinSatisfiedRatio = ing.MinSatisfiedRatio
 		}
-		if st.MinSatisfiedRatio <= 0 || st.MinSatisfiedRatio > 1 {
+		if !(st.MinSatisfiedRatio > 0 && st.MinSatisfiedRatio <= 1) {
 			return fmt.Errorf("ingress.strata[%s].min_satisfied_ratio must be within (0, 1]", st.ID)
 		}
 		if st.MinEffectiveRPS == 0 {
 			st.MinEffectiveRPS = ing.MinEffectiveRPS
 		}
-		if st.MinEffectiveRPS < 0 {
-			return fmt.Errorf("ingress.strata[%s].min_effective_rps must not be negative", st.ID)
+		if !(st.MinEffectiveRPS > 0) || math.IsInf(st.MinEffectiveRPS, 0) {
+			return fmt.Errorf("ingress.strata[%s].min_effective_rps must be positive and finite", st.ID)
 		}
 	}
 	return nil
@@ -170,8 +202,7 @@ func (ing *IngressConfig) effectiveExpr(sel string) string {
 	if ing.CanceledMetric == "" {
 		return total
 	}
-	// Subtract user-initiated cancellations when present; clamp at 0.
-	canceled := fmt.Sprintf("(sum(rate(%s{%s}[5m])) or vector(0))", ing.CanceledMetric, sel)
+	canceled := fmt.Sprintf("sum(rate(%s{%s}[5m]))", ing.CanceledMetric, sel)
 	return fmt.Sprintf("clamp_min(%s - %s, 0)", total, canceled)
 }
 
@@ -190,6 +221,28 @@ func (ing *IngressConfig) ratioExpr(sel string, minRPS float64) string {
 	return fmt.Sprintf("((%s / %s) >= 0) <= 1", ing.satisfiedExpr(sel), eff)
 }
 
+func (ing *IngressConfig) stratumSelector(st IngressStratum) string {
+	if ing.Selector == "" || st.Selector == ing.Selector || strings.HasPrefix(st.Selector, ing.Selector+",") {
+		return st.Selector
+	}
+	return ing.Selector + "," + st.Selector
+}
+
+// Range evaluations timestamp the result at the query step, even when rate
+// still uses old counter samples. Filter on the underlying scrape times.
+func freshIngress(expr, sel string, metrics ...string) string {
+	for _, metric := range metrics {
+		if metric != "" {
+			expr += fmt.Sprintf(" and (min(timestamp(%s{%s})) >= time() - %d)", metric, sel, ingressFreshness/time.Second)
+		}
+	}
+	return expr
+}
+
+func (ing *IngressConfig) freshRatio(sel string, minRPS float64) string {
+	return freshIngress(ing.ratioExpr(sel, minRPS), sel, ing.TotalMetric, ing.CanceledMetric, ing.SatisfiedMetric)
+}
+
 // exprIngress resolves ingress_* queries on the "inference" metric source.
 func (s InferenceService) exprIngress(query string) (string, bool, error) {
 	if query != "ingress_satisfied_ratio" && query != "ingress_satisfied_rps" &&
@@ -206,16 +259,16 @@ func (s InferenceService) exprIngress(query string) (string, bool, error) {
 	}
 	switch {
 	case query == "ingress_effective_rps":
-		return ing.effectiveExpr(sel), true, nil
+		return freshIngress(ing.effectiveExpr(sel), sel, ing.TotalMetric, ing.CanceledMetric), true, nil
 	case query == "ingress_satisfied_rps":
-		return ing.satisfiedExpr(sel), true, nil
+		return freshIngress(ing.satisfiedExpr(sel), sel, ing.SatisfiedMetric), true, nil
 	case query == "ingress_satisfied_ratio":
-		return ing.ratioExpr(sel, ing.MinEffectiveRPS), true, nil
+		return ing.freshRatio(sel, ing.MinEffectiveRPS), true, nil
 	case strings.HasPrefix(query, "ingress_stratum_ratio:"):
 		id := strings.TrimPrefix(query, "ingress_stratum_ratio:")
 		for _, st := range ing.Strata {
 			if st.ID == id {
-				return ing.ratioExpr(st.Selector, st.MinEffectiveRPS), true, nil
+				return ing.freshRatio(ing.stratumSelector(st), st.MinEffectiveRPS), true, nil
 			}
 		}
 		return "", true, fmt.Errorf("inference: %s has no ingress stratum %q", s.Ref, id)
@@ -252,12 +305,8 @@ func IngressRecoveryGoal(s InferenceService) (outcome.Spec, error) {
 			Metric: &outcome.MetricExpr{Source: "inference", Query: "ingress_satisfied_ratio", Aggregate: outcome.AggMin, Operator: ">=", Threshold: ing.MinSatisfiedRatio}},
 	)
 	for _, st := range ing.Strata {
-		target := st.TargetRef
-		if target == "" {
-			target = cp.Ref
-		}
 		spec.AllOf = append(spec.AllOf, outcome.Objective{
-			ID: "stratum_" + st.ID, Kind: outcome.KindMetric, TargetRef: target, Window: window, MinSamples: 3, Optional: st.Optional,
+			ID: "stratum_" + st.ID, Kind: outcome.KindMetric, TargetRef: st.target(cp.Ref), Window: window, MinSamples: 3, Optional: st.Optional,
 			Metric: &outcome.MetricExpr{Source: "inference", Query: "ingress_stratum_ratio:" + st.ID, Aggregate: outcome.AggMin, Operator: ">=", Threshold: st.MinSatisfiedRatio},
 		})
 	}

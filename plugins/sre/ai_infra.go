@@ -270,6 +270,7 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 			inf.every = 30 * time.Second
 		}
 		inf.pools = make(map[string]string)
+		inf.strata = make(map[stratumKey]string)
 		for _, configured := range cfg.Inference {
 			s := configured.clone()
 			if s.ParallelIncident != nil && *s.ParallelIncident != cfg.ParallelIncident {
@@ -314,6 +315,9 @@ func newAIInfra(cfg AIInfraConfig, k *kubernetes) ([]capability.Capability, erro
 					return nil, fmt.Errorf("ai_infra: pool %s already assigned to %s", pool.Ref, owner)
 				}
 				inf.pools[pool.Ref] = ref
+			}
+			if err := inf.bindStrata(s); err != nil {
+				return nil, err
 			}
 			inf.byRef[ref] = s
 			inf.order = append(inf.order, ref)
@@ -626,6 +630,7 @@ type inference struct {
 	group    string
 	parallel bool
 	byRef    map[string]InferenceService
+	strata   map[stratumKey]string
 	pools    map[string]string
 	order    []string
 	// k is the Kubernetes client the serving.scale_* actions use (nil:
@@ -682,7 +687,15 @@ func (i *inference) service(ref string) (InferenceService, error) {
 
 // QueryRange implements outcome.MetricSource for the named queries.
 func (i *inference) QueryRange(ctx context.Context, q outcome.MetricQuery) (outcome.MetricResult, error) {
-	s, err := i.service(q.TargetRef)
+	owner := q.TargetRef
+	if id, ok := strings.CutPrefix(q.Query, "ingress_stratum_ratio:"); ok {
+		var bound bool
+		owner, bound = i.strata[stratumKey{target: q.TargetRef, id: id}]
+		if !bound {
+			return outcome.MetricResult{}, fmt.Errorf("inference: unknown ingress stratum for %s", q.TargetRef)
+		}
+	}
+	s, err := i.service(owner)
 	if err != nil {
 		return outcome.MetricResult{}, err
 	}
