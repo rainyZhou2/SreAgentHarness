@@ -383,6 +383,10 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 		default:
 			pf.EvidenceRefs = xp.EvidenceRefs
 			pf.Preview = xp.Preview
+			if xp.ResolvedEffectHash != "" {
+				p.ResolvedEffectHash, pf.ResolvedEffectHash = xp.ResolvedEffectHash, xp.ResolvedEffectHash
+				p.Seal()
+			}
 			if len(xp.Resources) > 0 {
 				p.Resources, err = quota.Demands(xp.Resources)
 				if err != nil {

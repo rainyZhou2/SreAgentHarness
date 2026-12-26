@@ -399,9 +399,9 @@ func (c *kubernetes) RegisterEvents(r capability.EventRegistry) error {
 func (c *kubernetes) RegisterTools(r capability.ToolRegistry) error {
 	for _, t := range []tools.Tool{
 		&tools.Func{Desc: tools.Descriptor{Name: "k8s.describe", Version: "1", Risk: domain.RiskR0, Trust: "T2", Source: "native",
-			TargetArg: "kind,namespace,name", Description: "Summarize a Deployment, Pod or Node (spec, status, conditions).",
+			TargetArg: "kind,namespace,name", Description: "Summarize a Deployment, Pod or Node. For a Deployment, include_history also looks up the last retained image for the named container (default: first).",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"kind":{"enum":["deployment","pod","node"]},` +
-				`"namespace":{"type":"string"},"name":{"type":"string"}},"required":["kind","name"],"additionalProperties":false}`)},
+				`"namespace":{"type":"string"},"name":{"type":"string"},"container":{"type":"string"},"include_history":{"type":"boolean"}},"required":["kind","name"],"additionalProperties":false}`)},
 			Fn: c.describe},
 		&tools.Func{Desc: tools.Descriptor{Name: "k8s.events", Version: "1", Risk: domain.RiskR0, Trust: "T2", Source: "native",
 			TargetArg: "namespace,name", Description: "Recent Kubernetes events of an object (newest first, at most 50).",
@@ -629,7 +629,10 @@ func (c *kubernetes) normalize(_ context.Context, tenantID string, _ http.Header
 // ---- read tools ----
 
 func (c *kubernetes) describe(ctx context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
-	var a struct{ Kind, Namespace, Name string }
+	var a struct {
+		Kind, Namespace, Name, Container string
+		IncludeHistory                   bool `json:"include_history"`
+	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrNotDispatched, err)
 	}
@@ -645,12 +648,24 @@ func (c *kubernetes) describe(ctx context.Context, _ string, args json.RawMessag
 		if err != nil {
 			return nil, err
 		}
-		_, img := d.image("")
-		return json.Marshal(map[string]any{"name": d.Metadata.Name, "namespace": d.Metadata.Namespace,
+		container, img := d.image(a.Container)
+		if container == "" && a.Container != "" {
+			return nil, fmt.Errorf("%w: container %q not found", domain.ErrNotDispatched, a.Container)
+		}
+		result := map[string]any{"name": d.Metadata.Name, "namespace": d.Metadata.Namespace,
 			"generation": d.Metadata.Generation, "observed_generation": d.Status.ObservedGeneration, "image": img,
 			"replicas": d.replicas(), "ready": d.Status.ReadyReplicas, "available": d.Status.AvailableReplicas,
 			"updated": d.Status.UpdatedReplicas, "paused": d.Spec.Paused, "revision": d.Metadata.Annotations[revisionAnno],
-			"conditions": d.Status.Conditions})
+			"conditions": d.Status.Conditions}
+		if a.IncludeHistory {
+			previous, err := c.k.previousImage(ctx, a.Namespace, d, container)
+			if err != nil && !errors.Is(err, errNoPreviousImage) {
+				return nil, err
+			}
+			result["container"] = container
+			result["previous_image"] = previous
+		}
+		return json.Marshal(result)
 	case "pod":
 		var p k8sPod
 		if err := c.k.c.Get(ctx, "/api/v1/namespaces/"+a.Namespace+"/pods/"+a.Name, nil, &p); err != nil {
@@ -763,10 +778,12 @@ type rollbackArgs struct {
 	Container string `json:"container"`
 }
 
+var errNoPreviousImage = errors.New("no previous revision")
+
 // previousImage finds the image of the newest older revision.
-func (r *k8sRollback) previousImage(ctx context.Context, ns string, d k8sDeployment, container string) (string, error) {
+func (k *kube) previousImage(ctx context.Context, ns string, d k8sDeployment, container string) (string, error) {
 	cur, _ := strconv.Atoi(d.Metadata.Annotations[revisionAnno])
-	rss, err := listAll[k8sReplicaSet](ctx, r.c.k, "/apis/apps/v1/namespaces/"+ns+"/replicasets", nil, 10000)
+	rss, err := listAll[k8sReplicaSet](ctx, k, "/apis/apps/v1/namespaces/"+ns+"/replicasets", nil, 10000)
 	if err != nil {
 		return "", err
 	}
@@ -777,7 +794,7 @@ func (r *k8sRollback) previousImage(ctx context.Context, ns string, d k8sDeploym
 			owned = owned || (o.Controller && o.Kind == "Deployment" && o.UID != "" && o.UID == d.Metadata.UID)
 		}
 		rev, _ := strconv.Atoi(rs.Metadata.Annotations[revisionAnno])
-		if !owned || rev >= cur || rev <= bestRev {
+		if !owned || rs.Metadata.DeletionTimestamp != nil || rev >= cur || rev <= bestRev {
 			continue
 		}
 		for _, c := range rs.Spec.Template.Spec.Containers {
@@ -788,45 +805,55 @@ func (r *k8sRollback) previousImage(ctx context.Context, ns string, d k8sDeploym
 		}
 	}
 	if best == "" {
-		return "", fmt.Errorf("no previous revision of %s/%s", ns, d.Metadata.Name)
+		return "", fmt.Errorf("%w of %s/%s", errNoPreviousImage, ns, d.Metadata.Name)
 	}
 	return best, nil
 }
 
-func (r *k8sRollback) resolve(ctx context.Context, p action.Plan) (string, string, k8sDeployment, string, string, error) {
+type rollbackTarget struct {
+	namespace, name    string
+	deployment         k8sDeployment
+	container, image   string
+	resolvedEffectHash string
+}
+
+func (r *k8sRollback) resolve(ctx context.Context, p action.Plan) (rollbackTarget, error) {
 	ns, name, err := r.c.k.nsName(p.TargetRef, "deployment")
 	if err != nil {
-		return "", "", k8sDeployment{}, "", "", capability.NotApplied("%v", err)
+		return rollbackTarget{}, capability.NotApplied("%v", err)
 	}
-	var a rollbackArgs
-	if err := parseArgs(p, &a); err != nil {
-		return "", "", k8sDeployment{}, "", "", err
+	var args rollbackArgs
+	if err := parseArgs(p, &args); err != nil {
+		return rollbackTarget{}, err
 	}
 	d, err := r.c.k.deployment(ctx, ns, name)
 	if err != nil {
-		return "", "", k8sDeployment{}, "", "", err
+		return rollbackTarget{}, err
 	}
-	cname, cur := d.image(a.Container)
+	cname, current := d.image(args.Container)
 	if cname == "" {
-		return "", "", d, "", "", capability.NotApplied("container %q not found", a.Container)
+		return rollbackTarget{}, capability.NotApplied("container %q not found", args.Container)
 	}
-	to := a.ToImage
-	if to == "" {
-		if to, err = r.previousImage(ctx, ns, d, cname); err != nil {
-			return "", "", d, "", "", capability.NotApplied("%v", err)
+	target := rollbackTarget{namespace: ns, name: name, deployment: d, container: cname, image: args.ToImage}
+	if target.image == "" {
+		target.image, err = r.c.k.previousImage(ctx, ns, d, cname)
+		if err != nil {
+			return rollbackTarget{}, capability.NotApplied("%v", err)
 		}
+		target.resolvedEffectHash = cpkit.MustHash(rollbackArgs{Container: cname, ToImage: target.image})
 	}
-	if to == cur {
-		return ns, name, d, cname, to, capability.NotApplied("deployment already runs %s", to)
+	if target.image == current {
+		return rollbackTarget{}, capability.NotApplied("deployment already runs %s", current)
 	}
-	return ns, name, d, cname, to, nil
+	return target, nil
 }
 
 func (r *k8sRollback) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
-	_, _, d, cname, to, err := r.resolve(ctx, p)
+	target, err := r.resolve(ctx, p)
 	if err != nil {
 		return refused(err.Error()), nil
 	}
+	d, cname, to := target.deployment, target.container, target.image
 	if d.Spec.Paused {
 		return refused("deployment rollout is paused"), nil
 	}
@@ -836,8 +863,9 @@ func (r *k8sRollback) Preflight(ctx context.Context, p action.Plan) (action.Pref
 		prov = action.PreviewServerDryRun
 	}
 	return action.PreflightResult{
-		Allowed:       true,
-		TargetVersion: strconv.FormatInt(d.Metadata.Generation, 10),
+		Allowed:            true,
+		ResolvedEffectHash: target.resolvedEffectHash,
+		TargetVersion:      strconv.FormatInt(d.Metadata.Generation, 10),
 		EvidenceRefs: []string{p.TargetRef + "#revision=" +
 			d.Metadata.Annotations[revisionAnno] + "&to=" + to},
 		Preview: &action.ChangePreview{
@@ -853,10 +881,14 @@ func (r *k8sRollback) Preflight(ctx context.Context, p action.Plan) (action.Pref
 }
 
 func (r *k8sRollback) Execute(ctx context.Context, p action.Plan, key string) (json.RawMessage, error) {
-	ns, name, d, cname, to, err := r.resolve(ctx, p)
+	target, err := r.resolve(ctx, p)
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
+	if target.resolvedEffectHash != p.ResolvedEffectHash {
+		return nil, capability.NotApplied("rollback image differs from the approved history; request a new preflight")
+	}
+	d, cname, to := target.deployment, target.container, target.image
 	if err := pinned(p, d); err != nil {
 		return nil, err
 	}
@@ -873,7 +905,7 @@ func (r *k8sRollback) Execute(ctx context.Context, p action.Plan, key string) (j
 	}
 	patch := patchOperation{Op: "replace", Path: fmt.Sprintf("/spec/template/spec/containers/%d/image", index), Value: to}
 	var out k8sDeployment
-	if err := r.c.k.patchDeployment(ctx, ns, name, d.Metadata, key, patch, &out); err != nil {
+	if err := r.c.k.patchDeployment(ctx, target.namespace, target.name, d.Metadata, key, patch, &out); err != nil {
 		return nil, err
 	}
 	return r.c.k.actionResult(map[string]any{"from_image": from, "to_image": to, "container": cname, "generation": out.Metadata.Generation})
@@ -892,11 +924,14 @@ func (r *k8sRollback) Inspect(ctx context.Context, p action.Plan) (action.Inspec
 	if err := parseArgs(p, &args); err != nil {
 		return action.InspectResult{}, err
 	}
-	_, image := d.image(args.Container)
+	container, image := d.image(args.Container)
 	desired := image != "" && image == args.ToImage
 	if args.ToImage == "" {
 		generation, err := strconv.ParseInt(p.TargetVersion, 10, 64)
 		desired = err == nil && d.Metadata.Generation == generation+1
+		if p.ResolvedEffectHash != "" {
+			desired = desired && cpkit.MustHash(rollbackArgs{Container: container, ToImage: image}) == p.ResolvedEffectHash
+		}
 	}
 	result := deploymentInspection(p, d, desired)
 	result.Detail, _ = json.Marshal(map[string]any{"generation": d.Metadata.Generation, "observed_generation": d.Status.ObservedGeneration})

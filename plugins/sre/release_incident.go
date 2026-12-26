@@ -17,6 +17,8 @@ func (k *kubernetes) WorkTemplates() []work.Template {
 // (application version vs infrastructure/dependency) sharing the pinned world
 // snapshot and Work budget before proposing a bounded rollback or traffic shift.
 func ServiceReleaseIncidentTemplate() work.Template {
+	const verifyRates = "For error ratios, aggregate the error numerator and the denominator across all outcomes to the same labels and time window before division. " +
+		"PromQL otherwise matches error series to themselves. Cite both rates and flag missing or zero traffic as unknown. "
 	return work.Template{
 		ID:                    "service-release-incident",
 		Version:               1,
@@ -37,6 +39,8 @@ func ServiceReleaseIncidentTemplate() work.Template {
 							"prometheus.query_range",
 							"gitops.history",
 							"argocd.app_status",
+							"k8s.describe",
+							"k8s.events",
 							"kubernetes.get",
 							"kubernetes.events",
 							"otel.traces",
@@ -44,7 +48,9 @@ func ServiceReleaseIncidentTemplate() work.Template {
 						RunSpec: work.RunSpec{
 							Budget: &work.AgentBudget{MaxDuration: cpkit.Duration(5 * time.Minute)},
 							Goal: "Investigate application release and configuration changes on ${subjects} (\"${title}\"). ${goal.description}\n" +
+								"Use k8s.describe with include_history for the last retained image when available. " +
 								"Compare old and new deployment revisions under comparable traffic and request distributions. " +
+								verifyRates +
 								"Do not confirm a release as the root cause from temporal overlap alone; record supporting and refuting evidence. " +
 								"Propose deployment.rollback only when rollback target and safety preconditions hold and regional failover lacks headroom. " +
 								"Do not perform production writes.",
@@ -57,6 +63,8 @@ func ServiceReleaseIncidentTemplate() work.Template {
 							"prometheus.query_range",
 							"otel.traces",
 							"otel.dependencies",
+							"k8s.describe",
+							"k8s.events",
 							"kubernetes.get",
 							"kubernetes.events",
 							"cmdb.service",
@@ -64,6 +72,7 @@ func ServiceReleaseIncidentTemplate() work.Template {
 						RunSpec: work.RunSpec{
 							Budget: &work.AgentBudget{MaxDuration: cpkit.Duration(5 * time.Minute)},
 							Goal: "Investigate regional infrastructure saturation, downstream RPC dependencies and cross-region failover headroom for ${subjects} (\"${title}\"). ${goal.description}\n" +
+								verifyRates +
 								"Verify remote region spare capacity before recommending traffic.shift; reject failover when target headroom is insufficient. " +
 								"Record independent observations and conflicts without performing production writes.",
 						},

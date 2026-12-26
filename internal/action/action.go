@@ -135,6 +135,10 @@ type Descriptor struct {
 
 // PreflightResult is a read-only check of a plan.
 type PreflightResult struct {
+	// ResolvedEffectHash binds executor defaults that depend on mutable
+	// provider state. The executor must check it again before writing.
+	ResolvedEffectHash string `json:"resolved_effect_hash,omitempty"`
+
 	Resources      []quota.Quote  `json:"resources,omitempty"`
 	Allowed        bool           `json:"allowed"`
 	Reasons        []string       `json:"reasons,omitempty"`
@@ -232,6 +236,8 @@ type CompensationPlan struct {
 
 // Plan is the server-built, immutable description of one action.
 type Plan struct {
+	ResolvedEffectHash string `json:"resolved_effect_hash,omitempty"`
+
 	Resources      []quota.Demand   `json:"resources,omitempty"`
 	ID             string           `json:"id"`
 	TenantID       string           `json:"tenant_id"`
@@ -313,10 +319,11 @@ func (p *Plan) Seal() {
 		Compensates string         `json:"compensates_id,omitempty"`
 		RestoreKey  string         `json:"restore_effect_key,omitempty"`
 		RestoreUID  string         `json:"restore_target_uid,omitempty"`
+		EffectHash  string         `json:"resolved_effect_hash,omitempty"`
 		Resources   []quota.Demand `json:"resources,omitempty"`
 	}{IntentSchemaVersion, p.TenantID, p.ActorScope, p.WorkID, p.RunID, p.ActionName, p.ActionVersion, p.TargetRef,
 		p.TargetVersion, p.ArgsHash, p.PolicyVersion, string(p.Risk), p.BlastRadius, p.SnapshotDigest, p.Generation,
-		p.ExpiresAt.Unix(), p.TargetIdentity, p.DescriptorHash, p.CompensatesID, p.RestoreEffectKey, restoreUID, p.Resources})
+		p.ExpiresAt.Unix(), p.TargetIdentity, p.DescriptorHash, p.CompensatesID, p.RestoreEffectKey, restoreUID, p.ResolvedEffectHash, p.Resources})
 	p.PlanHash = cpkit.MustHash(struct {
 		Intent  string
 		Stage   string

@@ -377,6 +377,7 @@ func TestKubernetesTopologyAndRollback(t *testing.T) {
 	if res, err := rb.Preflight(ctx, plan("deployment.rollback", "deployment://staging/checkout", nil)); err != nil || res.Allowed {
 		t.Fatalf("namespace outside the allowlist allowed: %+v", res)
 	}
+	p.TargetVersion, p.ResolvedEffectHash = pf.TargetVersion, pf.ResolvedEffectHash
 	out, err := rb.Execute(ctx, p, "effect-1")
 	if err != nil {
 		t.Fatal(err)

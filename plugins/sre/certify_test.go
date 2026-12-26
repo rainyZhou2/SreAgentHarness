@@ -75,10 +75,15 @@ func TestCertifyDeploymentRollback(t *testing.T) {
 	rep := actiontest.Certify(t, actiontest.Case{Executor: rb, Registry: reg, Inject: fl.inject, Reset: reset,
 		Plan: func() action.Plan {
 			n++
-			fk.mu.Lock()
-			defer fk.mu.Unlock()
 			p := plan("deployment.rollback", "deployment://prod/checkout", map[string]any{})
+			fk.mu.Lock()
 			p.TargetVersion, p.EffectKey = strconv.FormatInt(fk.gen, 10), fmt.Sprintf("effect-%d", n)
+			fk.mu.Unlock()
+			pf, err := rb.Preflight(t.Context(), p)
+			if err != nil || !pf.Allowed || pf.ResolvedEffectHash == "" {
+				t.Fatalf("rollback binding: %+v %v", pf, err)
+			}
+			p.ResolvedEffectHash = pf.ResolvedEffectHash
 			return p
 		},
 		State: func() string {

@@ -39,11 +39,12 @@ func (i *inference) options(ctx context.Context, s InferenceService, snap snapsh
 	if strings.HasPrefix(s.Ref, "deployment://") {
 		opt := mitigation.Option{Action: "deployment.rollback", Target: s.Ref, Preference: 3, Blocked: "verify that the incident followed a deployment"}
 		rollback := k8sRollback{&kubernetes{k: i.k}}
-		_, _, dep, container, image, err := rollback.resolve(ctx, action.Plan{TargetRef: s.Ref, Args: json.RawMessage(`{}`)})
+		target, err := rollback.resolve(ctx, action.Plan{TargetRef: s.Ref, Args: json.RawMessage(`{}`)})
+		dep := target.deployment
 		if err != nil || dep.Spec.Paused || dep.Metadata.UID == "" || dep.Metadata.Generation < 1 {
 			opt.Blocked = "previous revision unavailable or deployment paused"
 		} else {
-			opt.Args, _ = json.Marshal(rollbackArgs{ToImage: image, Container: container})
+			opt.Args, _ = json.Marshal(rollbackArgs{ToImage: target.image, Container: target.container})
 			for _, c := range dep.Status.Conditions {
 				if dep.Status.ObservedGeneration == dep.Metadata.Generation && c.Type == "Progressing" && c.Status == "False" && c.Reason == "ProgressDeadlineExceeded" {
 					opt.Blocked = ""
