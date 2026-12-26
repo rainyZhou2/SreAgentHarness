@@ -1108,20 +1108,24 @@ func (s *Store) WakeWork(ctx context.Context, tenantID, workID, reason, actorTyp
 		if err != nil {
 			return err
 		}
-		if w.Status.Terminal() {
-			return nil
-		}
-		if err := s.appendEvents(ctx, tx, &w, actorType, actorID, now, []work.NewEvent{{Type: "work.wake", Payload: map[string]any{
-			"reason": reason, "detail": payload}}}); err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, s.q(`UPDATE agent_works SET wake_at=?, last_event_seq=?, version=version+1, updated_at=?
-			WHERE tenant_id=? AND id=?`), s.t(now), w.LastSeq, s.t(now), tenantID, workID)
-		if err != nil {
-			return err
-		}
-		return s.enqueueWorkWake(ctx, tx, tenantID, workID, now)
+		return s.wakeLocked(ctx, tx, w, now, reason, actorType, actorID, payload)
 	})
+}
+
+func (s *Store) wakeLocked(ctx context.Context, tx *sql.Tx, w work.Work, now time.Time, reason, actorType, actorID string, payload any) error {
+	if w.Status.Terminal() {
+		return nil
+	}
+	if err := s.appendEvents(ctx, tx, &w, actorType, actorID, now, []work.NewEvent{{Type: "work.wake", Payload: map[string]any{
+		"reason": reason, "detail": payload}}}); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET wake_at=?, last_event_seq=?, version=version+1, updated_at=?
+			WHERE tenant_id=? AND id=?`), s.t(now), w.LastSeq, s.t(now), w.TenantID, w.ID)
+	if err != nil {
+		return err
+	}
+	return s.enqueueWorkWake(ctx, tx, w.TenantID, w.ID, now)
 }
 
 // WakeWorkQuiet makes an open Work due now without writing to its

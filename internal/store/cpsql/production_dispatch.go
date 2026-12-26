@@ -23,7 +23,7 @@ func (s *Store) ClaimDispatch(ctx context.Context, record action.Record, version
 	if record.State != action.StateDispatched {
 		return record, action.ErrInvalidState
 	}
-	out, err := s.updateAction(ctx, record, version, &claim)
+	out, err := s.updateAction(ctx, record, version, &claim, 0)
 	if errors.Is(err, quota.ErrExhausted) {
 		if qerr := s.queueCapacity(ctx, record); qerr != nil {
 			return out, qerr

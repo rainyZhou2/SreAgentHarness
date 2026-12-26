@@ -213,10 +213,10 @@ func scanRecords(rows *sql.Rows) ([]action.Record, error) {
 // rewritten; a record whose plan hash differs from the stored one is
 // rejected.
 func (s *Store) UpdateAction(ctx context.Context, r action.Record, expectedVersion int64) (action.Record, error) {
-	return s.updateAction(ctx, r, expectedVersion, nil)
+	return s.updateAction(ctx, r, expectedVersion, nil, 0)
 }
 
-func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersion int64, claim *action.DispatchClaim) (action.Record, error) {
+func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersion int64, claim *action.DispatchClaim, reviewWorkVersion int64) (action.Record, error) {
 	r.Version = expectedVersion + 1
 	if r.UpdatedAt.IsZero() {
 		r.UpdatedAt = s.now()
@@ -265,8 +265,15 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		// Callers update lifecycle data; the sealed plan stays immutable even
 		// if a caller edits a plan field while retaining its original hash.
 		r.Plan = stored.Plan
-		res, err := tx.ExecContext(ctx, s.q(`UPDATE work_actions SET state=?, record=?, version=?, dispatched_at=?, updated_at=?
-			WHERE tenant_id=? AND id=? AND version=? AND plan_hash=? AND effect_key=?`),
+		extra := ""
+		if reviewWorkVersion > 0 {
+			if w.Version != reviewWorkVersion || w.Generation != stored.Generation || w.Status.Terminal() {
+				return action.ErrVersionConflict
+			}
+			extra = " AND state='WAITING_APPROVAL' AND review_until > " + s.reviewClock()
+		}
+		res, err := tx.ExecContext(ctx, s.q(`UPDATE work_actions SET state=?, record=?, version=?, dispatched_at=?, updated_at=?, review_until=NULL
+			WHERE tenant_id=? AND id=? AND version=? AND plan_hash=? AND effect_key=?`+extra),
 			string(r.State), js(r), r.Version, s.tp(r.DispatchedAt), s.t(r.UpdatedAt), r.TenantID, r.ID, expectedVersion,
 			r.PlanHash, r.EffectKey)
 		if err != nil {
@@ -287,6 +294,15 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		}
 		if err := s.appendActionAudit(ctx, tx, &w, r, stored.State); err != nil {
 			return err
+		}
+		if reviewWorkVersion > 0 && r.State != action.StateWaitingApproval {
+			actor := "action-runtime"
+			if len(r.ApprovalLog) > 0 {
+				actor = r.ApprovalLog[len(r.ApprovalLog)-1].ApproverID
+			}
+			if err := s.wakeLocked(ctx, tx, w, r.UpdatedAt, "approval", "system", actor, nil); err != nil {
+				return err
+			}
 		}
 		return s.settleCompensationResult(ctx, tx, &w, r)
 	})
