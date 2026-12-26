@@ -156,6 +156,9 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 		if err != nil {
 			return err
 		}
+		if err := n.Scope.Check(parent); err != nil {
+			return err
+		}
 		lineage, err := s.lockWorkAncestors(ctx, tx, parent)
 		if err != nil {
 			return err
@@ -178,6 +181,9 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 		case err == nil:
 			if existing.ParentID != parent.ID {
 				return work.ErrIdempotencyConflict
+			}
+			if err := n.Scope.Check(existing); err != nil {
+				return err
 			}
 			out = existing
 			return nil
@@ -279,6 +285,9 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 			if err != nil {
 				return err
 			}
+			if err := n.Scope.Check(up); err != nil {
+				return err
+			}
 			ok, never := satisfiedBy(d.Kind, up.Status)
 			if never && d.Required {
 				return fmt.Errorf("%w: dependency %s is %s and can no longer be satisfied", work.ErrInvalid, up.ID, up.Status)
@@ -317,6 +326,11 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 // for a cycle and the insert share a transaction that locks both Works, so
 // two concurrent edges cannot close a cycle between them.
 func (s *Store) AddDependency(ctx context.Context, tenantID string, dep work.Dependency, expectedVersion int64) error {
+	return s.AddDependencyInScope(ctx, tenantID, dep, expectedVersion, nil)
+}
+
+// AddDependencyInScope checks both endpoints under the same locks as the insert.
+func (s *Store) AddDependencyInScope(ctx context.Context, tenantID string, dep work.Dependency, expectedVersion int64, scope work.SubjectScope) error {
 	if err := dep.Normalize(); err != nil {
 		return err
 	}
@@ -334,6 +348,9 @@ func (s *Store) AddDependency(ctx context.Context, tenantID string, dep work.Dep
 				return fmt.Errorf("%w: %s is not a Work of this tenant", work.ErrNotFound, id)
 			}
 			if err != nil {
+				return err
+			}
+			if err := scope.Check(w); err != nil {
 				return err
 			}
 			locked[id] = w
@@ -378,7 +395,7 @@ func (s *Store) AddDependency(ctx context.Context, tenantID string, dep work.Dep
 // UnmetDependencies lists the upstream Works whose required edges still
 // hold a Work.
 func (s *Store) UnmetDependencies(ctx context.Context, tenantID, workID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT parent_work_id FROM work_dependencies WHERE tenant_id=? AND child_work_id=?
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT parent_work_id FROM work_dependencies WHERE tenant_id=? AND child_work_id=?
 		AND satisfied_at IS NULL ORDER BY parent_work_id`), tenantID, workID)
 	if err != nil {
 		return nil, err
@@ -652,7 +669,7 @@ func (s *Store) UnsettledTerminalWorks(ctx context.Context, limit int) ([][2]str
 
 // Children lists the child Works of a parent, oldest first.
 func (s *Store) Children(ctx context.Context, tenantID, parentID string) ([]work.Work, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND parent_work_id=?
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND parent_work_id=?
 		ORDER BY created_at, id`), tenantID, parentID)
 	if err != nil {
 		return nil, err
@@ -700,6 +717,7 @@ func (s *Store) WorkGraph(ctx context.Context, tenantID, workID string) (work.Gr
 	ids := make([]string, len(works))
 	for i, x := range works {
 		ids[i] = x.ID
+		g.SubjectRefs = append(g.SubjectRefs, x.Goal.SubjectRefs...)
 		if x.ID == g.RootID && x.Template.Graph != nil {
 			g.Limits = x.Template.Graph.Limits
 		}

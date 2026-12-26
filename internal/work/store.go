@@ -273,14 +273,16 @@ func CheckMutation(m *Mutation) error {
 
 // Filter selects Works for listing.
 type Filter struct {
-	RootOnly    bool
-	CreatedFrom *time.Time
-	TenantID    string
-	Status      []Status
-	Kind        Kind
-	Queue       Queue
-	Subject     string
-	Limit       int
+	// SubjectPatterns match every current subject before pagination. A trailing * matches a prefix.
+	SubjectPatterns []string
+	RootOnly        bool
+	CreatedFrom     *time.Time
+	TenantID        string
+	Status          []Status
+	Kind            Kind
+	Queue           Queue
+	Subject         string
+	Limit           int
 	// Before pages by (updated_at, id) descending.
 	BeforeUpdated *time.Time
 	BeforeID      string

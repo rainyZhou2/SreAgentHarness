@@ -42,6 +42,20 @@ func ValidDependencyKind(k DependencyKind) bool {
 	return k == AfterSuccess || k == AfterTerminal || k == AfterSignal
 }
 
+// SubjectScope is supplied by the authenticated caller. Internal work has no additional resource filter.
+type SubjectScope func(string) bool
+
+func (allows SubjectScope) Check(w Work) error {
+	if allows != nil {
+		for _, ref := range w.Goal.SubjectRefs {
+			if !allows(ref) {
+				return ErrResourceScope
+			}
+		}
+	}
+	return nil
+}
+
 // Dependency is one edge: ChildWorkID waits for ParentWorkID. (The field
 // names follow the store schema; "parent" here is the upstream of the edge,
 // which need not be the owning parent of the Work.)
@@ -427,7 +441,8 @@ func firstNonEmptyStr(v ...string) string {
 
 // NewChild is a request to create a child Work.
 type NewChild struct {
-	Work NewWork
+	Scope SubjectScope
+	Work  NewWork
 	// ParentID owns the child. DependsOn are upstream Works the child
 	// waits for (same tenant; typically siblings).
 	ParentID  string
@@ -462,10 +477,11 @@ type GraphNode struct {
 
 // Graph is a Work tree with its dependency edges.
 type Graph struct {
-	RootID string       `json:"root_id"`
-	Nodes  []GraphNode  `json:"nodes"`
-	Edges  []Dependency `json:"edges"`
-	Limits GraphLimits  `json:"limits"`
+	SubjectRefs []string     `json:"-"` // union for authorization, never part of the wire response
+	RootID      string       `json:"root_id"`
+	Nodes       []GraphNode  `json:"nodes"`
+	Edges       []Dependency `json:"edges"`
+	Limits      GraphLimits  `json:"limits"`
 }
 
 // WorkGraphStore is the persistence port of the graph

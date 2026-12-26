@@ -26,15 +26,16 @@ type stageChild struct {
 // /api/works/{id}/children). The child inherits the parent's subjects and
 // constraints and may only narrow them.
 type ChildRequest struct {
-	TenantID       string     `json:"-"`
-	ParentID       string     `json:"-"`
-	ActorID        string     `json:"-"`
-	ActorType      string     `json:"-"`
-	IdempotencyKey string     `json:"-"`
-	Kind           work.Kind  `json:"kind,omitempty"`
-	Title          string     `json:"title,omitempty"`
-	TemplateID     string     `json:"template,omitempty"`
-	Queue          work.Queue `json:"queue,omitempty"`
+	Scope          work.SubjectScope `json:"-"`
+	TenantID       string            `json:"-"`
+	ParentID       string            `json:"-"`
+	ActorID        string            `json:"-"`
+	ActorType      string            `json:"-"`
+	IdempotencyKey string            `json:"-"`
+	Kind           work.Kind         `json:"kind,omitempty"`
+	Title          string            `json:"title,omitempty"`
+	TemplateID     string            `json:"template,omitempty"`
+	Queue          work.Queue        `json:"queue,omitempty"`
 	// Goal may leave subject_refs and constraints empty to inherit.
 	Goal work.GoalSpec `json:"goal"`
 	// DependsOn are Works (typically siblings) the child waits for.
@@ -79,7 +80,7 @@ func (s *Service) CreateChild(ctx context.Context, req ChildRequest) (work.Work,
 		}
 		req.Goal.Labels["parent_generation"] = strconv.Itoa(parent.Generation)
 	}
-	n := work.NewChild{ParentID: parent.ID, ParentGeneration: parent.Generation, Work: work.NewWork{TenantID: req.TenantID, Kind: kind, Title: req.Title, Goal: req.Goal,
+	n := work.NewChild{Scope: req.Scope, ParentID: parent.ID, ParentGeneration: parent.Generation, Work: work.NewWork{TenantID: req.TenantID, Kind: kind, Title: req.Title, Goal: req.Goal,
 		Template: tpl, Queue: req.Queue, ActorType: actorType, ActorID: req.ActorID, IdempotencyKey: req.IdempotencyKey,
 		Subjects: []work.SubjectLink{{Kind: "parent_work", ID: parent.ID}}, Now: s.Clock.Now()}}
 	for _, d := range req.DependsOn {
@@ -97,8 +98,8 @@ func (s *Service) CreateChild(ctx context.Context, req ChildRequest) (work.Work,
 }
 
 // AddDependency adds an edge between two Works of the tenant.
-func (s *Service) AddDependency(ctx context.Context, tenantID string, dep work.Dependency, expectedVersion int64) error {
-	err := s.Store.AddDependency(ctx, tenantID, dep, expectedVersion)
+func (s *Service) AddDependency(ctx context.Context, tenantID string, dep work.Dependency, expectedVersion int64, scope work.SubjectScope) error {
+	err := s.Store.AddDependencyInScope(ctx, tenantID, dep, expectedVersion, scope)
 	switch {
 	case err == nil:
 		s.Metrics.graph("dependency_added")

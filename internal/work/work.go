@@ -353,7 +353,8 @@ type NewEvent struct {
 
 // Errors returned by stores. They map onto HTTP status codes in the API.
 var (
-	ErrNotFound            = errors.New("work not found")                               // 404
+	ErrNotFound            = errors.New("work not found") // 404
+	ErrResourceScope       = errors.New("resource outside Work scope")
 	ErrVersionConflict     = errors.New("work version conflict")                        // 409
 	ErrIdempotencyConflict = errors.New("idempotency key reused with other parameters") // 409
 	ErrCauseConflict       = errors.New("incident cause already linked")                // 409

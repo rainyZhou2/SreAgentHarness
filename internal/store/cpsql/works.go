@@ -159,6 +159,32 @@ func (s *Store) lockWork(ctx context.Context, tx *sql.Tx, tenantID, workID strin
 		tenantID, workID))
 }
 
+func (s *Store) goalSubjectRows(column string) string {
+	if s.d == Postgres {
+		return "jsonb_array_elements_text(COALESCE(NULLIF(" + column + "::jsonb->'subject_refs','null'::jsonb),'[]'::jsonb)) AS refs(value)"
+	}
+	return "json_each(" + column + ",'$.subject_refs') AS refs"
+}
+
+// GoalSubjectRefs includes past generations for reads that span the Work's history.
+func (s *Store) GoalSubjectRefs(ctx context.Context, tenantID, workID string) ([]string, error) {
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT DISTINCT refs.value FROM work_goals g CROSS JOIN `+s.goalSubjectRows("g.goal")+
+		` WHERE g.tenant_id=? AND g.work_id=?`), tenantID, workID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []string
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, rows.Err()
+}
+
 // ListWorks lists Works newest-updated first.
 func (s *Store) ListWorks(ctx context.Context, f work.Filter) ([]work.Work, error) {
 	if f.Limit <= 0 || f.Limit > 200 {
@@ -190,6 +216,21 @@ func (s *Store) ListWorks(ctx context.Context, f work.Filter) ([]work.Work, erro
 	if f.Subject != "" {
 		where = append(where, `id IN (SELECT work_id FROM work_subject_links WHERE tenant_id=? AND subject_kind='subject' AND subject_id=?)`)
 		args = append(args, f.TenantID, f.Subject)
+	}
+	if len(f.SubjectPatterns) != 0 {
+		// Filter the goal in this row. Subject links also include past generations.
+		source := s.goalSubjectRows("agent_works.goal")
+		var matches []string
+		for _, pattern := range f.SubjectPatterns {
+			if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+				matches = append(matches, "substr(refs.value,1,length(CAST(? AS TEXT)))=?")
+				args = append(args, prefix, prefix)
+			} else {
+				matches = append(matches, "refs.value=?")
+				args = append(args, pattern)
+			}
+		}
+		where = append(where, "NOT EXISTS (SELECT 1 FROM "+source+" WHERE NOT ("+strings.Join(matches, " OR ")+"))")
 	}
 	if f.BeforeUpdated != nil {
 		where = append(where, "(updated_at < ? OR (updated_at = ? AND id < ?))")
@@ -223,7 +264,7 @@ func (s *Store) PostmortemsFor(ctx context.Context, tenantID, sourceWorkID strin
 	if s.d == Postgres {
 		sourceExpr = "(goal::jsonb->'labels'->>'source_work')"
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works
 		WHERE tenant_id=? AND `+sourceExpr+`=? ORDER BY created_at DESC, id DESC LIMIT 201`), tenantID, sourceWorkID)
 	if err != nil {
 		return nil, err

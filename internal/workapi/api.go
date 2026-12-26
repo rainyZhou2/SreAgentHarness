@@ -302,8 +302,59 @@ func queryTime(w http.ResponseWriter, r *http.Request, name string, def time.Tim
 	return t.UTC(), true
 }
 
-// sub serves a list below a Work after checking the Work exists in the
-// caller's tenant.
+func (a *API) checkSubjects(w http.ResponseWriter, r *http.Request, p auth.Principal, act, id string, refs []string) bool {
+	for _, ref := range refs {
+		if !p.AllowsResource(ref) {
+			a.outOfScope(w, r, p, act, "work", id, "the Work is outside the caller's scope")
+			return false
+		}
+	}
+	return true
+}
+
+func (a *API) readWork(w http.ResponseWriter, r *http.Request, p auth.Principal) (work.Work, bool) {
+	wk, err := a.Store.GetWork(r.Context(), p.Tenant, r.PathValue("id"))
+	if err != nil {
+		a.fail(w, r, err)
+		return work.Work{}, false
+	}
+	return wk, a.checkSubjects(w, r, p, "work.read", wk.ID, wk.Goal.SubjectRefs)
+}
+
+type goalHistory interface {
+	GoalSubjectRefs(context.Context, string, string) ([]string, error)
+}
+
+// Check after reading a page so a concurrent replan cannot expose new subjects.
+func historyScope(ctx context.Context, ledger goalHistory, p auth.Principal, id string) error {
+	if p.Scope == nil || len(p.Scope.Resources) == 0 {
+		return nil
+	}
+	refs, err := ledger.GoalSubjectRefs(ctx, p.Tenant, id)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if !p.AllowsResource(ref) {
+			return work.ErrResourceScope
+		}
+	}
+	return nil
+}
+
+func (a *API) checkHistory(w http.ResponseWriter, r *http.Request, p auth.Principal, id string) bool {
+	err := historyScope(r.Context(), a.Store, p, id)
+	if errors.Is(err, work.ErrResourceScope) {
+		a.outOfScope(w, r, p, "work.history", "work", id, "the Work history is outside the caller's scope")
+		return false
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return false
+	}
+	return true
+}
+
 func (a *API) sub(fn func(ctx context.Context, tenant, workID string) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, ok := principal(w, r)
@@ -311,13 +362,15 @@ func (a *API) sub(fn func(ctx context.Context, tenant, workID string) (any, erro
 			return
 		}
 		id := r.PathValue("id")
-		if _, err := a.Store.GetWork(r.Context(), p.Tenant, id); err != nil {
-			a.fail(w, r, err)
+		if _, ok := a.readWork(w, r, p); !ok {
 			return
 		}
 		items, err := fn(r.Context(), p.Tenant, id)
 		if err != nil {
 			a.fail(w, r, err)
+			return
+		}
+		if !a.checkHistory(w, r, p, id) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -362,6 +415,9 @@ func (a *API) createWork(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
+	if !a.checkSubjects(w, r, p, "work.create", wk.ID, wk.Goal.SubjectRefs) {
+		return
+	}
 	code := http.StatusOK
 	if created {
 		code = http.StatusCreated
@@ -403,6 +459,13 @@ func (a *API) listWorks(w http.ResponseWriter, r *http.Request) {
 		}
 		f.BeforeUpdated = &t
 	}
+	if f.Subject != "" && !p.AllowsResource(f.Subject) {
+		a.outOfScope(w, r, p, "work.list", "subject", f.Subject, "the subject filter is outside the caller's scope")
+		return
+	}
+	if p.Scope != nil {
+		f.SubjectPatterns = p.Scope.Resources
+	}
 	items, err := a.Store.ListWorks(r.Context(), f)
 	if err != nil {
 		a.fail(w, r, err)
@@ -421,9 +484,8 @@ func (a *API) getWork(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	wk, err := a.Store.GetWork(r.Context(), p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
+	wk, ok := a.readWork(w, r, p)
+	if !ok {
 		return
 	}
 	etag(w, wk.Version)
@@ -436,14 +498,16 @@ func (a *API) workEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if _, err := a.Store.GetWork(r.Context(), p.Tenant, id); err != nil {
-		a.fail(w, r, err)
+	if _, ok := a.readWork(w, r, p); !ok {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
 	evs, err := a.Store.ListWorkEvents(r.Context(), p.Tenant, id, after, queryInt(r, "limit", 200, 1000))
 	if err != nil {
 		a.fail(w, r, err)
+		return
+	}
+	if !a.checkHistory(w, r, p, id) {
 		return
 	}
 	next := after
@@ -465,8 +529,10 @@ func (a *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if _, err := a.Store.GetWork(r.Context(), p.Tenant, id); err != nil {
-		a.fail(w, r, err)
+	if _, ok := a.readWork(w, r, p); !ok {
+		return
+	}
+	if !a.checkHistory(w, r, p, id) {
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -506,6 +572,13 @@ func (a *API) streamEvents(w http.ResponseWriter, r *http.Request) {
 	lastBeat := time.Now()
 	for {
 		evs, err := a.Store.ListWorkEvents(ctx, p.Tenant, id, after, 200)
+		if err == nil && len(evs) > 0 {
+			err = historyScope(ctx, a.Store, p, id)
+			if errors.Is(err, work.ErrResourceScope) {
+				a.audit(ctx, p, "work.stream", "work", id, "denied", nil)
+				return
+			}
+		}
 		if err != nil {
 			if ctx.Err() == nil {
 				fmt.Fprintf(w, "event: error\ndata: {\"error\":\"store\"}\n\n")
@@ -571,6 +644,11 @@ func (a *API) command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.TenantID, req.WorkID, req.ActorID, req.IdempotencyKey, req.ExpectedVersion = p.Tenant, r.PathValue("id"), p.Subject, key, version
+	if p.Scope != nil && len(p.Scope.Resources) > 0 {
+		if _, ok := a.readWork(w, r, p); !ok {
+			return
+		}
+	}
 	if len(req.Payload) > 0 && p.Scope != nil {
 		var cp orchestration.CommandPayload
 		if err := json.Unmarshal(req.Payload, &cp); err == nil && cp.Goal != nil {
@@ -585,6 +663,9 @@ func (a *API) command(w http.ResponseWriter, r *http.Request) {
 	wk, err := a.Service.Command(r.Context(), req)
 	if err != nil {
 		a.fail(w, r, err)
+		return
+	}
+	if !a.checkSubjects(w, r, p, "work.command", wk.ID, wk.Goal.SubjectRefs) {
 		return
 	}
 	a.log().Info("work command", "tenant", p.Tenant, "work_id", wk.ID, "command", req.Type, "actor", p.Subject)
@@ -931,14 +1012,52 @@ func (a *API) getSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // ---- actions ----
 
+func (a *API) listWorkActions(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	wk, ok := a.readWork(w, r, p)
+	if !ok {
+		return
+	}
+	records, err := a.Store.ListActions(r.Context(), p.Tenant, wk.ID)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	if !a.checkHistory(w, r, p, wk.ID) {
+		return
+	}
+	for _, rec := range records {
+		if !p.AllowsResource(rec.TargetRef) {
+			a.outOfScope(w, r, p, "action.list", "work", wk.ID, "an action target is outside the caller's scope")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": records})
+}
+
+func (a *API) readAction(w http.ResponseWriter, r *http.Request, p auth.Principal, act string) (action.Record, bool) {
+	rec, err := a.Store.GetAction(r.Context(), p.Tenant, r.PathValue("id"))
+	if err != nil {
+		a.fail(w, r, err)
+		return action.Record{}, false
+	}
+	if !p.AllowsResource(rec.TargetRef) {
+		a.outOfScope(w, r, p, act, "action", rec.ID, "target is outside caller scope")
+		return action.Record{}, false
+	}
+	return rec, true
+}
+
 func (a *API) getAction(w http.ResponseWriter, r *http.Request) {
 	p, ok := principal(w, r)
 	if !ok {
 		return
 	}
-	rec, err := a.Store.GetAction(r.Context(), p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
+	rec, ok := a.readAction(w, r, p, "action.read")
+	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)
@@ -949,13 +1068,8 @@ func (a *API) getApprovalCard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rec, err := a.Store.GetAction(r.Context(), p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	if !p.AllowsResource(rec.TargetRef) {
-		a.outOfScope(w, r, p, "action.approval_card", "action", rec.ID, "target is outside caller scope")
+	rec, ok := a.readAction(w, r, p, "action.approval_card")
+	if !ok {
 		return
 	}
 	var desc *action.Descriptor
@@ -984,9 +1098,8 @@ func (a *API) actionEffects(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rec, err := a.Store.GetAction(r.Context(), p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
+	rec, ok := a.readAction(w, r, p, "action.effects")
+	if !ok {
 		return
 	}
 	effects, err := a.Store.KernelEffects(r.Context(), p.Tenant, action.EffectTargets(rec.TargetRef), false, 100)
@@ -1352,16 +1465,22 @@ func (a *API) postmortemFor(w http.ResponseWriter, r *http.Request, act string) 
 		a.fail(w, r, err)
 		return p, wk, postmortem.Report{}, false
 	}
-	for _, ref := range wk.Goal.SubjectRefs {
-		if !p.AllowsResource(ref) {
-			a.outOfScope(w, r, p, act, "work", wk.ID, "the Work is outside the caller's scope")
-			return p, wk, postmortem.Report{}, false
-		}
+	if !a.checkSubjects(w, r, p, act, wk.ID, wk.Goal.SubjectRefs) {
+		return p, wk, postmortem.Report{}, false
 	}
 	rep, err := a.Postmortems.Build(r.Context(), p.Tenant, wk.ID)
 	if err != nil {
 		a.fail(w, r, err)
 		return p, wk, rep, false
+	}
+	if !a.checkHistory(w, r, p, wk.ID) {
+		return p, wk, postmortem.Report{}, false
+	}
+	for _, rec := range rep.Actions {
+		if !p.AllowsResource(rec.Target) {
+			a.outOfScope(w, r, p, act, "work", wk.ID, "an action target is outside the caller's scope")
+			return p, wk, postmortem.Report{}, false
+		}
 	}
 	return p, wk, rep, true
 }

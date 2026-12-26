@@ -372,3 +372,41 @@ func TestOperatorEvidence(t *testing.T) {
 		t.Fatalf("over budget: %d %v", c, out)
 	}
 }
+
+func TestScopedWorkUpdatesRejectBeforeMutation(t *testing.T) {
+	e := newSecEnv(t)
+	op := caller{user: "oncall", roles: "operator"}
+	limited := caller{user: "search", roles: "operator", scope: `{"resources":["service://prod/search"]}`}
+	create := func(subject string) string {
+		t.Helper()
+		body := map[string]any{"kind": "incident", "goal": map[string]any{"intent": "investigate", "subject_refs": []string{"service://prod/" + subject}}}
+		code, v := e.do(op, "POST", "/api/works", body, "Idempotency-Key", subject)
+		if code != http.StatusCreated {
+			t.Fatalf("create %d %v", code, v)
+		}
+		return v["id"].(string)
+	}
+	search, checkout := create("search"), create("checkout")
+	for _, tc := range []struct {
+		id, route string
+		body      map[string]any
+	}{
+		{checkout, "dependencies", map[string]any{"upstream_work_id": search}},
+		{search, "dependencies", map[string]any{"upstream_work_id": checkout}},
+		{checkout, "children", map[string]any{"title": "inherits subjects"}},
+		{search, "children", map[string]any{"title": "cross-scope dependency", "depends_on": []map[string]string{{"work_id": checkout}}}},
+		{checkout, "commands", map[string]any{"type": "cancel"}},
+	} {
+		code, _ := e.do(limited, "POST", "/api/works/"+tc.id+"/"+tc.route, tc.body, "If-Match", `"1"`, "Idempotency-Key", "scope-"+tc.route)
+		if code != http.StatusForbidden {
+			t.Errorf("%s returned %d", tc.route, code)
+		}
+	}
+	for _, id := range []string{search, checkout} {
+		_, g := e.do(op, "GET", "/api/work-graphs/"+id, nil)
+		_, wk := e.do(op, "GET", "/api/works/"+id, nil)
+		if g["edges"] != nil || len(g["nodes"].([]any)) != 1 || wk["version"] != float64(1) {
+			t.Errorf("denied operation changed graph %v or version %v", g, wk["version"])
+		}
+	}
+}

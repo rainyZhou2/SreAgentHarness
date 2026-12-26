@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/experience"
@@ -82,6 +83,32 @@ func TestIncidentReportAcrossPages(t *testing.T) {
 		result, err = s.IncidentReport(ctx, q)
 		if err != nil || result.Incidents != 0 {
 			t.Fatal(result, err)
+		}
+	})
+}
+
+func TestScopedWorkPage(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx := context.Background()
+		w := mustCreate(t, s, tenant())
+		n := newWork(w.TenantID, "mixed")
+		n.Goal.SubjectRefs = append(n.Goal.SubjectRefs, "service://other/x")
+		n.Now = t0.Add(time.Minute)
+		if _, _, err := s.CreateWork(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			patterns []string
+			count    int
+		}{
+			{nil, 2}, {[]string{"*"}, 2}, {[]string{"service://prod/*"}, 1},
+			{[]string{"service://prod/checkout"}, 1}, {[]string{"service://prod/checkout", "service://other/*"}, 2},
+			{[]string{"service://prod/_*"}, 0}, {[]string{"service://Prod/*"}, 0},
+		} {
+			items, err := s.ListWorks(ctx, work.Filter{TenantID: w.TenantID, SubjectPatterns: tc.patterns})
+			if err != nil || len(items) != tc.count || tc.count == 1 && items[0].ID != w.ID {
+				t.Fatalf("%v matched %d: %v", tc.patterns, len(items), err)
+			}
 		}
 	})
 }

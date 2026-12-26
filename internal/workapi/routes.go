@@ -93,9 +93,7 @@ func (a *API) routes() []route {
 		{pattern: "GET /api/works/{id}/outcomes", role: auth.Viewer, handler: a.sub(func(ctx context.Context, t, id string) (any, error) {
 			return a.Store.ListOutcomes(ctx, t, id, 100)
 		})},
-		{pattern: "GET /api/works/{id}/actions", role: auth.Viewer, handler: a.sub(func(ctx context.Context, t, id string) (any, error) {
-			return a.Store.ListActions(ctx, t, id)
-		})},
+		{pattern: "GET /api/works/{id}/actions", role: auth.Viewer, handler: a.listWorkActions},
 		{pattern: "GET /api/works/{id}/assignments", role: auth.Viewer, handler: a.sub(func(ctx context.Context, t, id string) (any, error) {
 			return a.assignments(ctx, t, id)
 		})},
