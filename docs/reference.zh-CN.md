@@ -128,7 +128,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 在升级到 0047 或回退旧版本前，暂停分池扩容和切流，核对未结预留。旧实例不会参与新增的容量锁。所有派发实例升级并连接同一个 PostgreSQL 控制库后，再按[分池扩容步骤](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容)恢复派发。
 
-先运行 `harness migrate` 至 [0048_incident_duty](../migrations/0048_incident_duty.sql)，所有写入实例统一版本后再配置值班策略。此迁移新增值班表和到期索引，无需批量回填。分池伸缩执行器升级到 v5，旧待执行提案需重新审批，已下发操作先核对结果。回退前核对在途通报、停止调度并移除新配置，保留 0048 结构。0041、0044、0045、0046 和 0047 的启动兼容视图只覆盖迁移历史，旧实例无法维护人员和投递状态。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
+先备份并运行 `harness migrate` 至 [0049_improvement_deadlines](../migrations/0049_improvement_deadlines.sql)。本次升级回填未结整改期限并创建到期及来源索引，预留写锁和复制延迟窗口。混合部署和回退时暂停整改写入，保留新增列和索引，恢复后复核未结期限。所有写入实例统一版本后再配置值班策略。[0048](../migrations/0048_incident_duty.sql) 新增值班表和到期索引，无需批量回填。分池伸缩执行器升级到 v5，旧待执行提案需重新审批，已下发操作先核对结果。回退前核对在途通报、停止调度并移除新配置，保留 0049 结构。0041、0044、0045、0046、0047 和 0048 的启动兼容视图只覆盖迁移历史，旧实例无法维护人员和投递状态。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
 
 ## 生产控制平面
 
