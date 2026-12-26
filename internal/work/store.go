@@ -343,13 +343,7 @@ func PrepareOutcome(w Work, input outcome.Evaluation, now time.Time, success boo
 	if e.Verdict == outcome.Satisfied && e.RawVerdict != outcome.Satisfied {
 		return e, invalidf("SATISFIED outcome requires a SATISFIED raw verdict")
 	}
-	spec := w.Goal.Success
-	if spec == nil && len(w.Template.Stages) > 0 {
-		last := w.Template.Stages[len(w.Template.Stages)-1]
-		if last.Type == StageVerify && last.Verify != nil {
-			spec = last.Verify.Spec
-		}
-	}
+	spec := w.SuccessSpec()
 	if success && spec != nil {
 		if err := e.ValidateSpec(*spec); err != nil {
 			return e, invalidf("SUCCEEDED requires the current goal outcome: %v", err)

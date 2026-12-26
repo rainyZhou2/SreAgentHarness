@@ -151,7 +151,7 @@ func (e *Evaluator) Score(ctx context.Context, tenantID, workID string) (Scoreca
 		return sc, err
 	}
 
-	e.outcomes(&sc, w, evals)
+	e.outcomes(&sc, w, w.CurrentOutcomes(evals))
 	ledger, err := e.Ledger.ListEvidence(ctx, tenantID, workID, evidence.MaxDecisionEvidence)
 	if err != nil {
 		return sc, err
@@ -200,7 +200,7 @@ func (e *Evaluator) outcomes(sc *Scorecard, w work.Work, evals []outcome.Evaluat
 		}
 		if sc.Verified != nil {
 			sc.VerifiedBy = "machine"
-			if last.SpecHash == "human" {
+			if !w.MachineSuccess() {
 				sc.VerifiedBy = "human"
 			}
 		}

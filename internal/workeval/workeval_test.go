@@ -67,6 +67,21 @@ func TestScoreHealthyWork(t *testing.T) {
 		links: []work.RunLink{{RunID: "r1", CostMicros: 250000}, {RunID: "r2", CostMicros: 50000}},
 		evs:   []evidence.Record{{ID: "ev1", TrustTier: "T3"}, {ID: "ev2", TrustTier: "T4"}},
 		hyps:  []evidence.Hypothesis{{Key: "h2", Status: evidence.HypRefuted}}}
+	w := f.works["w"]
+	w.Goal.Success = &outcome.Spec{Version: 1, AllOf: []outcome.Objective{
+		{ID: "err", Kind: outcome.KindMetric, Metric: &outcome.MetricExpr{Source: "metrics", Query: "err", Operator: outcome.OpLT, Threshold: 0.01}},
+		{ID: "lat", Kind: outcome.KindMetric, Optional: true, Metric: &outcome.MetricExpr{Source: "metrics", Query: "lat", Operator: outcome.OpLT, Threshold: 1}},
+	}}
+	f.works["w"] = w
+	f.evals[1].Objectives = append(f.evals[1].Objectives, outcome.ObjectiveResult{ID: "lat", Optional: true, Verdict: outcome.NotSatisfied})
+	for i := range f.evals {
+		ev := &f.evals[i]
+		ev.WorkID, ev.TenantID, ev.Generation, ev.SpecHash = w.ID, w.TenantID, w.Generation, w.Goal.Success.Hash()
+		ev.RawVerdict, ev.EvaluatedAt = ev.Verdict, closed.Add(-time.Duration(i)*time.Minute)
+		for j := range ev.Objectives {
+			ev.Objectives[j].Kind = outcome.KindMetric
+		}
+	}
 	_, supported, err := evidence.Adjudicate(evidence.DecisionScope{TenantID: "t", WorkID: "w", Generation: 1}, []evidence.ResultEnvelope{{RunID: "r", Status: "COMPLETED", Hypotheses: []evidence.ResultHypothesis{{Statement: "cause", Supports: []string{"ev1"}}}}}, []evidence.Record{{ID: "ev1", TenantID: "t", WorkID: "w", TrustTier: "T3", Quality: evidence.QualityValid, Relation: evidence.RelSupports, CapturedAt: t0, ContentHash: "observation"}}, t0)
 	if err != nil {
 		t.Fatal(err)

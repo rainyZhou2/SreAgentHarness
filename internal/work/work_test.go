@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/outcome"
 )
@@ -201,6 +202,31 @@ func TestCausalLinksAndCreateHash(t *testing.T) {
 	} {
 		if _, err := CausalLinks(bad); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid causal links accepted: %+v: %v", bad, err)
+		}
+	}
+}
+
+func TestCurrentOutcomesMatchStoredTimestampPrecision(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	closed := start.Add(time.Second)
+	w := Work{ID: "w", TenantID: "t", Generation: 2, CreatedAt: start, ClosedAt: &closed}
+	ev := outcome.Evaluation{TenantID: "t", WorkID: "w", Generation: 2, SpecHash: "human", Verdict: outcome.Satisfied, RawVerdict: outcome.Satisfied, EvaluatedAt: closed.Add(999 * time.Nanosecond),
+		Objectives: []outcome.ObjectiveResult{{ID: "human_confirmation", Kind: outcome.KindHuman, Verdict: outcome.Satisfied}}}
+	if len(w.CurrentOutcomes([]outcome.Evaluation{ev})) != 1 {
+		t.Fatal("SQL rounds timestamps to microseconds but outcome JSON retains nanoseconds")
+	}
+	for _, mutate := range []func(*outcome.Evaluation){
+		func(e *outcome.Evaluation) { e.Generation-- },
+		func(e *outcome.Evaluation) { e.WorkID = "another" },
+		func(e *outcome.Evaluation) { e.TenantID = "other" },
+		func(e *outcome.Evaluation) { e.EvaluatedAt = closed.Add(time.Microsecond) },
+		func(e *outcome.Evaluation) { e.SpecHash = "another" },
+		func(e *outcome.Evaluation) { future := closed.Add(time.Second); e.SatisfiedSince = &future },
+	} {
+		other := ev
+		mutate(&other)
+		if len(w.CurrentOutcomes([]outcome.Evaluation{other})) != 0 {
+			t.Fatalf("accepted unrelated proof: %+v", other)
 		}
 	}
 }

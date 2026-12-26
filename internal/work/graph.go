@@ -193,19 +193,26 @@ func machineSuccess(input *outcome.Spec) (*outcome.Spec, error) {
 	if err := spec.Normalize(); err != nil {
 		return nil, invalidf("invalid machine success goal: %v", err)
 	}
+	if err := checkMachineObjectives(spec); err != nil {
+		return nil, err
+	}
+	return &spec, nil
+}
+
+func checkMachineObjectives(spec outcome.Spec) error {
 	required := false
 	for _, objectives := range [][]outcome.Objective{spec.AllOf, spec.AnyOf} {
 		for _, objective := range objectives {
 			if objective.Kind == outcome.KindHuman {
-				return nil, invalidf("machine success goals cannot contain human objectives")
+				return invalidf("machine success goals cannot contain human objectives")
 			}
 			required = required || !objective.Optional
 		}
 	}
 	if !required {
-		return nil, invalidf("a machine success goal needs a required objective")
+		return invalidf("a machine success goal needs a required objective")
 	}
-	return &spec, nil
+	return nil
 }
 
 // GraphSpec is the optional graph of a template (template_version 2): the
