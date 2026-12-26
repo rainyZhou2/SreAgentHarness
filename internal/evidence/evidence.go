@@ -54,6 +54,7 @@ type Record struct {
 	OccurredFrom *time.Time `json:"occurred_from,omitempty"`
 	OccurredTo   *time.Time `json:"occurred_to,omitempty"`
 	CapturedAt   time.Time  `json:"captured_at"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 	TrustTier    string     `json:"trust_tier"`
 	Redaction    string     `json:"redaction_level,omitempty"`
 	Claims       []string   `json:"claims,omitempty"`
@@ -128,6 +129,12 @@ func (r Record) Group() string {
 	return r.ContentHash
 }
 
+// UsableAt respects the observation's half-open validity interval. Older
+// records have no declared expiry and still require explicit valid quality.
+func (r Record) UsableAt(at time.Time) bool {
+	return r.Usable() && !r.CapturedAt.IsZero() && !r.CapturedAt.After(at) && (r.ExpiresAt == nil || at.Before(*r.ExpiresAt))
+}
+
 // Limits.
 const (
 	MaxSummary    = 2000
@@ -176,6 +183,9 @@ func (r *Record) Normalize(now time.Time) error {
 	}
 	if r.CapturedAt.IsZero() {
 		r.CapturedAt = now
+	}
+	if r.ExpiresAt != nil && !r.ExpiresAt.After(r.CapturedAt) {
+		return fmt.Errorf("%w: expires_at must follow captured_at", ErrInvalid)
 	}
 	if r.ID == "" {
 		r.ID = cpkit.NewID()

@@ -119,6 +119,8 @@ func synthesize(scope DecisionScope, envs []ResultEnvelope, ledger []Record, at 
 						f.Rejected = append(f.Rejected, ref+": "+err.Error())
 					case rec.CapturedAt.IsZero() || rec.CapturedAt.After(at):
 						f.Rejected = append(f.Rejected, ref+": captured after the investigation")
+					case rec.ExpiresAt != nil && !at.Before(*rec.ExpiresAt):
+						f.Rejected = append(f.Rejected, ref+": evidence expired")
 					case !rec.Usable() || rec.Kind == KindInference:
 						f.Rejected = append(f.Rejected, ref+": evidence is "+rec.Quality)
 					case rec.TrustTier != "T1" && rec.TrustTier != "T2" && rec.TrustTier != "T3":

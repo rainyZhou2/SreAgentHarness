@@ -30,7 +30,7 @@ func (o *Orchestrator) captureSnapshot(ctx context.Context, w *work.Work) pinned
 	if o.Store != nil {
 		if existing, err := o.Store.ListEvidence(ctx, w.TenantID, w.ID, 50); err == nil {
 			for _, rec := range existing {
-				if rec.Usable() {
+				if rec.UsableAt(now) {
 					hadValidEvidence = true
 					break
 				}

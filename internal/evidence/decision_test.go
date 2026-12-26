@@ -249,3 +249,30 @@ func TestCurrentHypothesisCannotChangeAdjudicatedClaim(t *testing.T) {
 		}
 	}
 }
+
+func TestExpirationInvalidatesLiveDecisionButPreservesReplay(t *testing.T) {
+	at := time.Unix(100, 0).UTC()
+	until := at.Add(time.Minute)
+	scope := DecisionScope{TenantID: "t", WorkID: "w", Generation: 1}
+	rec := Record{ID: "id", TenantID: "t", WorkID: "w", SourceType: SourceHuman, SourceRef: "obs://source", Quality: QualityValid, Relation: RelCausedBy, CapturedAt: at, ExpiresAt: &at}
+	if err := rec.Normalize(at); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid validity interval: %v", err)
+	}
+	rec.ExpiresAt = &until
+	if err := rec.Normalize(at); err != nil {
+		t.Fatal(err)
+	}
+	env := []ResultEnvelope{{RunID: "r", Status: "COMPLETED", Hypotheses: []ResultHypothesis{{Statement: "cause", Status: "VERIFIED", Supports: []string{"evidence:id"}}}}}
+	records := []Record{rec}
+	_, hs, err := Adjudicate(scope, env, records, at)
+	if err != nil || len(hs) != 1 || hs[0].Decision.Verdict != DecisionConfirmed || !hs[0].ValidDecisionFor(scope, records, until.Add(-1)) || hs[0].ValidDecisionFor(scope, records, until) {
+		t.Fatalf("live validity: %+v %v", hs, err)
+	}
+	if d, err := ReplayDecision(*hs[0].Decision); err != nil || d.Verdict != DecisionConfirmed {
+		t.Fatalf("historical decision: %+v %v", d, err)
+	}
+	_, hs, err = Adjudicate(scope, env, records, until)
+	if err != nil || len(hs) != 1 || hs[0].Decision.Verdict != DecisionInconclusive {
+		t.Fatalf("expired support accepted: %+v %v", hs, err)
+	}
+}

@@ -1,6 +1,7 @@
 package evidence
 
 import (
+	"slices"
 	"time"
 
 	"go-sre-harness/internal/cpkit"
@@ -20,6 +21,11 @@ func (h Hypothesis) ValidDecisionFor(scope DecisionScope, ledger []Record, at ti
 	input := decisionInput(scope, h.Key, d.Input.Results, ledger, at)
 	// Only the observation horizon changes. New relevant evidence invalidates
 	// the old decision; readers never manufacture a replacement verdict.
+	for _, r := range input.Evidence {
+		if r.ExpiresAt != nil && r.ExpiresAt.After(d.AdjudicatedAt) && !at.Before(*r.ExpiresAt) && slices.Contains(d.AcceptedEvidenceRefs, "evidence:"+r.ID) {
+			return false
+		}
+	}
 	input.At = d.AdjudicatedAt
 	digest, err := cpkit.Hash(input)
 	return err == nil && digest == d.InputDigest
