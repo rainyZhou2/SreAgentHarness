@@ -59,11 +59,21 @@ func (s *Store) ChangesFor(ctx context.Context, tenantID string, subjects []stri
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	return s.changesFor(ctx, tenantID, subjects, from, to, limit, "")
+}
+
+func (s *Store) changesFor(ctx context.Context, tenantID string, subjects []string, from, to time.Time, limit int, category string) ([]impact.Change, error) {
 	args := append([]any{tenantID}, anys(subjects)...)
-	args = append(args, s.t(from), s.t(to), limit)
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT DISTINCT r.record, r.started_at FROM change_subjects cs
+	args = append(args, s.t(from), s.t(to))
+	condition := ""
+	if category != "" {
+		condition = " AND r.category=?"
+		args = append(args, category)
+	}
+	args = append(args, limit)
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT DISTINCT r.record, r.started_at FROM change_subjects cs
 		JOIN change_records r ON r.tenant_id = cs.tenant_id AND r.change_id = cs.change_id
-		WHERE cs.tenant_id=? AND cs.subject_ref IN (`+placeholders(len(subjects))+`) AND cs.started_at >= ? AND cs.started_at <= ?
+		WHERE cs.tenant_id=? AND cs.subject_ref IN (`+placeholders(len(subjects))+`) AND cs.started_at >= ? AND cs.started_at <= ?`+condition+`
 		ORDER BY r.started_at DESC LIMIT ?`), args...)
 	if err != nil {
 		return nil, err
