@@ -5,6 +5,8 @@
  * generated bindings are build output that must not be edited.
  */
 
+import type { IncidentHandoff } from "./incident";
+
 export interface Credentials {
   mode?: string;
   tenant?: string;
@@ -214,6 +216,7 @@ export interface WorkSummary {
 }
 
 export interface WorkViewData {
+  incident?: IncidentHandoff;
   work: WorkSummary;
   waiting_on?: string;
   controls?: string[];

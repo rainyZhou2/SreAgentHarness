@@ -16,6 +16,7 @@ import { qk } from "../../lib/queryKeys";
 import { workStatusKey, workStatusTone } from "../../lib/status";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
+import { HandoffPanel } from "./HandoffPanel";
 import "./WorksInbox.css";
 
 const FILTERS: WorksFilter[] = ["active", "closed", "all"];
@@ -244,6 +245,14 @@ export function WorksInbox() {
                 </span>
                 {work.version !== undefined ? <span className="mono">v{work.version}</span> : null}
               </div>
+
+              {detail?.incident && !view.isError ? (
+                <HandoffPanel
+                  incident={detail.incident}
+                  refreshing={view.isFetching}
+                  onRefresh={() => void view.refetch()}
+                />
+              ) : null}
 
               {goalText(work) !== "" ? (
                 <section>

@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { ConnectionContext, type ConnectionContextValue } from "../features/connect/ConnectionContext";
+import { parseWorkView } from "../bridge/schemas";
 import { WorksInbox } from "../features/works/WorksInbox";
 import { installMockBridge } from "./bridge";
 import { testSettings, testWhoami } from "./fixtures";
@@ -154,5 +155,95 @@ describe("WorksInbox", () => {
     await waitFor(() =>
       expect(decideAction).toHaveBeenCalledWith("act-99", true, "sha256:pinned-intent-99", ""),
     );
+  });
+});
+
+const handoverWork = {
+  id: "handover-1", generation: 3, kind: "incident", status: "BLOCKED", title: "Gateway latency",
+};
+const incidentSnapshot = {
+  work_id: handoverWork.id,
+  generation: 3,
+  recovery: { status: "INSUFFICIENT_EVIDENCE" },
+  rca: { status: "INCONCLUSIVE" },
+  postmortem: { status: "REVIEW_REQUIRED" },
+  projected_at: "2026-12-13T06:00:00Z",
+  handoff: {
+    checks: ["RECONCILE_EFFECT", "RESTORE_TELEMETRY", "OVERDUE_FOLLOW_UP"],
+    actions: [{
+      work_id: "child-1", action_id: "act-2", name: "deployment.scale",
+      state: "EFFECT_UNKNOWN", check: "RECONCILE_EFFECT",
+    }],
+    follow_ups: [{
+      work_id: "follow-1", title: "Restore the west-region probe", owner: "search-oncall",
+      due: "2026-12-13T04:00:00Z", overdue: true, status: "ACTIVE",
+    }],
+  },
+};
+
+describe("Incident handoff", () => {
+  it("presents a read-only incident handoff in the selected language", async () => {
+    installMockBridge({
+      ListWorks: async () => ({ items: [handoverWork] }),
+      WorkView: async () => ({ work: handoverWork, view: { incident: incidentSnapshot } }),
+    });
+    renderWithProviders(
+      <ConnectionContext.Provider value={connection}>
+        <WorksInbox />
+      </ConnectionContext.Provider>,
+      { locale: "zh" },
+    );
+    expect(await screen.findByText("值班交接")).toBeInTheDocument();
+    expect(screen.getByText("证据不足")).toBeInTheDocument();
+    expect(screen.getByText(/核实未知操作结果/)).toBeInTheDocument();
+    expect(screen.getByText(/search-oncall/)).toBeInTheDocument();
+    expect(screen.getByText(/act-2/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "批准" })).toBeNull();
+  });
+
+  it("flags partial history and refreshes the snapshot without dispatching actions", async () => {
+    const snapshot = { ...incidentSnapshot, handoff: { checks: [], incomplete: true } };
+    const workView = vi.fn(async () => ({ work: handoverWork, view: { incident: snapshot } }));
+    installMockBridge({
+      ListWorks: async () => ({ items: [handoverWork] }),
+      WorkView: workView,
+    });
+    renderWithProviders(
+      <ConnectionContext.Provider value={connection}>
+        <WorksInbox />
+      </ConnectionContext.Provider>,
+    );
+    expect(await screen.findByText(/Partial results/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(workView).toHaveBeenCalledTimes(2));
+  });
+
+  it("uses the Work version read with the handoff", () => {
+    const work = { ...handoverWork, status: "ACTIVE", version: 7 };
+    const detail = parseWorkView({
+      work: { ...handoverWork, version: 6 },
+      view: { work, incident: incidentSnapshot },
+    });
+    expect(detail.work.version).toBe(7);
+    expect(detail.work.status).toBe("ACTIVE");
+  });
+
+  it("rejects a handoff snapshot older than the initial work read", () => {
+    for (const work of [{ ...handoverWork, generation: 4 }, { ...handoverWork, version: 8 }]) {
+      expect(() => parseWorkView({
+        work, view: { work: { ...handoverWork, version: 7 }, incident: incidentSnapshot },
+      })).toThrow();
+    }
+  });
+
+  it("rejects mismatched handoffs and supports older views", () => {
+    for (const patch of [{ generation: 1 }, { work_id: "wrong" }, { handoff: { checks: 42 } }]) {
+      expect(() => parseWorkView({
+        work: handoverWork, view: { incident: { ...incidentSnapshot, ...patch } },
+      })).toThrow();
+    }
+    expect(() => parseWorkView({
+      work: handoverWork, view: { incident: { work_id: handoverWork.id } },
+    })).not.toThrow();
   });
 });

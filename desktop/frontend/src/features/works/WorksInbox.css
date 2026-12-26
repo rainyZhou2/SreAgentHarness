@@ -537,3 +537,64 @@
     grid-template-columns: 1fr;
   }
 }
+
+.works-handoff {
+  font-size: 12.8px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.works-handoff header,
+.works-handoff dl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.works-handoff h4 {
+  margin: 0 auto 0 0;
+}
+
+.works-handoff time,
+.works-handoff dt {
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+}
+
+.works-handoff dl {
+  background: var(--color-surface-sunken);
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  margin: 8px 0;
+}
+
+.works-handoff dl div {
+  flex: 1 1 105px;
+}
+
+.works-handoff dd,
+.works-handoff summary {
+  font-weight: 600;
+  margin: 0;
+}
+
+.works-handoff summary {
+  margin-top: 8px;
+  cursor: pointer;
+}
+
+.works-handoff ul,
+.works-handoff ol {
+  margin: 4px 0;
+  padding-inline-start: 20px;
+}
+
+.works-handoff ul {
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.works-handoff strong {
+  color: var(--color-warning);
+}

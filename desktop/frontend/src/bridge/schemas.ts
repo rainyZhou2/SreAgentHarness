@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { DataContractError } from "./errors";
+import { incidentHandoffSchema } from "./incident";
 import type {
   ActionApprovalCard,
   AuditEntry,
@@ -453,6 +454,28 @@ export function parseWorkView(raw: unknown): WorkViewData {
     record.view && typeof record.view === "object"
       ? (record.view as Record<string, unknown>)
       : undefined;
+  let summary = work.data;
+  let incident: WorkViewData["incident"];
+  const snapshot = view?.incident;
+  if (snapshot && typeof snapshot === "object" && "handoff" in snapshot) {
+    const parsed = incidentHandoffSchema.safeParse(snapshot);
+    // The bridge fetches the Work separately before reading the transactional view.
+    const current = view?.work === undefined ? work : workSummarySchema.safeParse(view.work);
+    if (
+      !parsed.success ||
+      !current.success ||
+      current.data.kind !== "incident" ||
+      current.data.id !== work.data.id ||
+      (current.data.generation ?? 0) < (work.data.generation ?? 0) ||
+      (current.data.version ?? 0) < (work.data.version ?? 0) ||
+      parsed.data.work_id !== current.data.id ||
+      parsed.data.generation !== current.data.generation
+    ) {
+      throw new DataContractError("work view: invalid or mismatched incident handoff");
+    }
+    summary = current.data;
+    incident = parsed.data;
+  }
   const actionsRaw = Array.isArray(record.actions)
     ? record.actions
     : view && Array.isArray(view.actions)
@@ -504,7 +527,8 @@ export function parseWorkView(raw: unknown): WorkViewData {
     }
   }
   return {
-    work: work.data,
+    work: summary,
+    ...(incident ? { incident } : {}),
     ...(typeof view?.waiting_on === "string" ? { waiting_on: view.waiting_on } : {}),
     ...(Array.isArray(view?.controls)
       ? { controls: view.controls.filter((item): item is string => typeof item === "string") }
