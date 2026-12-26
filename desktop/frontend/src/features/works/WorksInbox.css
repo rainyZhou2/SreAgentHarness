@@ -675,3 +675,34 @@
   border-radius: var(--radius-md);
   padding: 5px 8px;
 }
+
+.works-review {
+  padding: 0 12px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.works-review form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 10px;
+}
+
+.works-review input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 5px 8px;
+  background: var(--color-surface-sunken);
+  color: inherit;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.works-review dl div {
+  flex-basis: 130px;
+}
+
+.works-review li {
+  margin-block: 4px;
+}

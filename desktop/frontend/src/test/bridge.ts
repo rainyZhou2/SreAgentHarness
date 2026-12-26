@@ -44,6 +44,7 @@ export function createMockBridge(overrides: Partial<AppBridge> = {}): AppBridge 
     ListRoleBindings: async () => ({ bindings: [] }),
     ListRevocations: async () => ({ revocations: [] }),
     ListWorks: async () => ({ items: [] }),
+    ServiceReliability: async () => { throw new Error("Missing service fixture"); },
     WorkView: async () => ({ work: { id: "work-test-1", title: "Work", status: "ACTIVE" } }),
     WorkCommand: async () => ({ status: "APPLIED" }),
     DecideAction: async () => ({ state: "READY" }),

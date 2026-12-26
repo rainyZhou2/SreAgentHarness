@@ -20,6 +20,35 @@ const connection: ConnectionContextValue = {
 };
 
 describe("WorksInbox", () => {
+  it("opens a weekly review without an incident and keeps unknown metrics distinct from zero", async () => {
+    const read = vi.fn(async (service: string) => ({
+      service, from: "2026-11-01T00:00:00Z", until: "2026-11-08T00:00:00Z",
+      observed_hours: 167, missing_hours: ["2026-11-01T00:00:00Z"], risks: ["missing_hours"],
+      metrics: { requests: 1070, good_requests: 1060, good_rate: 1060/1070, gpu_minutes: 25,
+        impact_minutes: null, gpu_cost_usd_micros: 70000, usd_per_good_request: 0.07/1060,
+        review: null, intervention_rate: null, false_positive_rate: null },
+      budget: { burn_rate: null, remaining: null }, last_hour_budget: { burn_rate: 0 },
+      capacity: null, headroom_rps: null, repeated_tasks: 3, toil_seconds: 480, toil_hours: 167,
+      tasks: [{ operation: "check-pods", count: 4, seconds: 480 }],
+      releases: [{ change_id: "build-23", good_rate_delta: -0.03 }],
+    }));
+    installMockBridge({ ServiceReliability: read });
+    renderWithProviders(<ConnectionContext.Provider value={connection}><WorksInbox /></ConnectionContext.Provider>);
+    fireEvent.click(await screen.findByText("Service reliability"));
+    const input = await screen.findByRole("textbox", { name: "Service reference" });
+    expect(read).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "service://prod/chat" } });
+    fireEvent.click(await screen.findByRole("button", { name: "View last 7 days" }));
+    expect(await screen.findByText("167 / 168")).toBeInTheDocument();
+    expect(read).toHaveBeenCalledWith("service://prod/chat");
+    expect(screen.getByText("Missing hours")).toBeInTheDocument();
+    expect(screen.getByText("build-23")).toBeInTheDocument();
+    expect(screen.getByText("check-pods")).toBeInTheDocument();
+    expect(screen.getByText("0×")).toBeInTheDocument();
+    expect(screen.getAllByText("—").length).toBeGreaterThan(2);
+    fireEvent.change(input, {target: {value:"service://prod/other"}});
+    expect(screen.queryByText("build-23")).not.toBeInTheDocument();
+  });
   it("sends a pause command with the Work version", async () => {
     const command = vi.fn(async () => ({ status: "APPLIED" }));
     installMockBridge({

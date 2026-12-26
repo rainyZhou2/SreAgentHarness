@@ -29,6 +29,11 @@ func (a *App) ListWorks(status, kind string, limit int) (map[string]any, error) 
 	return a.get("/api/works?" + q.Encode())
 }
 
+func (a *App) ServiceReliability(service string) (map[string]any, error) {
+	q := url.Values{"service": {strings.TrimSpace(service)}}
+	return a.get("/api/reliability?" + q.Encode())
+}
+
 // WorkView gathers everything the Work page shows in one call. Only the
 // Work itself is required; optional parts that fail (for example the
 // scorecard when the server has no evaluator) are reported in "errors".

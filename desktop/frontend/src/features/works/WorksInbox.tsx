@@ -16,10 +16,11 @@ import { qk } from "../../lib/queryKeys";
 import { workStatusKey, workStatusTone } from "../../lib/status";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
-import { DutyPanel } from "./DutyPanel";
 import type { AssignmentRequest } from "./HandoffPanel";
 import "./WorksInbox.css";
 
+const DutyPanel = lazy(async () => ({ default: (await import("./DutyPanel")).DutyPanel }));
+const ReliabilityPanel = lazy(() => import("./ReliabilityPanel"));
 const HandoffPanel = lazy(async () => ({ default: (await import("./HandoffPanel")).HandoffPanel }));
 
 const FILTERS: WorksFilter[] = ["active", "closed", "all"];
@@ -61,6 +62,7 @@ export function WorksInbox() {
   const closeWorks = useUiStore((state) => state.closeWorks);
   const showNotice = useUiStore((state) => state.showNotice);
   const queryClient = useQueryClient();
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [filter, setFilter] = useState<WorksFilter>("active");
   const [selected, setSelected] = useState<string | null>(null);
   const [commandError, setCommandError] = useState<DesktopError | null>(null);
@@ -215,6 +217,12 @@ export function WorksInbox() {
         </aside>
 
         <section className="works-detail" aria-label={t("works.title")}>
+          <details className="works-handoff works-review" onToggle={(e) => setReviewOpen(e.currentTarget.open)}>
+            <summary>{t("review.title")}</summary>
+            {reviewOpen && <Suspense fallback={<p>{t("common.loading")}</p>}>
+              <ReliabilityPanel key={scope} initial={work?.goal?.subject_refs?.find((ref) => ref.startsWith("service://")) ?? ""} />
+            </Suspense>}
+          </details>
           {detail === undefined && selected !== null && view.isPending ? (
             <StatePanel tone="loading" title={t("works.loading")} compact />
           ) : null}
@@ -268,14 +276,16 @@ export function WorksInbox() {
               ) : null}
 
               {detail?.incident?.duty && !view.isError && detail.work.id === selected ? (
-                <DutyPanel
-                  key={`${work.id}-${work.generation}-${work.version}`}
-                  duty={detail.incident.duty}
-                  times={detail.incident.symptom_seconds}
-                  busy={command.isPending || view.isFetching}
-                  readOnly={!work.version || ["SUCCEEDED", "FAILED", "CANCELLED"].includes(work.status)}
-                  submit={(payload) => command.mutate({ duty: payload })}
-                />
+                <Suspense fallback={<span>{t("common.loading")}</span>}>
+                  <DutyPanel
+                    key={`${work.id}-${work.generation}-${work.version}`}
+                    duty={detail.incident.duty}
+                    times={detail.incident.symptom_seconds}
+                    busy={command.isPending || view.isFetching}
+                    readOnly={!work.version || ["SUCCEEDED", "FAILED", "CANCELLED"].includes(work.status)}
+                    submit={(payload) => command.mutate({ duty: payload })}
+                  />
+                </Suspense>
               ) : null}
 
               {goalText(work) !== "" ? (

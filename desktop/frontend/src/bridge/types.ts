@@ -572,6 +572,7 @@ export interface AppBridge {
   SetMyMemory(key: string, value: string): Promise<unknown>;
   DeleteMyMemory(key: string): Promise<void>;
   ListWorks(status: string, kind: string, limit: number): Promise<unknown>;
+  ServiceReliability(service: string): Promise<unknown>;
   WorkView(id: string): Promise<unknown>;
   WorkCommand(
     id: string,
