@@ -1,0 +1,20 @@
+{
+  "service": "service://prod/chat",
+  "baseline": "planner.v1",
+  "candidate": "planner.v2",
+  "strata": ["normal", "peak"],
+  "minimum": {"pairs": 2, "requests": 200, "reviewed": 4, "incidents": 2},
+  "replay": {
+    "rps_per_gpu": 100,
+    "usd_micros_per_gpu_second": 700,
+    "stress_multiplier": 3,
+    "baseline": {"initial_gpus": 1, "max_gpus": 5, "scale_at_percent": 95, "ready_after_seconds": 3},
+    "candidate": {"initial_gpus": 1, "max_gpus": 5, "scale_at_percent": 75, "ready_after_seconds": 2},
+    "traces": [
+      {"stratum": "normal", "rps": [65, 70, 74, 72, 80, 75, 70, 60]},
+      {"stratum": "normal", "rps": [50, 61, 75, 86, 90, 94, 40, 33]},
+      {"stratum": "peak", "rps": [23, 84, 100, 140, 205, 200, 195, 139, 68, 30]},
+      {"stratum": "peak", "rps": [40, 75, 86, 120, 157, 155, 154, 112, 91, 54]}
+    ]
+  }
+}
