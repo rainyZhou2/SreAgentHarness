@@ -45,6 +45,10 @@ func (a *API) createChild(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	if req.Goal.Labels["source_work"] != "" || req.Goal.Labels["improvement"] != "" || req.Goal.Labels["source_generation"] != "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "a child cannot own a postmortem link")
+		return
+	}
 	for _, ref := range req.Goal.SubjectRefs {
 		if !p.AllowsResource(ref) {
 			a.outOfScope(w, r, p, "work.create_child", "subject", ref, "subject "+ref+" is outside the caller's scope")

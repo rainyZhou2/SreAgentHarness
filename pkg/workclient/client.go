@@ -56,6 +56,8 @@ type (
 	Hypothesis       = evidence.Hypothesis
 	Fact             = world.Fact
 	WorldSnapshot    = world.Snapshot
+
+	ImprovementAssignment = work.Assignment
 )
 
 // Error is a non-2xx API response.

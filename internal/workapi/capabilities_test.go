@@ -21,6 +21,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/impact"
 	"go-sre-harness/internal/observability"
@@ -878,5 +879,72 @@ func TestReplanKeepsChildProvenance(t *testing.T) {
 	}
 	if replanned.Goal.Labels["child_key"] != "mitigation" || replanned.Goal.Labels["parent_generation"] != strconv.Itoa(parent.Generation) {
 		t.Fatalf("child provenance changed: %v", replanned.Goal.Labels)
+	}
+}
+
+func TestImprovementAssignmentRequiresAuthorityAndCurrentVersion(t *testing.T) {
+	e := newTest(t)
+	ctx := t.Context()
+	c := e.client("t1", "operator")
+	root, err := c.CreateWork(ctx, "incident-assign", workclient.CreateWork{Kind: "incident", Goal: goal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err = c.Command(ctx, root.ID, "close", "cancel", nil, "closed", root.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := c.Improvements(ctx, root.ID, []workclient.Improvement{{Title: "Check acceptance"}})
+	if err != nil || len(items) != 1 {
+		t.Fatal(err)
+	}
+	item := items[0]
+	opts := &workclient.CommandOpts{Assignment: &workclient.ImprovementAssignment{Generation: item.Generation, Owner: "platform", Due: time.Now().Add(48 * time.Hour)}}
+	if _, err := c.Command(ctx, item.ID, "assign", "reassign", opts, "", item.Version); status(err) != http.StatusForbidden {
+		t.Fatalf("operator: %v", err)
+	}
+	c = e.client("t1", "operator,approver")
+	assigned, err := c.Command(ctx, item.ID, "assign", "reassign", opts, "", item.Version)
+	if err != nil || assigned.Goal.Labels["owner"] != "platform" {
+		t.Fatalf("assignment %v %v", assigned, err)
+	}
+	if _, err := c.Command(ctx, item.ID, "stale", "reassign", opts, "", item.Version); err == nil {
+		t.Fatal("stale assignment")
+	}
+	view, err := c.View(ctx, root.ID)
+	if err != nil || view.Incident == nil || len(view.Incident.Handoff.FollowUps) != 1 || view.Incident.Handoff.FollowUps[0].NeedsAssignment || view.Incident.Handoff.FollowUps[0].Version != assigned.Version {
+		t.Fatalf("view %+v %v", view.Incident, err)
+	}
+}
+
+func TestImprovementProgressDoesNotInvalidateDiagnosis(t *testing.T) {
+	e := newTest(t)
+	ctx := t.Context()
+	c := e.client("t1", "operator")
+	root, err := c.CreateWork(ctx, "incident-progress", workclient.CreateWork{Kind: "incident", Goal: goal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []work.Status{work.StatusActive, work.StatusFailed} {
+		root, err = e.store.ApplyWork(ctx, work.Mutation{TenantID: root.TenantID, WorkID: root.ID, Status: &state, ActorType: "system", ActorID: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() experience.Detail {
+		t.Helper()
+		d, err := (experience.Source{Ledger: e.store}).Read(ctx, root, time.Now(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	before := read()
+	if _, err := c.Improvements(ctx, root.ID, []workclient.Improvement{{Title: "Fix test"}}); err != nil {
+		t.Fatal(err)
+	}
+	after := read()
+	if before.Fingerprint != after.Fingerprint || after.Remediation == nil || after.Remediation.Total != 1 || after.Remediation.Complete() {
+		t.Fatalf("before %s after %+v", before.Fingerprint, after)
 	}
 }

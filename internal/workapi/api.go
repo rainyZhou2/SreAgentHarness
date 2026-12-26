@@ -10,7 +10,7 @@
 //	GET  /api/works/{id}/assignments        agent assignments per stage with results
 //	GET  /api/works/{id}/goals              goal of every generation
 //	POST /api/works/{id}/commands           pause|resume|cancel|replan|resolve|wake|set_queue (operator),
-//	                                       confirm|reopen (approver); Idempotency-Key, If-Match
+//	                                       confirm|reopen|reassign (also approver), Idempotency-Key, If-Match
 //	GET  /api/work-templates                template catalog
 //	POST /api/works/{id}/evidence           attach evidence (operator; untrusted tier unless admin)
 //	POST /api/works/{id}/playbook           propose a Playbook candidate from a verified Work (operator)
@@ -406,6 +406,10 @@ func (a *API) createWork(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	if req.Goal.Labels["source_work"] != "" || req.Goal.Labels["improvement"] != "" || req.Goal.Labels["source_generation"] != "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "use the source Work postmortem or improvements endpoint")
+		return
+	}
 	if req.Template != nil && !p.Has(auth.Admin) {
 		writeErr(w, http.StatusForbidden, "forbidden", "inline templates require the admin role")
 		return
@@ -646,7 +650,7 @@ func (a *API) command(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	if (req.Type == work.CmdConfirm || req.Type == work.CmdReopen) && !p.Has(auth.Approver) {
+	if (req.Type == work.CmdReassign || req.Type == work.CmdConfirm || req.Type == work.CmdReopen) && !p.Has(auth.Approver) {
 		writeErr(w, http.StatusForbidden, "forbidden", req.Type+" requires the approver role")
 		return
 	}
