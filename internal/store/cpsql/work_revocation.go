@@ -128,7 +128,7 @@ func (s *Store) CloseRevokedWork(ctx context.Context, r WorkRevocation) error {
 	}
 	reason := "ancestor Work " + r.SourceWorkID + " was cancelled"
 	cancelled := work.StatusCancelled
-	_, err = s.applyWork(ctx, work.Mutation{TenantID: r.TenantID, WorkID: r.WorkID, ExpectedVersion: w.Version,
+	_, _, err = s.applyWork(ctx, work.Mutation{TenantID: r.TenantID, WorkID: r.WorkID, ExpectedVersion: w.Version,
 		ActorType: "system", ActorID: "work-recovery", Status: &cancelled, Reason: &reason}, false)
 	return err
 }

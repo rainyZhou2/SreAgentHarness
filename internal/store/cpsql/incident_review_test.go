@@ -162,3 +162,41 @@ func TestScopedWorkPage(t *testing.T) {
 		}
 	})
 }
+
+func TestIncidentCommandCommitsOneReceipt(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		w := mustCreate(t, s, tenant())
+		cmd := work.CommandRecord{Key: "key", Type: work.CmdWake, RequestHash: "same"}
+		m := work.Mutation{TenantID: w.TenantID, WorkID: w.ID, ExpectedVersion: w.Version, Command: &cmd, ActorType: "user", ActorID: "test", Now: t0,
+			Events: []work.NewEvent{{Type: "work.woken"}}}
+		var group sync.WaitGroup
+		applied := make([]bool, 4)
+		for i := range applied {
+			group.Add(1)
+			go func() {
+				defer group.Done()
+				got, changed, err := s.ApplyCommand(ctx, m)
+				if err != nil || got.Version != w.Version+1 {
+					t.Errorf("command version=%d, err=%v", got.Version, err)
+				}
+				applied[i] = changed
+			}()
+		}
+		group.Wait()
+		n := 0
+		for _, changed := range applied {
+			if changed {
+				n++
+			}
+		}
+		prev, _, replay, err := s.IncidentCauseTarget(ctx, w.TenantID, w.ID, cmd.Key, cmd.RequestHash)
+		if n != 1 || err != nil || !replay || prev.Version != w.Version+1 {
+			t.Fatalf("applied=%d, replay=%v, version=%d, err=%v", n, replay, prev.Version, err)
+		}
+		if _, _, _, err := s.IncidentCauseTarget(ctx, w.TenantID, w.ID, cmd.Key, "changed"); !errors.Is(err, work.ErrIdempotencyConflict) {
+			t.Fatal(err)
+		}
+	})
+}

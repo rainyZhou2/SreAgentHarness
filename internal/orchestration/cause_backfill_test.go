@@ -338,7 +338,7 @@ func TestIncidentCauseBackfillConcurrentCASAllowsOneWriter(t *testing.T) {
 			winningAction = result.actionID
 		case errors.Is(result.err, work.ErrVersionConflict) && !result.changed:
 		default:
-			t.Fatalf("unexpected concurrent result=%+v", result)
+			t.Fatalf("action=%s changed=%v err=%v", result.actionID, result.changed, result.err)
 		}
 	}
 	if succeeded != 1 {
@@ -354,5 +354,40 @@ func TestIncidentCauseBackfillConcurrentCASAllowsOneWriter(t *testing.T) {
 	}
 	if events := incidentCauseEvents(t, f, target.ID); len(events) != 1 {
 		t.Fatalf("cause events=%+v", events)
+	}
+}
+
+func TestIncidentCauseBackfillConcurrentReplay(t *testing.T) {
+	f := newSecondaryCreateFixture(t)
+	target := newCauseBackfillTarget(t, f)
+	req := causeBackfillRequest(f, target)
+	type result struct {
+		w       work.Work
+		changed bool
+		err     error
+	}
+	const writers = 4
+	start := make(chan struct{})
+	results := make(chan result, writers)
+	for range writers {
+		go func() {
+			<-start
+			w, changed, err := f.h.svc.LinkIncidentCause(f.h.ctx, req)
+			results <- result{w, changed, err}
+		}()
+	}
+	close(start)
+	changes := 0
+	for range writers {
+		res := <-results
+		if res.err != nil || res.w.ID != target.ID || res.w.Version != target.Version+1 {
+			t.Errorf("replay version=%d, err=%v", res.w.Version, res.err)
+		}
+		if res.changed {
+			changes++
+		}
+	}
+	if changes != 1 || len(incidentCauseEvents(t, f, target.ID)) != 1 {
+		t.Fatalf("expected one committed change, got %d", changes)
 	}
 }

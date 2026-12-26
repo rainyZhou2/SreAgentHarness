@@ -283,19 +283,30 @@ func (s *Store) PostmortemsFor(ctx context.Context, tenantID, sourceWorkID strin
 
 // ApplyWork applies one mutation atomically (see work.Mutation).
 func (s *Store) ApplyWork(ctx context.Context, m work.Mutation) (work.Work, error) {
+	w, _, err := s.applyWork(ctx, m, true)
+	return w, err
+}
+
+// ApplyCommand reports whether this transaction applied the command or replayed its stored result.
+func (s *Store) ApplyCommand(ctx context.Context, m work.Mutation) (work.Work, bool, error) {
+	if m.Command == nil {
+		return work.Work{}, false, fmt.Errorf("%w: command required", work.ErrInvalid)
+	}
 	return s.applyWork(ctx, m, true)
 }
 
-func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancellation bool) (work.Work, error) {
+func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancellation bool) (work.Work, bool, error) {
 	if err := work.CheckMutation(&m); err != nil {
-		return work.Work{}, err
+		return work.Work{}, false, err
 	}
 	now := m.Now
 	if now.IsZero() {
 		now = s.now()
 	}
 	var out work.Work
+	var applied bool
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		applied = false
 		w, err := s.lockWork(ctx, tx, m.TenantID, m.WorkID)
 		if err != nil {
 			return err
@@ -581,10 +592,10 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 				return err
 			}
 		}
-		out = w
+		out, applied = w, true
 		return nil
 	})
-	return out, err
+	return out, applied && err == nil, err
 }
 
 func (s *Store) insertLink(ctx context.Context, tx *sql.Tx, w work.Work, l work.RunLink, now time.Time) error {
@@ -1144,7 +1155,7 @@ func (s *Store) ListWatches(ctx context.Context, tenantID, workID string, active
 func (s *Store) CommandResult(ctx context.Context, tenantID, workID, key string) (work.Work, string, bool, error) {
 	var hash string
 	var result jb
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT request_hash, result FROM work_commands
+	err := s.reader().QueryRowContext(ctx, s.q(`SELECT request_hash, result FROM work_commands
 		WHERE tenant_id=? AND work_id=? AND idempotency_key=?`), tenantID, workID, key).Scan(&hash, &result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return work.Work{}, "", false, nil

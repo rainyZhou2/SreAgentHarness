@@ -43,27 +43,15 @@ func (s *Service) LinkIncidentCause(ctx context.Context, req LinkCauseRequest) (
 		WorkID, IncidentID, ActionID, Reason string
 		ExpectedVersion                      int64
 	}{req.WorkID, req.IncidentID, req.ActionID, req.Reason, req.ExpectedVersion})
-	if prev, hash, ok, err := s.Store.CommandResult(ctx, req.TenantID, req.WorkID, req.IdempotencyKey); err != nil {
-		return work.Work{}, false, err
-	} else if ok {
-		if hash != reqHash {
-			return work.Work{}, false, work.ErrIdempotencyConflict
-		}
-		return prev, false, nil
-	}
-	target, err := s.Store.GetWork(ctx, req.TenantID, req.WorkID)
-	if err != nil {
-		return work.Work{}, false, err
+	target, subjects, replay, err := s.Store.IncidentCauseTarget(ctx, req.TenantID, req.WorkID, req.IdempotencyKey, reqHash)
+	if err != nil || replay {
+		return target, false, err
 	}
 	if target.Version != req.ExpectedVersion {
 		return work.Work{}, false, fmt.Errorf("%w: expected %d, current %d", work.ErrVersionConflict, req.ExpectedVersion, target.Version)
 	}
 	if target.Kind != work.KindIncident {
 		return work.Work{}, false, fmt.Errorf("%w: only an Incident can have caused_by", work.ErrInvalid)
-	}
-	subjects, err := s.Store.ListSubjects(ctx, req.TenantID, req.WorkID)
-	if err != nil {
-		return work.Work{}, false, err
 	}
 	existing, err := work.CausalLinks(subjects)
 	if err != nil {
@@ -89,9 +77,5 @@ func (s *Service) LinkIncidentCause(ctx context.Context, req LinkCauseRequest) (
 		Events: []work.NewEvent{{Type: "work.incident_cause_linked", Payload: map[string]any{
 			"incident_id": req.IncidentID, "action_id": req.ActionID, "mitigation_work_id": cause.Action.WorkID,
 			"reason": req.Reason, "idempotency_key": req.IdempotencyKey}}}}
-	updated, err := s.Store.ApplyWork(ctx, m)
-	if err != nil {
-		return work.Work{}, false, err
-	}
-	return updated, true, nil
+	return s.Store.ApplyCommand(ctx, m)
 }

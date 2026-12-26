@@ -6,6 +6,7 @@ import (
 
 	"go-sre-harness/internal/experience"
 	"go-sre-harness/internal/projection/workview"
+	"go-sre-harness/internal/work"
 )
 
 type queryReader interface {
@@ -53,4 +54,35 @@ func (s *Store) withSnapshot(ctx context.Context, read func(*Store) error) error
 		return err
 	}
 	return tx.Commit()
+}
+
+// IncidentCauseTarget reads the idempotency record, Work and immutable links at
+// one version. A concurrent commit is then resolved by the command's write CAS.
+func (s *Store) IncidentCauseTarget(ctx context.Context, tenant, id, key, requestHash string) (work.Work, []work.SubjectLink, bool, error) {
+	var target work.Work
+	var subjects []work.SubjectLink
+	var replay bool
+	err := s.withSnapshot(ctx, func(snapshot *Store) error {
+		prev, hash, ok, err := snapshot.CommandResult(ctx, tenant, id, key)
+		if err != nil {
+			return err
+		}
+		if ok {
+			if hash != requestHash {
+				return work.ErrIdempotencyConflict
+			}
+			target, replay = prev, true
+			return nil
+		}
+		target, err = snapshot.GetWork(ctx, tenant, id)
+		if err != nil {
+			return err
+		}
+		subjects, err = snapshot.ListSubjects(ctx, tenant, id)
+		return err
+	})
+	if err != nil {
+		return work.Work{}, nil, false, err
+	}
+	return target, subjects, replay, nil
 }
