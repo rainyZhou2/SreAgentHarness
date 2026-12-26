@@ -35,6 +35,26 @@ func (s *Store) ClaimStep(ctx context.Context, runID, workerID string, ttl time.
 	return lease, claimErr
 }
 
+func (s *Store) stopAtStepBudgetLocked(r *domain.Run, additional int) bool {
+	p, ok := s.profiles[profileKey(r.TenantID, r.ProfileID, r.ProfileVersion)]
+	if !ok {
+		return false
+	}
+	var spec struct {
+		MaxSteps int64 `json:"max_steps"`
+	}
+	// Local sequences start at zero. Forks retain the original cursor.
+	if json.Unmarshal(p.Spec, &spec) != nil || spec.MaxSteps < 0 {
+		s.failRunLocked(r, "invalid profile step budget")
+		return true
+	}
+	if spec.MaxSteps > 0 && r.NextStepSeq > spec.MaxSteps-int64(additional) {
+		s.failRunLocked(r, "step budget exhausted")
+		return true
+	}
+	return false
+}
+
 func (s *Store) claimStepLocked(ctx context.Context, runID, workerID string, ttl time.Duration) (domain.Lease, error) {
 	r, ok := s.runs[runID]
 	if !ok {
@@ -63,6 +83,10 @@ func (s *Store) claimStepLocked(ctx context.Context, runID, workerID string, ttl
 		return domain.Lease{}, domain.ErrNoRunnableStep
 	}
 	if r.NotBefore != nil && r.NotBefore.After(now()) {
+		return domain.Lease{}, domain.ErrNoRunnableStep
+	}
+	// Also cover steps queued before upgrade and command-driven resumes.
+	if s.stopAtStepBudgetLocked(&r, 0) {
 		return domain.Lease{}, domain.ErrNoRunnableStep
 	}
 	workOwned, workID, err := domain.ResolveRunWorkContext(r, func(id string) (domain.Run, error) {
@@ -407,6 +431,9 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 		if e.Type != "" {
 			s.appendEvent(r.TenantID, r.ID, st.ID, att.ID, e.Type, "system", "", e.Payload)
 		}
+	}
+	if !res.Complete && res.Wait == domain.WaitNone && len(res.Plan) > 0 && s.stopAtStepBudgetLocked(&r, len(res.Plan)) {
+		return nil
 	}
 	if res.Flow != nil {
 		if err := s.applyFlowLocked(&r, lease, res.Flow); err != nil {
