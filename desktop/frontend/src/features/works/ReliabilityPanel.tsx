@@ -38,6 +38,12 @@ function ServiceReport({ report: r }: { report: WeeklyReport }) {
     value == null ? "—" : value.toLocaleString(locale, Number.isInteger(value) ? {} : { maximumSignificantDigits: 5 }) + unit;
   const rate = (value: number | null) => value == null ? "—" : format(value * 100, "%");
   const time = (value: string) => new Date(value).toLocaleString(locale);
+  const affectedHours = (label: MessageKey, hours?: string[]) => hours?.length ? (
+    <details>
+      <summary>{t(label)} ({hours.length})</summary>
+      <ul>{hours.map((hour) => <li key={hour}><time dateTime={hour}>{time(hour)}</time></li>)}</ul>
+    </details>
+  ) : null;
   const values: [MessageKey, string][] = [
     ["review.coverage", r.observed_hours + " / 168"],
     ["review.good", format(m.good_requests) + " / " + format(m.requests)],
@@ -75,6 +81,8 @@ function ServiceReport({ report: r }: { report: WeeklyReport }) {
           <code>{item.change_id}</code> · {rate(item.good_rate_delta)}
           {item.planned_at && <> · {t("review.planned")} {time(item.planned_at)}</>}
           {item.started_at && <> · {t("review.started")} {time(item.started_at)}</>}
+          {affectedHours("review.regressedHours", item.regressed_hours)}
+          {affectedHours("review.unpairedHours", item.unpaired_hours)}
         </li>)}</ul>
       </>}
       {r.tasks.length > 0 && <>

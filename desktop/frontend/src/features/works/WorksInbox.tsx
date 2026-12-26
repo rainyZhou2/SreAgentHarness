@@ -281,7 +281,7 @@ export function WorksInbox() {
                     key={`${work.id}-${work.generation}-${work.version}`}
                     duty={detail.incident.duty}
                     times={detail.incident.symptom_seconds}
-                    busy={command.isPending || view.isFetching}
+                    busy={!work.version || command.isPending || view.isFetching}
                     readOnly={!work.version || ["SUCCEEDED", "FAILED", "CANCELLED"].includes(work.status)}
                     submit={(payload) => command.mutate({ duty: payload })}
                   />

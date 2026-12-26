@@ -30,7 +30,9 @@ describe("WorksInbox", () => {
       budget: { burn_rate: null, remaining: null }, last_hour_budget: { burn_rate: 0 },
       capacity: null, headroom_rps: null, repeated_tasks: 3, toil_seconds: 480, toil_hours: 167,
       tasks: [{ operation: "check-pods", count: 4, seconds: 480 }],
-      releases: [{ change_id: "build-23", good_rate_delta: -0.03 }],
+      releases: [{ change_id: "build-23", good_rate_delta: 0,
+        regressed_hours: ["2026-11-02T10:00:00Z"], unpaired_hours: ["2026-11-04T11:00:00Z"] },
+        { change_id: "previous-release", good_rate_delta: -0.03 }],
     }));
     installMockBridge({ ServiceReliability: read });
     renderWithProviders(<ConnectionContext.Provider value={connection}><WorksInbox /></ConnectionContext.Provider>);
@@ -43,6 +45,9 @@ describe("WorksInbox", () => {
     expect(read).toHaveBeenCalledWith("service://prod/chat");
     expect(screen.getByText("Missing hours")).toBeInTheDocument();
     expect(screen.getByText("build-23")).toBeInTheDocument();
+    expect(screen.getByText("Hours with canary regression (1)")).toBeInTheDocument();
+    expect(screen.getByText("Hours without paired traffic (1)")).toBeInTheDocument();
+    expect(screen.getByText("previous-release")).toBeInTheDocument();
     expect(screen.getByText("check-pods")).toBeInTheDocument();
     expect(screen.getByText("0×")).toBeInTheDocument();
     expect(screen.getAllByText("—").length).toBeGreaterThan(2);
@@ -251,6 +256,26 @@ describe("Incident handoff", () => {
     } } })).toThrow();
   });
 
+
+  it("allows only receipt reconciliation on a closed incident", async () => {
+    const command = vi.fn(async () => ({ status: "APPLIED" }));
+    const work = { ...handoverWork, status: "FAILED", version: 8 };
+    const duty = {
+      generation: 3, escalate_to: "oncall", roles: {},
+      notice: { id: "receipt-1", status: "unknown", body: "Service impaired.", author: "bob", attempts: 2 },
+    };
+    const incident = { ...incidentSnapshot, duty };
+    installMockBridge({
+      ListWorks: async () => ({ items: [work] }),
+      WorkView: async () => ({ work, view: { work, incident } }),
+      WorkCommand: command,
+    });
+    renderWithProviders(<ConnectionContext.Provider value={connection}><WorksInbox /></ConnectionContext.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm delivery" }));
+    await waitFor(() => expect(command).toHaveBeenCalledWith(work.id, "incident", {
+      incident: { operation: "resolve_notice", generation: 3, ref: "receipt-1", resolution: "delivered" },
+    }, 8, ""));
+  });
 
   it("accepts only the offer in the selected duty snapshot", async () => {
     const command = vi.fn(async () => ({ status: "APPLIED" }));

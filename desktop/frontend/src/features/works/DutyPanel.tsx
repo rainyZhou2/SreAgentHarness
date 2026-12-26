@@ -21,13 +21,15 @@ function instant(data: FormData, key: string) {
 
 export function DutyPanel({ duty, times, busy, readOnly, submit }: Props) {
   const { t, locale } = useI18n();
-  const { whoami } = useConnection();
+  const { whoami, offline } = useConnection();
   const [review, setReview] = useState(false);
   const { impact, notice } = duty;
   const subject = whoami?.subject;
   const grants = whoami?.roles ?? [];
-  const operator = !!subject && !readOnly && (grants.includes("operator") || grants.includes("admin"));
-  const reviewer = operator && (grants.includes("approver") || grants.includes("admin"));
+  const canAct = !offline && !!subject && (grants.includes("operator") || grants.includes("admin"));
+  const operator = canAct && !readOnly;
+  const canResolve = canAct && (grants.includes("approver") || grants.includes("admin"));
+  const reviewer = canResolve && !readOnly;
   const commander = operator && duty.roles.commander?.owner === subject;
   const editor = commander || (operator && duty.roles.communications?.owner === subject);
   const unknown = t("common.unknown");
@@ -138,7 +140,7 @@ export function DutyPanel({ duty, times, busy, readOnly, submit }: Props) {
             {(editor || reviewer) && ["queued", "draft"].includes(notice.status) && (
               <button type="button" className="btn btn-sm" onClick={() => send("retract", { ref: notice.id })}>{t("duty.retract")}</button>
             )}
-            {reviewer && subject !== notice.author && notice.status === "unknown" && (
+            {canResolve && subject !== notice.author && notice.status === "unknown" && (
               <>
                 <button type="button" className="btn btn-sm" onClick={() => send("resolve_notice", { ref: notice.id, resolution: "delivered" })}>{t("duty.confirmed")}</button>
                 <button type="button" className="btn btn-sm" onClick={() => send("resolve_notice", { ref: notice.id, resolution: "failed" })}>{t("duty.undelivered")}</button>

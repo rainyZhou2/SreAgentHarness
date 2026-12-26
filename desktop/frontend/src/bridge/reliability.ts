@@ -28,6 +28,7 @@ const report = z.object({
   tasks: z.array(z.object({ operation: z.string(), count, seconds: count })),
   releases: z.array(z.object({
     change_id: z.string(), planned_at: time.optional(), started_at: time.optional(), good_rate_delta: metric,
+    regressed_hours: z.array(time).max(168).optional(), unpaired_hours: z.array(time).max(168).optional(),
   })),
 });
 
