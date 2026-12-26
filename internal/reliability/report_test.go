@@ -86,3 +86,26 @@ func TestReliabilityBurnAndReleaseRisk(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+func TestReleaseRiskPreservesHourlyEvidence(t *testing.T) {
+	end := time.Date(2026, 10, 8, 10, 0, 0, 0, time.UTC)
+	a, b, c := hour(end.Add(-3*time.Hour)), hour(end.Add(-2*time.Hour)), hour(end.Add(-time.Hour))
+	pair := func(canary, control ReleaseTraffic) []Release {
+		return []Release{{ChangeID: "v1", Canary: &canary, Control: &control}}
+	}
+	a.Releases = pair(ReleaseTraffic{100, 90}, ReleaseTraffic{100, 100})
+	b.Releases = pair(ReleaseTraffic{100, 100}, ReleaseTraffic{100, 90})
+	c.Releases = pair(ReleaseTraffic{100, 0}, ReleaseTraffic{})
+	r, err := Summarize(Period{a.Service, a.Start, end}, []Window{a, b, c}, nil)
+	if err != nil || len(r.Releases) != 1 {
+		t.Fatal(r, err)
+	}
+	v := r.Releases[0]
+	if v.GoodRateDelta == nil || *v.GoodRateDelta != 0 || !slices.Equal(v.RegressedHours, []time.Time{a.Start}) || !slices.Equal(v.UnpairedHours, []time.Time{c.Start}) || !slices.Contains(r.Risks, "canary_unknown") || !slices.Contains(r.Risks, "canary_regression") {
+		t.Fatal(v, r.Risks)
+	}
+	r, err = Summarize(Period{a.Service, a.Start, end}, []Window{a}, nil)
+	if err != nil || !slices.Contains(r.Risks, "release_schedule_unknown") {
+		t.Fatal(r.Risks, err)
+	}
+}

@@ -30,6 +30,8 @@ func budget(t Traffic, target int64) Budget {
 }
 
 type ReleaseRisk struct {
+	RegressedHours []time.Time `json:"regressed_hours,omitempty"`
+	UnpairedHours  []time.Time `json:"unpaired_hours,omitempty"`
 	Release
 	StartedAt     *time.Time `json:"started_at,omitempty"`
 	GoodRateDelta *float64   `json:"good_rate_delta"`
@@ -110,8 +112,13 @@ func Summarize(p Period, windows []Window, changes []impact.Change) (Report, err
 			}
 			if v.Canary != nil {
 				if v.Canary.Requests == 0 || v.Control.Requests == 0 {
+					rr.UnpairedHours = append(rr.UnpairedHours, w.Start)
 					r.risk("canary_unknown")
-				} else if *ratio(v.Canary.Good, v.Canary.Requests) < *ratio(v.Control.Good, v.Control.Requests) {
+					releases[v.ChangeID] = rr
+					continue
+				}
+				if *ratio(v.Canary.Good, v.Canary.Requests) < *ratio(v.Control.Good, v.Control.Requests) {
+					rr.RegressedHours = append(rr.RegressedHours, w.Start)
 					r.risk("canary_regression")
 				}
 				if rr.Canary == nil {
@@ -127,10 +134,10 @@ func Summarize(p Period, windows []Window, changes []impact.Change) (Report, err
 		if next.Equal(p.Until) {
 			r.LastHour = budget(w.Traffic, w.TargetPPM)
 			r.Capacity = w.Capacity
-			if w.Releases == nil {
-				r.risk("release_schedule_unknown")
-			}
 		}
+	}
+	if len(windows) == 0 || next.Before(p.Until) || windows[len(windows)-1].Releases == nil {
+		r.risk("release_schedule_unknown")
 	}
 	for next.Before(p.Until) {
 		r.Missing = append(r.Missing, next)
