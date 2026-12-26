@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/work"
 )
 
 // Reconciler fires due timers and runs the recovery sweeps: inbox records
@@ -109,6 +111,9 @@ func (r *Reconciler) FireDue(ctx context.Context) (int, error) {
 
 // Sweep runs the recovery sweeps once.
 func (r *Reconciler) Sweep(ctx context.Context) {
+	if err := r.escalateImprovements(ctx); err != nil && ctx.Err() == nil {
+		r.log().Warn("improvement deadline sweep failed", "err", err)
+	}
 	cleanupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	if err := recoverWorkRevocations(cleanupCtx, r.Store, r.Runs, r.Actions, "", "", 0, 100); err != nil && ctx.Err() == nil {
 		r.log().Warn("work revocation recovery failed", "err", err)
@@ -187,4 +192,35 @@ func (r *Reconciler) runBudgetReconciliation(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (r *Reconciler) escalateImprovements(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	now := r.Clock.Now()
+	works, err := r.Store.DueImprovements(ctx, now)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, w := range works {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !w.ImprovementOverdue(now) {
+			continue
+		}
+		m := w.HoldImprovement(now)
+		updated, err := r.Store.ApplyWork(ctx, m)
+		if errors.Is(err, work.ErrVersionConflict) {
+			continue
+		}
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		r.Metrics.improvement(m.Events)
+		r.log().Warn("improvement requires reassignment", "tenant", w.TenantID, "work_id", w.ID, "generation", updated.Generation)
+	}
+	return errors.Join(failures...)
 }

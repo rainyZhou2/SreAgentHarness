@@ -42,6 +42,7 @@ func Transition(from, to Status) error {
 
 // Operator command types (POST /api/works/{id}/commands).
 const (
+	CmdReassign = "reassign"
 	CmdIncident = "incident"
 	CmdPause    = "pause"   // → SUSPENDED
 	CmdResume   = "resume"  // SUSPENDED → ACTIVE
@@ -59,7 +60,7 @@ const (
 // ValidCommand reports whether t is an operator command.
 func ValidCommand(t string) bool {
 	switch t {
-	case CmdIncident, CmdPause, CmdResume, CmdCancel, CmdReplan, CmdResolve, CmdConfirm, CmdReopen, CmdWake, CmdSetQueue:
+	case CmdReassign, CmdIncident, CmdPause, CmdResume, CmdCancel, CmdReplan, CmdResolve, CmdConfirm, CmdReopen, CmdWake, CmdSetQueue:
 		return true
 	}
 	return false

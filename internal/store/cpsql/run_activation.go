@@ -106,6 +106,11 @@ func (s *Store) checkRunActivation(ctx context.Context, tx *sql.Tx, req work.Run
 	if err != nil {
 		return err
 	}
+	for _, owner := range lineage {
+		if owner.NeedsAssignment(s.now()) {
+			return fmt.Errorf("%w: improvement needs assignment", work.ErrInvalid)
+		}
+	}
 	if err := s.checkWorkAuthority(ctx, tx, lineage, req.Generation); err != nil {
 		return err
 	}

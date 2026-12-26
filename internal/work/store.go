@@ -348,6 +348,14 @@ func PrepareOutcome(w Work, input outcome.Evaluation, now time.Time, success boo
 		return e, invalidf("SATISFIED outcome requires a SATISFIED raw verdict")
 	}
 	spec := w.SuccessSpec()
+	if success && w.NeedsAssignment(now) {
+		return e, invalidf("improvement needs reassignment before acceptance")
+	}
+	if success && w.HighRiskImprovement() {
+		if err := w.Goal.ValidateImprovement(); err != nil {
+			return e, err
+		}
+	}
 	if success && spec != nil {
 		if err := e.ValidateSpec(*spec); err != nil {
 			return e, invalidf("SUCCEEDED requires the current goal outcome: %v", err)

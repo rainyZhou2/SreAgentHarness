@@ -63,37 +63,43 @@ func (s *Store) CreateWork(ctx context.Context, n work.NewWork) (work.Work, bool
 	if now.IsZero() {
 		now = s.now()
 	}
-	reqHash := n.RequestHash()
 	var out work.Work
 	var created bool
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		created = false
-		row := tx.QueryRowContext(ctx, s.q(`SELECT `+workCols+`, create_request_hash FROM agent_works
-			WHERE tenant_id=? AND create_idempotency_key=?`), n.TenantID, n.IdempotencyKey)
-		var existingHash string
-		w, err := scanWork(scanAppend(row, &existingHash))
-		switch {
-		case err == nil:
-			if existingHash != reqHash {
-				return work.ErrIdempotencyConflict
-			}
-			out = w
-			return nil
-		case !errors.Is(err, work.ErrNotFound):
-			return err
-		}
 		n.Now = now
-		w, err = s.createWorkTx(ctx, tx, n)
-		if err != nil {
-			return err
-		}
-		out, created = w, true
-		return nil
+		var err error
+		out, created, err = s.createOnce(ctx, tx, n)
+		return err
 	})
 	if errors.Is(err, errRetryCreate) {
 		return s.CreateWork(ctx, n)
 	}
 	return out, created, err
+}
+
+func (s *Store) createOnce(ctx context.Context, tx *sql.Tx, n work.NewWork) (work.Work, bool, error) {
+	reqHash := n.RequestHash()
+	row := tx.QueryRowContext(ctx, s.q(`SELECT `+workCols+`, create_request_hash FROM agent_works
+			WHERE tenant_id=? AND create_idempotency_key=?`), n.TenantID, n.IdempotencyKey)
+	var existingHash string
+	w, err := scanWork(scanAppend(row, &existingHash))
+	switch {
+	case err == nil:
+		if existingHash != reqHash {
+			return work.Work{}, false, work.ErrIdempotencyConflict
+		}
+		return w, false, nil
+	case !errors.Is(err, work.ErrNotFound):
+		return work.Work{}, false, err
+	}
+	if (work.Work{Goal: n.Goal}).IsImprovement() && n.Goal.Deadline != nil && !n.Goal.Deadline.After(n.Now) {
+		return work.Work{}, false, fmt.Errorf("%w: improvement due must be in the future", work.ErrInvalid)
+	}
+	w, err = s.createWorkTx(ctx, tx, n)
+	if err != nil {
+		return work.Work{}, false, err
+	}
+	return w, true, nil
 }
 
 var errRetryCreate = errors.New("retry create")
@@ -260,12 +266,14 @@ func (s *Store) PostmortemsFor(ctx context.Context, tenantID, sourceWorkID strin
 	if sourceWorkID == "" {
 		return nil, fmt.Errorf("%w: source Work is required", work.ErrInvalid)
 	}
-	sourceExpr := "json_extract(goal, '$.labels.source_work')"
+	// The SQLite index also selects malformed goals (integer 0) so scanWork
+	// still fails closed when a source link cannot be established.
+	sourceExpr := "CASE WHEN json_valid(goal) THEN json_extract(goal, '$.labels.source_work') ELSE 0 END IN (?,0)"
 	if s.d == Postgres {
-		sourceExpr = "(goal::jsonb->'labels'->>'source_work')"
+		sourceExpr = "(goal::jsonb->'labels'->>'source_work')=?"
 	}
 	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works
-		WHERE tenant_id=? AND `+sourceExpr+`=? ORDER BY created_at DESC, id DESC LIMIT 201`), tenantID, sourceWorkID)
+		WHERE tenant_id=? AND `+sourceExpr+` ORDER BY created_at DESC, id DESC LIMIT 201`), tenantID, sourceWorkID)
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +344,9 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 		}
 		if m.LeaseOwner != "" && (w.LeaseOwner != m.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(now)) {
 			return work.ErrLeaseLost
+		}
+		if err := w.CheckImprovementMutation(m, s.now()); err != nil {
+			return err
 		}
 		cancelling := m.Status != nil && *m.Status == work.StatusCancelled
 		lineage, err := s.lockWorkAncestors(ctx, tx, w)
@@ -581,6 +592,11 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return work.ErrVersionConflict
+		}
+		if w.IsImprovement() && (goalChanged || w.Status.Terminal() || w.Reason == work.ImprovementOverdueReason || w.Reason == work.ImprovementReviewReason || from.Terminal()) {
+			if err := s.syncImprovementDeadline(ctx, tx, w); err != nil {
+				return err
+			}
 		}
 		if cancelling && propagateCancellation {
 			if err := s.revokeWorkTree(ctx, tx, w, now); err != nil {

@@ -68,6 +68,14 @@ type CreateRequest struct {
 // Create creates a Work (idempotent on the key; a different body under the
 // same key is ErrIdempotencyConflict).
 func (s *Service) Create(ctx context.Context, req CreateRequest) (work.Work, bool, error) {
+	n, err := s.prepareCreate(ctx, req)
+	if err != nil {
+		return work.Work{}, false, err
+	}
+	return s.Store.CreateWork(ctx, n)
+}
+
+func (s *Service) prepareCreate(ctx context.Context, req CreateRequest) (work.NewWork, error) {
 	if req.Kind == "" {
 		req.Kind = work.KindGeneral
 	}
@@ -75,20 +83,20 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (work.Work, boo
 	switch {
 	case req.Template != nil:
 		if !s.AllowInlineTemplates {
-			return work.Work{}, false, fmt.Errorf("%w: inline templates are not allowed", work.ErrInvalid)
+			return work.NewWork{}, fmt.Errorf("%w: inline templates are not allowed", work.ErrInvalid)
 		}
 		tpl = *req.Template
 	default:
 		t, err := s.Catalog.ForKind(req.TemplateID, req.Kind)
 		if err != nil {
-			return work.Work{}, false, err
+			return work.NewWork{}, err
 		}
 		tpl = t
 	}
 	var subjects []work.SubjectLink
 	refs, err := cpkit.NormalizeRefs(req.Goal.SubjectRefs)
 	if err != nil {
-		return work.Work{}, false, fmt.Errorf("%w: subject_refs: %v", work.ErrInvalid, err)
+		return work.NewWork{}, fmt.Errorf("%w: subject_refs: %v", work.ErrInvalid, err)
 	}
 	req.Goal.SubjectRefs = refs
 	for _, r := range refs {
@@ -97,7 +105,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (work.Work, boo
 	if req.CausedBy != nil {
 		cause, err := s.validateCauseLinks(ctx, req.TenantID, req.Kind, req.Goal.SubjectRefs, *req.CausedBy)
 		if err != nil {
-			return work.Work{}, false, err
+			return work.NewWork{}, err
 		}
 		subjects = append(subjects, cause.Links...)
 	}
@@ -106,11 +114,11 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (work.Work, boo
 		actorType = "user"
 	}
 	if err := s.shed(ctx, req, tpl); err != nil {
-		return work.Work{}, false, err
+		return work.NewWork{}, err
 	}
-	return s.Store.CreateWork(ctx, work.NewWork{TenantID: req.TenantID, Kind: req.Kind, Title: req.Title, Goal: req.Goal,
+	return work.NewWork{TenantID: req.TenantID, Kind: req.Kind, Title: req.Title, Goal: req.Goal,
 		Template: tpl, Priority: req.Priority, Queue: req.Queue, ActorType: actorType, ActorID: req.ActorID,
-		IdempotencyKey: req.IdempotencyKey, Subjects: subjects, Now: s.Clock.Now()})
+		IdempotencyKey: req.IdempotencyKey, Subjects: subjects, Now: s.Clock.Now()}, nil
 }
 
 // ErrOverloaded refuses a new Work while its queue sheds load (HTTP 429).
@@ -160,7 +168,8 @@ type CommandRequest struct {
 
 // CommandPayload are the per-command options.
 type CommandPayload struct {
-	Incident *duty.Command `json:"incident,omitempty"`
+	Assignment *work.Assignment `json:"assignment,omitempty"`
+	Incident   *duty.Command    `json:"incident,omitempty"`
 	// replan: stage id to restart from (default: current stage).
 	Stage string `json:"stage,omitempty"`
 	// resolve: retry the current stage in a new generation, or skip it.
@@ -205,6 +214,18 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 		P    CommandPayload
 		V    int64
 	}{req.Type, reason, p, req.ExpectedVersion})
+	assign := req.Type == work.CmdReassign || req.Type == work.CmdReopen && cur.IsImprovement()
+	if assign {
+		if !req.Approver {
+			return work.Work{}, duty.ErrDenied
+		}
+		if req.ActorID == "" || req.ExpectedVersion <= 0 || p.Assignment == nil || p.Goal != nil || p.Stage != "" || !cur.IsImprovement() {
+			return work.Work{}, work.ErrInvalid
+		}
+		reqHash = cpkit.MustHash([2]string{req.ActorID, reqHash})
+	} else if p.Assignment != nil {
+		return work.Work{}, work.ErrInvalid
+	}
 	if req.Type == work.CmdIncident {
 		if req.ActorID == "" || req.ExpectedVersion <= 0 || p.Incident == nil || p.Incident.Generation < 1 {
 			return work.Work{}, duty.ErrInvalid
@@ -238,7 +259,47 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 	if reason != "" {
 		m.Reason = &reason
 	}
+	if cur.IsImprovement() {
+		if p.Goal != nil || p.Stage != "" || cur.NeedsAssignment(now) && !assign && req.Type != work.CmdCancel {
+			return work.Work{}, fmt.Errorf("%w: use reassign with owner and due", work.ErrInvalid)
+		}
+		if assign {
+			if (req.Type == work.CmdReopen) != cur.Status.Terminal() {
+				return work.Work{}, work.ErrInvalid
+			}
+			amended, err := cur.Reassign(p.Assignment, now)
+			if err != nil {
+				return work.Work{}, err
+			}
+			m.Goal = &amended
+			m.Reason = &reason
+			m.Events = append(m.Events, work.NewEvent{Type: "improvement.reassigned", Payload: map[string]any{"previous_owner": cur.Goal.Labels["owner"], "owner": amended.Labels["owner"], "due": amended.Deadline, "overdue": cur.ImprovementOverdue(now), "reopened": req.Type == work.CmdReopen}})
+		}
+	}
+	if cur.Template.ID == work.TemplatePostmortem && cur.Goal.Labels["source_work"] != "" && (p.Skip || p.Stage != "" || p.Goal != nil) {
+		return work.Work{}, fmt.Errorf("%w: postmortem review cannot be bypassed", work.ErrInvalid)
+	}
 	switch req.Type {
+	case work.CmdReassign:
+		gen := cur.Generation + 1
+		m.Generation = &gen
+		m.CancelAllWatches = true
+		m.ClearState = true
+		// A new generation must never replay a possibly dispatched side effect.
+		if stage, ok := cur.CurrentStage(); ok && stage.Type == work.StageAction && cur.Status != work.StatusNew {
+			if cur.Status != work.StatusSuspended {
+				setStatus(work.StatusBlocked)
+			}
+			m.ClearWake = true
+			reason = work.ImprovementReviewReason
+			break
+		}
+		if cur.Status != work.StatusSuspended && (cur.Status != work.StatusBlocked || cur.Reason == work.ImprovementOverdueReason || cur.Reason == work.ImprovementUnassignedReason) {
+			if cur.Status != work.StatusNew {
+				setStatus(work.StatusActive)
+			}
+			wake()
+		}
 	case work.CmdPause:
 		setStatus(work.StatusSuspended)
 		m.ClearWake = true
@@ -345,10 +406,11 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 			"stage_id": stageID, "comment": cpkit.Truncate(p.Comment, 500)}})
 		wake()
 	}
-	w, err := s.Store.ApplyWork(ctx, m)
-	if err != nil {
+	w, applied, err := s.Store.ApplyCommand(ctx, m)
+	if err != nil || !applied {
 		return w, err
 	}
+	s.Metrics.improvement(m.Events)
 	if w.Status != cur.Status {
 		s.Metrics.transition(string(w.Kind), string(w.Status))
 		s.Metrics.closed(w, now)

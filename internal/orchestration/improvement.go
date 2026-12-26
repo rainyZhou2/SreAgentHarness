@@ -3,10 +3,12 @@ package orchestration
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 )
@@ -17,14 +19,15 @@ import (
 // incident it came from, and it closes only through a verified outcome or
 // an explicit human confirmation like any other Work.
 type Improvement struct {
-	Title    string `json:"title"`
-	Why      string `json:"why,omitempty"`
-	Priority string `json:"priority,omitempty"` // high | medium | low
+	Risk     domain.RiskClass `json:"risk,omitempty"`
+	Title    string           `json:"title"`
+	Why      string           `json:"why,omitempty"`
+	Priority string           `json:"priority,omitempty"` // high | medium | low
 	// Owner is the team or person accountable for the change.
 	Owner string     `json:"owner,omitempty"`
 	Due   *time.Time `json:"due,omitempty"`
 	// Success is the machine-checkable acceptance (a loaded alert rule, an
-	// SLO held over a window). Without it a human confirms the change.
+	// SLO held over a window). Mandatory for high priority and R2/R3.
 	Success *outcome.Spec `json:"success,omitempty"`
 	// Kind and Template pick the Work shape (default request / follow-up).
 	Kind     work.Kind `json:"kind,omitempty"`
@@ -45,7 +48,7 @@ func priorityOf(p string) int {
 }
 
 // CreateImprovements opens one Improvement Work per item for a closed
-// source Work. It is idempotent per (source, title): asking twice returns
+// source Work. It is idempotent per (source, generation, title): asking twice returns
 // the same Works. The Works run in the background queue and never inherit
 // write permissions from the incident — each starts at approval_required.
 func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID string, items []Improvement) ([]work.Work, error) {
@@ -55,13 +58,16 @@ func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID
 	if len(items) == 0 || len(items) > MaxImprovements {
 		return nil, fmt.Errorf("%w: 1..%d improvement items", work.ErrInvalid, MaxImprovements)
 	}
-	now := s.Clock.Now()
-	var out []work.Work
+	var batch []work.NewWork
+	seen := map[string]bool{}
 	for _, it := range items {
-		title := cpkit.Truncate(strings.TrimSpace(it.Title), work.MaxTitle)
-		if title == "" {
-			return out, fmt.Errorf("%w: an improvement needs a title", work.ErrInvalid)
+		title := strings.TrimSpace(it.Title)
+		it.Owner = strings.TrimSpace(it.Owner)
+		it.Priority = strings.ToLower(strings.TrimSpace(it.Priority))
+		if title == "" || len(title) > work.MaxTitle || seen[strings.ToLower(title)] {
+			return nil, fmt.Errorf("%w: improvements require unique bounded titles", work.ErrInvalid)
 		}
+		seen[strings.ToLower(title)] = true
 		kind, tpl := it.Kind, it.Template
 		if kind == "" {
 			kind = work.KindRequest
@@ -70,8 +76,16 @@ func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID
 			tpl = work.TemplateFollowUp
 		}
 		labels := map[string]string{"source_work": src.ID, "improvement": "true", "priority": firstNonEmpty(strings.ToLower(it.Priority), "medium")}
+		key := "improvement:" + src.ID + ":" + cpkit.HashBytes([]byte(strings.ToLower(title)))[7:23]
+		if src.Generation > 1 {
+			labels["source_generation"] = strconv.Itoa(src.Generation)
+			key += ":g" + labels["source_generation"]
+		}
+		if it.Risk != "" {
+			labels["risk"] = string(it.Risk)
+		}
 		if it.Owner != "" {
-			labels["owner"] = cpkit.Truncate(it.Owner, 128)
+			labels["owner"] = it.Owner
 		}
 		if env := src.Goal.Labels["environment"]; env != "" {
 			labels["environment"] = env
@@ -79,18 +93,23 @@ func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID
 		goal := work.GoalSpec{Intent: cpkit.Truncate("improve: "+title, work.MaxIntent), Description: cpkit.Truncate(it.Why, work.MaxDescription),
 			SubjectRefs: src.Goal.SubjectRefs, Success: it.Success, Deadline: it.Due, Labels: labels,
 			Constraints: work.Constraints{ProductionWrites: work.WritesApprovalRequired, DataClass: src.Goal.Constraints.DataClass}}
-		if it.Due != nil && !it.Due.After(now) {
-			return out, fmt.Errorf("%w: improvement %q is due in the past", work.ErrInvalid, title)
+		if err := goal.Normalize(); err != nil {
+			return nil, err
 		}
-		w, _, err := s.Create(ctx, CreateRequest{TenantID: src.TenantID, ActorID: actorID, ActorType: "user",
-			IdempotencyKey: "improvement:" + src.ID + ":" + cpkit.HashBytes([]byte(strings.ToLower(title)))[7:23],
-			Kind:           kind, Title: title, TemplateID: tpl, Priority: priorityOf(it.Priority), Queue: work.QueueBackground, Goal: goal})
+		if err := goal.ValidateImprovement(); err != nil {
+			return nil, err
+		}
+		n, err := s.prepareCreate(ctx, CreateRequest{TenantID: src.TenantID, ActorID: actorID, ActorType: "user", IdempotencyKey: key,
+			Kind: kind, Title: title, TemplateID: tpl, Priority: priorityOf(it.Priority), Queue: work.QueueBackground, Goal: goal})
 		if err != nil {
-			return out, fmt.Errorf("improvement %q: %w", title, err)
+			return nil, fmt.Errorf("prepare improvement: %w", err)
 		}
-		out = append(out, w)
+		if n.Template.ID == work.TemplatePostmortem || n.Template.RepeatFrom != "" {
+			return nil, fmt.Errorf("%w: invalid improvement template", work.ErrInvalid)
+		}
+		batch = append(batch, n)
 	}
-	return out, nil
+	return s.Store.CreateImprovements(ctx, src, batch)
 }
 
 // Intent is how an everyday request is best served (design §12.4): not

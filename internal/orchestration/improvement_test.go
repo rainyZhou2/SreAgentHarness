@@ -1,12 +1,15 @@
 package orchestration
 
 import (
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/runbook"
 	"go-sre-harness/internal/work"
 )
@@ -15,7 +18,8 @@ import (
 func TestImprovementWorksAreDurableAndIdempotent(t *testing.T) {
 	h := newHarness(t, domain.RiskR1)
 	src := h.create("mitigate", nil)
-	items := []Improvement{{Title: "Add a P99 burn-rate alert", Why: "the incident was found by a customer", Priority: "high", Owner: "team-search"},
+	due := h.clock.Now().Add(time.Hour)
+	items := []Improvement{{Due: &due, Success: improvementSpec(), Title: "Add a P99 burn-rate alert", Why: "the incident was found by a customer", Priority: "high", Owner: "team-search"},
 		{Title: "Fix HPA requests", Priority: "low"}}
 	if _, err := h.svc.CreateImprovements(h.ctx, src, "alice", items); err == nil {
 		t.Fatal("improvements need a closed source Work")
@@ -113,5 +117,106 @@ func TestRunbookGatesActionStage(t *testing.T) {
 	}
 	if probs := rb.Problems("node.drain", now); len(probs) != 1 || !strings.Contains(probs[0], "not one runbook") {
 		t.Fatalf("an action the runbook was not written for: %v", probs)
+	}
+}
+
+func improvementSpec() *outcome.Spec {
+	return &outcome.Spec{AllOf: []outcome.Objective{{ID: "image", Kind: outcome.KindState, TargetRef: "deployment://prod/checkout", State: &outcome.StateExpr{Predicate: "image", Equals: "v1"}, Freshness: cpkit.Duration(time.Minute)}}}
+}
+func TestImprovementContractAndAtomicBatch(t *testing.T) {
+	h := newHarness(t, domain.RiskR1)
+	src, err := h.command(h.create("mitigate", nil).ID, work.CmdCancel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := h.clock.Now().Add(time.Hour)
+	first := Improvement{Title: "first", Owner: "ops", Due: &due}
+	badTarget := improvementSpec()
+	badTarget.AllOf[0].TargetRef = "deployment://prod/other"
+	for _, bad := range []Improvement{
+		{Title: "high", Priority: "HIGH", Owner: "ops", Due: &due},
+		{Title: "prod", Risk: domain.RiskR2, Owner: "ops", Due: &due},
+		{Title: "unsafe", Priority: "high", Owner: "ops", Due: &due, Success: &outcome.Spec{AllOf: []outcome.Objective{{ID: "signoff", Kind: outcome.KindHuman}}}},
+		{Title: "missing", Priority: "high", Success: improvementSpec()},
+		{Title: "scope", Owner: "ops", Due: &due, Success: badTarget},
+		{Title: "bad", Risk: "unknown"}, {Title: "bad", Priority: "h1gh"}, first,
+	} {
+		if got, err := h.svc.CreateImprovements(h.ctx, src, "alice", []Improvement{first, bad}); !errors.Is(err, work.ErrInvalid) || len(got) > 0 {
+			t.Fatalf("bad item %+v: %v %v", bad, got, err)
+		}
+	}
+	if related, err := h.store.PostmortemsFor(h.ctx, "t1", src.ID); err != nil || len(related) != 0 {
+		t.Fatalf("partial batch %+v %v", related, err)
+	}
+	if _, err := h.svc.CreateImprovements(h.ctx, src, "alice", []Improvement{first}); err != nil {
+		t.Fatal(err)
+	}
+	first.Owner = "other"
+	if _, err := h.svc.CreateImprovements(h.ctx, src, "alice", []Improvement{{Title: "second"}, first}); !errors.Is(err, work.ErrIdempotencyConflict) {
+		t.Fatal(err)
+	}
+	if related, err := h.store.PostmortemsFor(h.ctx, "t1", src.ID); err != nil || len(related) != 1 {
+		t.Fatalf("partial commit %+v %v", related, err)
+	}
+}
+func TestImprovementDeadlineAndReopen(t *testing.T) {
+	h := newHarness(t, domain.RiskR1)
+	src, err := h.command(h.create("mitigate", nil).ID, work.CmdCancel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := h.clock.Now().Add(time.Hour)
+	items := []Improvement{{Title: "high", Owner: "alice", Due: &due, Risk: domain.RiskR3, Success: improvementSpec()}}
+	got, err := h.svc.CreateImprovements(h.ctx, src, "alice", items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := got[0]
+	if _, err := h.command(w.ID, work.CmdReplan, CommandPayload{Goal: &work.GoalSpec{Intent: "bypass"}}); err == nil {
+		t.Fatal("removed acceptance")
+	}
+	h.clock.Add(time.Hour)
+	r := Reconciler{Store: h.store, Clock: h.clock.Now}
+	for range 2 {
+		if err := r.escalateImprovements(h.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err = h.store.GetWork(h.ctx, "t1", w.ID)
+	if err != nil || !w.ImprovementOverdue(h.clock.Now()) || count(h.events(w.ID), "improvement.overdue") != 1 {
+		t.Fatalf("escalation %v %v", h.events(w.ID), err)
+	}
+	if _, err := h.command(w.ID, work.CmdConfirm, CommandPayload{Verdict: "yes"}); err == nil {
+		t.Fatal("overdue confirmation")
+	}
+	command := func(typ, owner, key string) (work.Work, error) {
+		b, _ := json.Marshal(CommandPayload{Assignment: &work.Assignment{Generation: w.Generation, Owner: owner, Due: h.clock.Now().Add(time.Hour)}})
+		return h.svc.Command(h.ctx, CommandRequest{TenantID: "t1", WorkID: w.ID, ActorID: "admin", Approver: true, ExpectedVersion: w.Version, Type: typ, Payload: b, IdempotencyKey: key})
+	}
+	if _, err := command(work.CmdReassign, "Alice", "same"); err == nil {
+		t.Fatal("retained overdue owner")
+	}
+	assigned, err := command(work.CmdReassign, "bob", "change")
+	if err != nil || assigned.Goal.Labels["owner"] != "bob" || assigned.Generation != 2 || !assigned.MachineSuccess() {
+		t.Fatalf("assignment %+v %v", assigned, err)
+	}
+	if retry, err := command(work.CmdReassign, "bob", "change"); err != nil || retry.Version != assigned.Version {
+		t.Fatalf("replay %v", err)
+	}
+	if _, err := command(work.CmdReassign, "carol", "stale"); err == nil {
+		t.Fatal("stale version accepted")
+	}
+	w, err = h.command(w.ID, work.CmdCancel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.command(w.ID, work.CmdReopen, nil); err == nil {
+		t.Fatal("reopened without owner")
+	}
+	if _, err := command(work.CmdReopen, "bob", "old"); err == nil {
+		t.Fatal("reused owner on reopen")
+	}
+	if next, err := command(work.CmdReopen, "carol", "open"); err != nil || next.Generation != 3 || next.Goal.Labels["owner"] != "carol" || !next.MachineSuccess() {
+		t.Fatalf("reopen %+v %v", next, err)
 	}
 }

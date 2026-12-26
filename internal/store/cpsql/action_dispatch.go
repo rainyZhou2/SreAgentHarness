@@ -9,6 +9,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/work"
 )
 
@@ -40,6 +41,9 @@ func (s *Store) validateActionDispatch(ctx context.Context, tx *sql.Tx, w work.W
 	preauthorized := true
 	if rec.Risk.HasSideEffects() {
 		for _, owner := range lineage {
+			if owner.NeedsAssignment(s.now()) || owner.IsImprovement() && (rec.Risk == domain.RiskR2 || rec.Risk == domain.RiskR3) && !owner.MachineSuccess() {
+				return false, fmt.Errorf("%w: improvement requires assignment and verifiable acceptance", action.ErrPrecondition)
+			}
 			preauthorized = preauthorized && owner.Goal.Constraints.ProductionWrites == work.WritesPreauthorized
 			if owner.Goal.Constraints.ProductionWrites == work.WritesForbidden {
 				return false, fmt.Errorf("%w: Work %s forbids production writes", action.ErrPrecondition, owner.ID)

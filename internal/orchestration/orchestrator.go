@@ -362,7 +362,7 @@ func (d *driver) run(ctx context.Context) error {
 		if m.Status != nil {
 			nextStatus = *m.Status
 		}
-		if !s.again && !nextStatus.Terminal() && nextStatus != work.StatusSuspended && nextStatus != work.StatusBlocked {
+		if !s.again && !d.w.NeedsAssignment(d.o.now()) && !nextStatus.Terminal() && nextStatus != work.StatusSuspended && nextStatus != work.StatusBlocked {
 			if limit := d.w.Template.Limits.MaxDuration.D(); limit > 0 {
 				deadline := d.w.CreatedAt.Add(limit)
 				if m.WakeAt == nil || deadline.Before(*m.WakeAt) {
@@ -405,6 +405,7 @@ func (d *driver) apply(ctx context.Context, m work.Mutation) error {
 	}
 	sp.SetAttributes(attribute.String("work.status", string(w.Status)), attribute.Int64("work.version", w.Version))
 	sp.End()
+	d.o.Metrics.improvement(m.Events)
 	for _, f := range m.Findings {
 		d.o.Metrics.finding(f.Verdict)
 		for range f.Rejected {
@@ -479,6 +480,9 @@ func (d *driver) step(ctx context.Context) (step, error) {
 	case w.Status.Terminal(), w.Status == work.StatusSuspended, w.Status == work.StatusBlocked:
 		// Commands move these on; nothing to do until then.
 		return step{}, nil
+	}
+	if w.NeedsAssignment(now) {
+		return step{m: w.HoldImprovement(now)}, nil
 	}
 	if lim := w.Template.Limits.MaxDuration.D(); lim > 0 && now.Sub(w.CreatedAt) >= lim {
 		return d.terminate(work.StatusFailed, "max_duration_exceeded"), nil

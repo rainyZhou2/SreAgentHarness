@@ -16,15 +16,16 @@ import (
 // enums only: never tenant, work id, run id, subject or free text — those
 // go to spans, logs and the audit log.
 type Metrics struct {
-	duties      obs.Counter
-	ticks       obs.Counter
-	transitions obs.Counter
-	stages      obs.Counter
-	actions     obs.Counter
-	outcomes    obs.Counter
-	events      obs.Counter
-	watches     obs.Counter
-	inboxPurge  obs.Counter
+	improvements obs.Counter
+	duties       obs.Counter
+	ticks        obs.Counter
+	transitions  obs.Counter
+	stages       obs.Counter
+	actions      obs.Counter
+	outcomes     obs.Counter
+	events       obs.Counter
+	watches      obs.Counter
+	inboxPurge   obs.Counter
 
 	workAge        obs.Histogram
 	workCost       obs.Histogram
@@ -79,12 +80,13 @@ var (
 // NewMetrics registers the metrics on reg and a gauge of Works by status.
 func NewMetrics(reg *obs.Registry, store *cpsql.Store) *Metrics {
 	m := &Metrics{
-		duties:      reg.Counter("harness_incident_duty_total", "Incident timer passes and publication results.", "result"),
-		ticks:       reg.Counter("harness_work_ticks_total", "Work processing passes by result.", "result"),
-		transitions: reg.Counter("harness_work_transitions_total", "Work status transitions.", "kind", "to"),
-		stages:      reg.Counter("harness_work_stage_total", "Work stage lifecycle events.", "type", "result"),
-		actions:     reg.Counter("harness_action_state_total", "Work action state changes observed.", "state"),
-		outcomes:    reg.Counter("harness_outcome_evaluations_total", "Outcome evaluations by verdict.", "verdict"),
+		improvements: reg.Counter("harness_improvement_events_total", "Committed improvement deadline and assignment transitions.", "event"),
+		duties:       reg.Counter("harness_incident_duty_total", "Incident timer passes and publication results.", "result"),
+		ticks:        reg.Counter("harness_work_ticks_total", "Work processing passes by result.", "result"),
+		transitions:  reg.Counter("harness_work_transitions_total", "Work status transitions.", "kind", "to"),
+		stages:       reg.Counter("harness_work_stage_total", "Work stage lifecycle events.", "type", "result"),
+		actions:      reg.Counter("harness_action_state_total", "Work action state changes observed.", "state"),
+		outcomes:     reg.Counter("harness_outcome_evaluations_total", "Outcome evaluations by verdict.", "verdict"),
 		shadowOutcomes: reg.Counter("harness_outcome_shadow_comparisons_total",
 			"Shadow outcome comparisons by authoritative and shadow verdict.", "primary", "shadow"),
 		events:     reg.Counter("harness_event_ingested_total", "Ingested events by decision.", "decision"),
@@ -530,4 +532,16 @@ func (m *Metrics) CollectorStale(reason string) {
 		return
 	}
 	m.sourceStale.Inc(reason)
+}
+
+func (m *Metrics) improvement(events []work.NewEvent) {
+	if m == nil {
+		return
+	}
+	for _, e := range events {
+		switch e.Type {
+		case "improvement.overdue", "improvement.unassigned", "improvement.reassigned":
+			m.improvements.Inc(e.Type)
+		}
+	}
 }

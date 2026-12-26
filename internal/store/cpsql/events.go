@@ -368,6 +368,11 @@ func (s *Store) createWorkTx(ctx context.Context, tx *sql.Tx, n work.NewWork) (w
 		}
 		return w, err
 	}
+	if w.IsImprovement() {
+		if err := s.syncImprovementDeadline(ctx, tx, w); err != nil {
+			return w, err
+		}
+	}
 	if err := s.startDuty(ctx, tx, w, n.Signal); err != nil {
 		return w, err
 	}
