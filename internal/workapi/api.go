@@ -1407,6 +1407,10 @@ func (a *API) addEvidence(w http.ResponseWriter, r *http.Request) {
 	if !p.Has(auth.Admin) || e.TrustTier == "" {
 		e.TrustTier = world.TrustUntrusted
 	}
+	if e.SourceType == evidence.SourceExperiment {
+		a.fail(w, r, evidence.ErrInvalid)
+		return
+	}
 	if e.SourceType == "" {
 		e.SourceType = evidence.SourceHuman
 	}

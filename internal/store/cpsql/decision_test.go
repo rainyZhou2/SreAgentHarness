@@ -276,3 +276,44 @@ func TestDecisionBatchBindsDurableEvidenceAndClaim(t *testing.T) {
 		}
 	})
 }
+
+func TestDecisionObservationAtomicity(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		w := mustCreate(t, s, tenant())
+		m := decisionMutation(t, w)
+		r := evidence.Record{TenantID: w.TenantID, WorkID: w.ID, SourceType: evidence.SourceExperiment, SourceRef: "experiment:1:id", Claims: []string{"a"}, TrustTier: "T1", Relation: evidence.RelCausedBy, Kind: evidence.KindObservation, Quality: evidence.QualityValid}
+		if err := r.Normalize(t0); err != nil {
+			t.Fatal(err)
+		}
+		m.DecisionEvidence = &r
+		if _, err := s.ApplyWork(ctx, m); err == nil {
+			t.Fatal("unreferenced experiment")
+		}
+		if got, err := s.ListEvidence(ctx, w.TenantID, w.ID, 20); err != nil || len(got) != 0 {
+			t.Fatal("partial ledger", got, err)
+		}
+		syn, hs, err := evidence.Adjudicate(evidence.DecisionScope{TenantID: w.TenantID, WorkID: w.ID, Generation: w.Generation}, []evidence.ResultEnvelope{{RunID: r.ID, AgentRole: "experiment", Status: "COMPLETED", Hypotheses: []evidence.ResultHypothesis{{Statement: "a", Supports: []string{"evidence:" + r.ID}}}}}, []evidence.Record{r}, t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Hypotheses = hs
+		m.Findings = nil
+		if _, err := s.ApplyWork(ctx, m); err == nil {
+			t.Fatal("missing findings")
+		}
+		if got, err := s.ListEvidence(ctx, w.TenantID, w.ID, 20); err != nil || len(got) != 0 {
+			t.Fatal("partial ledger", got, err)
+		}
+		m.Findings = syn.Findings
+		m.Command = &work.CommandRecord{Key: "experiment", Type: "record_reproduction", RequestHash: r.ContentHash}
+		for _, first := range []bool{true, false} {
+			if _, created, err := s.ApplyCommand(ctx, m); err != nil || created != first {
+				t.Fatal(created, err)
+			}
+		}
+		if got, err := s.ListEvidence(ctx, w.TenantID, w.ID, 20); err != nil || len(got) != 1 {
+			t.Fatal("evidence", got, err)
+		}
+	})
+}

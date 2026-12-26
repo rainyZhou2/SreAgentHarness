@@ -28,6 +28,15 @@ func (s *Store) writeDecisionBatch(ctx context.Context, tx *sql.Tx, w work.Work,
 		return nil, err
 	}
 	scope := evidence.DecisionScope{TenantID: w.TenantID, WorkID: w.ID, Generation: w.Generation}
+	if m.DecisionEvidence != nil {
+		rec := *m.DecisionEvidence
+		if err := rec.Normalize(now); err != nil {
+			return nil, err
+		}
+		if err := s.insertEvidence(ctx, tx, w, rec); err != nil {
+			return nil, err
+		}
+	}
 	ledger, err := s.decisionEvidence(ctx, tx, w)
 	if err != nil {
 		return nil, err

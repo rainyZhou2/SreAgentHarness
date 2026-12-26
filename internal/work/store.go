@@ -3,6 +3,7 @@ package work
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -211,8 +212,9 @@ type Mutation struct {
 	Subjects         []SubjectLink
 	// Findings and Hypotheses commit the adjudicated decision with the Work
 	// CAS and stage transition. Hypothesis.Version is its expected version.
-	Findings   []evidence.Finding
-	Hypotheses []evidence.Hypothesis
+	DecisionEvidence *evidence.Record
+	Findings         []evidence.Finding
+	Hypotheses       []evidence.Hypothesis
 }
 
 // CheckMutation validates the parts of a mutation that do not need the
@@ -227,6 +229,11 @@ func CheckMutation(m *Mutation) error {
 	}
 	if len(causal) > 0 && m.ExpectedVersion <= 0 {
 		return invalidf("causal links require an expected Work version")
+	}
+	if r := m.DecisionEvidence; r != nil {
+		if r.WorkID != m.WorkID || r.TenantID != m.TenantID || !cpkit.ValidID(r.ID) || len(m.Hypotheses) != 1 || !slices.Contains(m.Hypotheses[0].Supporting, "evidence:"+r.ID) {
+			return invalidf("decision observation must support the same Work claim")
+		}
 	}
 	if (len(m.Findings) > 0 || len(m.Hypotheses) > 0) && m.ExpectedVersion <= 0 {
 		return invalidf("a decision batch requires an expected Work version")

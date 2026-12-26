@@ -337,6 +337,9 @@ func TestOperatorEvidence(t *testing.T) {
 	e := newSecEnv(t)
 	a := e.heldAction("deployment://prod/checkout")
 	path := "/api/works/" + a.WorkID + "/evidence"
+	if c, _ := e.do(caller{user: "oncall", roles: "operator"}, "POST", path, map[string]string{"source_type": "experiment", "source_ref": "experiment:1:id"}); c != http.StatusBadRequest {
+		t.Fatalf("untrusted experiment: %d", c)
+	}
 	ev := map[string]any{"source_type": "human", "summary": "pod logs show OOMKilled; token=abcd1234efgh5678 leaked in env",
 		"trust_tier": "T1", "claims": []string{"oom"}}
 	if c, _ := e.do(caller{user: "viewer", roles: "viewer"}, "POST", path, ev); c != http.StatusForbidden {

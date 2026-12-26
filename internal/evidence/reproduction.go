@@ -1,0 +1,104 @@
+package evidence
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"go-sre-harness/internal/cpkit"
+)
+
+type Intervention struct {
+	Scope                                  DecisionScope
+	ActionID, Target, Field, Before, After string
+	VerifiedAt                             time.Time
+}
+
+type TrialArm struct {
+	Unit, Value, Digest, Input string
+	Samples, Failures          int
+}
+
+type MatchedTrial struct {
+	Start, End         time.Time
+	Candidate, Control TrialArm
+	ControlFirst       bool
+}
+
+// Reproduction is supplied by a trusted experiment adapter. Context identifies
+// invariant settings and Input identifies the ordered, matched request corpus.
+type Reproduction struct {
+	Objective     string
+	ObservedRatio float64
+	Context       string
+	Trials        [2]MatchedTrial
+}
+
+const (
+	minTrialSamples        = 20
+	maxTrialSamples        = 1_000_000
+	minTrialFailures       = 5
+	minTrialFailurePercent = 10
+)
+
+var experimentHash = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+var experimentLabel = regexp.MustCompile(`^[A-Za-z0-9._:/@+\[\]-]{1,256}$`)
+
+func (r Reproduction) Evidence(c Intervention, now time.Time) (Record, error) {
+	first, last := r.Trials[0], r.Trials[1]
+	if c.Scope.TenantID == "" || c.Scope.WorkID == "" || c.Scope.Generation < 1 ||
+		!experimentLabel.MatchString(r.Objective) || !(r.ObservedRatio > 0 && r.ObservedRatio <= 1) ||
+		c.VerifiedAt.IsZero() || first.Start.Before(c.VerifiedAt) || last.Start.Before(first.End) || last.End.After(now) ||
+		first.ControlFirst == last.ControlFirst || !experimentHash.MatchString(r.Context) {
+		return Record{}, fmt.Errorf("%w: invalid experiment scope, sequence or time", ErrInvalid)
+	}
+	for _, v := range []string{c.ActionID, c.Target, c.Field, c.Before, c.After} {
+		if !experimentLabel.MatchString(v) {
+			return Record{}, fmt.Errorf("%w: invalid experiment identity", ErrInvalid)
+		}
+	}
+	if c.Before == c.After || first.Candidate.Digest == first.Control.Digest {
+		return Record{}, fmt.Errorf("%w: identical treatments", ErrInvalid)
+	}
+	seen := map[string]bool{}
+	for _, t := range r.Trials {
+		a, b := t.Candidate, t.Control
+		if !t.Start.Before(t.End) || a.Value != c.Before || b.Value != c.After || a.Digest != first.Candidate.Digest || b.Digest != first.Control.Digest {
+			return Record{}, fmt.Errorf("%w: inconsistent treatments", ErrInvalid)
+		}
+		for _, arm := range []TrialArm{a, b} {
+			if !experimentLabel.MatchString(arm.Unit) || seen[arm.Unit] ||
+				!experimentHash.MatchString(arm.Digest) || !experimentHash.MatchString(arm.Input) || arm.Input != first.Candidate.Input ||
+				arm.Samples != first.Candidate.Samples || arm.Samples < minTrialSamples || arm.Samples > maxTrialSamples {
+				return Record{}, fmt.Errorf("%w: unmatched or incomplete samples", ErrInvalid)
+			}
+			seen[arm.Unit] = true
+		}
+		if b.Failures != 0 || a.Failures < minTrialFailures || a.Failures > a.Samples ||
+			a.Failures*100 < a.Samples*minTrialFailurePercent {
+			return Record{}, fmt.Errorf("%w: failure contrast not reproduced", ErrInvalid)
+		}
+	}
+	claim := fmt.Sprintf("On %s changing %s from %s to %s reproduced %s failures in both matched trials with clean controls (action %s).", c.Target, c.Field, c.After, c.Before, r.Objective, c.ActionID)
+	if len(claim) > MaxStatement {
+		return Record{}, fmt.Errorf("%w: experiment claim too long", ErrInvalid)
+	}
+	hash := cpkit.MustHash(struct {
+		Change Intervention
+		Proof  Reproduction
+	}{c, r})
+	rec := Record{TenantID: c.Scope.TenantID, WorkID: c.Scope.WorkID, SourceType: SourceExperiment,
+		SourceRef: fmt.Sprintf("experiment:%d:%s", c.Scope.Generation, c.ActionID), ContentHash: hash,
+		Summary: fmt.Sprintf("matched trials: candidate %d/%d and %d/%d failures, controls 0/%d each", first.Candidate.Failures, first.Candidate.Samples, last.Candidate.Failures, last.Candidate.Samples, first.Control.Samples),
+		Claims:  []string{claim}, OccurredFrom: &first.Start, OccurredTo: &last.End, CapturedAt: last.End,
+		TrustTier: "T1", Kind: KindObservation, Relation: RelCausedBy, Quality: QualityValid, IndependenceGroup: hash}
+	if err := rec.Normalize(now); err != nil {
+		return Record{}, err
+	}
+	return rec, nil
+}
+
+func (r Record) matchesExperiment(scope DecisionScope, runID, statement string) bool {
+	return r.SourceType != SourceExperiment || r.ID == runID && len(r.Claims) == 1 && r.Claims[0] == statement && strings.HasPrefix(r.SourceRef, fmt.Sprintf("experiment:%d:", scope.Generation))
+}

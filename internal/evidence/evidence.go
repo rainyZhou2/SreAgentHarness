@@ -24,20 +24,21 @@ import (
 
 // Source types.
 const (
-	SourceMetric   = "metric"
-	SourceLog      = "log"
-	SourceTrace    = "trace"
-	SourceChange   = "change"
-	SourceTopology = "topology"
-	SourceTool     = "tool"
-	SourceHuman    = "human"
-	SourceRun      = "run"
-	SourceEvent    = "event"
-	SourceOutcome  = "outcome"
-	SourceAction   = "action"
+	SourceExperiment = "experiment"
+	SourceMetric     = "metric"
+	SourceLog        = "log"
+	SourceTrace      = "trace"
+	SourceChange     = "change"
+	SourceTopology   = "topology"
+	SourceTool       = "tool"
+	SourceHuman      = "human"
+	SourceRun        = "run"
+	SourceEvent      = "event"
+	SourceOutcome    = "outcome"
+	SourceAction     = "action"
 )
 
-var sourceTypes = map[string]bool{SourceMetric: true, SourceLog: true, SourceTrace: true, SourceChange: true,
+var sourceTypes = map[string]bool{SourceExperiment: true, SourceMetric: true, SourceLog: true, SourceTrace: true, SourceChange: true,
 	SourceTopology: true, SourceTool: true, SourceHuman: true, SourceRun: true, SourceEvent: true,
 	SourceOutcome: true, SourceAction: true}
 

@@ -117,6 +117,8 @@ func synthesize(scope DecisionScope, envs []ResultEnvelope, ledger []Record, at 
 					switch {
 					case err != nil:
 						f.Rejected = append(f.Rejected, ref+": "+err.Error())
+					case !rec.matchesExperiment(scope, env.RunID, h.Statement):
+						f.Rejected = append(f.Rejected, ref+": experiment does not establish this claim")
 					case rec.CapturedAt.IsZero() || rec.CapturedAt.After(at):
 						f.Rejected = append(f.Rejected, ref+": captured after the investigation")
 					case rec.ExpiresAt != nil && !at.Before(*rec.ExpiresAt):
