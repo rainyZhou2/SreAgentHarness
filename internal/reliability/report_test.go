@@ -109,3 +109,34 @@ func TestReleaseRiskPreservesHourlyEvidence(t *testing.T) {
 		t.Fatal(r.Risks, err)
 	}
 }
+
+func TestServiceCostCoverage(t *testing.T) {
+	start := time.Date(2026, 10, 8, 10, 0, 0, 0, time.UTC)
+	a, b := hour(start), hour(start.Add(time.Hour))
+	for _, w := range []*Window{&a, &b} {
+		w.Service = "service://prod/cart"
+		w.GPUSeconds, w.GPUCostMicros = nil, nil
+		w.ServiceCostMicros = new(int64(1000))
+	}
+	period := Period{Service: a.Service, From: start, Until: start.Add(2 * time.Hour)}
+	check := func(w Window, complete bool) {
+		t.Helper()
+		r, err := Summarize(period, []Window{a, w}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := r.Metrics
+		if slices.Contains(r.Risks, "cost_unknown") == complete || (m.USDPerGood != nil) != complete || m.GPUMinutes != nil || m.GPUCostMicros != nil || (m.ServiceCostMicros != nil) != complete {
+			t.Errorf("complete=%t risks=%v metrics=%+v", complete, r.Risks, m)
+		}
+	}
+	check(b, true)
+	b.ServiceCostMicros = nil
+	check(b, false)
+	b.GPUSeconds, b.GPUCostMicros = new(int64(20)), new(int64(300))
+	check(b, false)
+	b.ServiceCostMicros = new(int64(200))
+	if err := b.Measurement.Validate(3600); err == nil {
+		t.Error("mixed service and GPU measurement accepted")
+	}
+}

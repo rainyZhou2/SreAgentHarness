@@ -159,7 +159,7 @@ func Summarize(p Period, windows []Window, changes []impact.Change) (Report, err
 	if r.Metrics.Requests == 0 {
 		r.risk("no_traffic")
 	}
-	if r.Metrics.USDPerGood == nil || r.Metrics.GPUMinutes == nil {
+	if r.Metrics.USDPerGood == nil || (r.Metrics.ServiceCostMicros == nil && r.Metrics.GPUMinutes == nil) {
 		r.risk("cost_unknown")
 	}
 	if r.ToilHours != r.Hours {

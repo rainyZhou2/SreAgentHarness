@@ -63,11 +63,13 @@ func (r Review) consistent() bool {
 
 type Measurement struct {
 	Traffic
-	ImpactSeconds *int64  `json:"impact_seconds"`
-	GPUSeconds    *int64  `json:"gpu_seconds"`
-	GPUCostMicros *int64  `json:"gpu_cost_usd_micros"`
-	ReadySeconds  *int64  `json:"ready_seconds"`
-	Review        *Review `json:"review"`
+	ImpactSeconds *int64 `json:"impact_seconds"`
+	// ServiceCostMicros accounts for a non-GPU workload on a whole-service basis.
+	ServiceCostMicros *int64  `json:"service_cost_usd_micros,omitempty"`
+	GPUSeconds        *int64  `json:"gpu_seconds"`
+	GPUCostMicros     *int64  `json:"gpu_cost_usd_micros"`
+	ReadySeconds      *int64  `json:"ready_seconds"`
+	Review            *Review `json:"review"`
 }
 
 func (m Measurement) Validate(seconds int64) error {
@@ -79,9 +81,12 @@ func (m Measurement) Validate(seconds int64) error {
 			return fmt.Errorf("%w: duration outside sample", ErrInvalid)
 		}
 	}
-	for _, v := range []*int64{m.GPUSeconds, m.GPUCostMicros} {
+	if m.ServiceCostMicros != nil && (m.GPUSeconds != nil || m.GPUCostMicros != nil) {
+		return fmt.Errorf("%w: mixed service and GPU accounting", ErrInvalid)
+	}
+	for _, v := range []*int64{m.GPUSeconds, m.GPUCostMicros, m.ServiceCostMicros} {
 		if v != nil && (*v < 0 || *v > 1e12) {
-			return fmt.Errorf("%w: GPU usage or cost", ErrInvalid)
+			return fmt.Errorf("%w: resource usage or cost", ErrInvalid)
 		}
 	}
 	return nil
@@ -91,6 +96,7 @@ type Metrics struct {
 	Traffic
 	GoodRate          *float64 `json:"good_rate"`
 	ImpactMinutes     *float64 `json:"impact_minutes"`
+	ServiceCostMicros *int64   `json:"service_cost_usd_micros,omitempty"`
 	GPUMinutes        *float64 `json:"gpu_minutes"`
 	GPUCostMicros     *int64   `json:"gpu_cost_usd_micros"`
 	USDPerGood        *float64 `json:"usd_per_good_request"`
@@ -114,6 +120,7 @@ func Aggregate(rows []Measurement) Metrics {
 	if len(rows) == 0 {
 		return m
 	}
+	serviceCost := rows[0].ServiceCostMicros != nil
 	var impact, gpu, cost, ready int64
 	var reviewed Review
 	haveImpact, haveGPU, haveCost, haveReady, haveReview := true, true, true, true, true
@@ -130,7 +137,11 @@ func Aggregate(rows []Measurement) Metrics {
 		} else {
 			gpu += *v
 		}
-		if v := row.GPUCostMicros; v == nil {
+		v := row.GPUCostMicros
+		if serviceCost {
+			v = row.ServiceCostMicros
+		}
+		if v == nil {
 			haveCost = false
 		} else {
 			cost += *v
@@ -160,7 +171,11 @@ func Aggregate(rows []Measurement) Metrics {
 		m.GPUMinutes = ratio(gpu, 60)
 	}
 	if haveCost {
-		m.GPUCostMicros = &cost
+		if serviceCost {
+			m.ServiceCostMicros = &cost
+		} else {
+			m.GPUCostMicros = &cost
+		}
 		if m.Good > 0 {
 			m.USDPerGood = new(float64(cost) / 1e6 / float64(m.Good))
 		}

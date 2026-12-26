@@ -114,11 +114,18 @@ type cohort struct{ origin, stratum string }
 func (s ReliabilityStudy) group(ctx context.Context, pairs []PolicyPair) (map[cohort][]PolicyPair, error) {
 	groups := map[cohort][]PolicyPair{}
 	hashes, ids := map[string]bool{}, map[string]bool{}
+	var serviceCost, gpu bool
 	for i, p := range pairs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		a, b := p.Baseline, p.Candidate
+		serviceCost = serviceCost || a.ServiceCostMicros != nil || b.ServiceCostMicros != nil
+		gpu = gpu || a.GPUCostMicros != nil || b.GPUCostMicros != nil || a.GPUSeconds != nil || b.GPUSeconds != nil
+		if serviceCost && gpu {
+			return nil, invalid("cannot compare service and GPU accounting")
+		}
+
 		if (p.Origin != historical && p.Origin != isolatedLoad) || !slices.Contains(s.Strata, p.Stratum) ||
 			!reliability.ValidID(a.ID) || !reliability.ValidID(b.ID) || a.ID == b.ID || ids[a.ID] || ids[b.ID] ||
 			!trafficDigest.MatchString(a.TrafficHash) || a.TrafficHash != b.TrafficHash || hashes[a.TrafficHash] ||
@@ -261,7 +268,9 @@ func compareGroup(pairs []PolicyPair, minima Minimum) ComparisonGroup {
 		InterventionRate:  diff("intervention_rate", x.InterventionRate, y.InterventionRate),
 		RepeatRate:        diff("repeat_incident_rate", x.RepeatRate, y.RepeatRate),
 		USDPerGood:        diff("usd_per_good_request", x.USDPerGood, y.USDPerGood),
-		GPUMinutes:        diff("gpu_minutes", x.GPUMinutes, y.GPUMinutes),
+	}
+	if x.ServiceCostMicros == nil && y.ServiceCostMicros == nil {
+		g.Delta.GPUMinutes = diff("gpu_minutes", x.GPUMinutes, y.GPUMinutes)
 	}
 	if x.Review != nil && y.Review != nil {
 		// Rates may fall solely because a policy generated more alerts or incidents.

@@ -178,3 +178,51 @@ func TestReliabilityHoldout(t *testing.T) {
 		}
 	}
 }
+
+func TestMeasuredServiceStudyWithoutGPU(t *testing.T) {
+	s := reliabilityStudy()
+	s.Service = "service://prod/checkout"
+	for i := range s.Pairs {
+		p := &s.Pairs[i]
+		for _, run := range []*PolicyRun{&p.Baseline, &p.Candidate} {
+			run.ServiceCostMicros = run.GPUCostMicros
+			run.GPUCostMicros, run.GPUSeconds = nil, nil
+		}
+	}
+	path := filepath.Join(t.TempDir(), "checkout.json")
+	write := func() {
+		t.Helper()
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	r, err := RunReliabilityStudy(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := r.Overall.Baseline
+	if r.Decision != "review" || r.Overall.Delta.GPUMinutes != nil || metrics.GPUCostMicros != nil || metrics.USDPerGood == nil || *metrics.USDPerGood != .01 || metrics.ServiceCostMicros == nil || *metrics.ServiceCostMicros != 7600000 {
+		t.Fatalf("wrong service metrics %+v", r.Overall)
+	}
+	candidate := &s.Pairs[0].Candidate
+	*candidate.ServiceCostMicros += 1000
+	r, err = CompareReliability(t.Context(), s)
+	if err != nil || r.Decision != "hold" || !slices.Contains(r.Overall.Blockers, "usd_per_good_request") {
+		t.Fatalf("cost increase not blocked: %s %v", r.Decision, err)
+	}
+	candidate.ServiceCostMicros = nil
+	r, err = CompareReliability(t.Context(), s)
+	if err != nil || r.Decision != "hold" || !slices.Contains(r.Overall.Blockers, "missing_metrics") {
+		t.Fatalf("missing cost not blocked: %s %v", r.Decision, err)
+	}
+	candidate.GPUSeconds = new(int64(120))
+	candidate.GPUCostMicros = new(int64(950000))
+	if _, err := CompareReliability(t.Context(), s); err == nil {
+		t.Fatal("compared different cost bases")
+	}
+}
