@@ -459,12 +459,75 @@ func TestScopedHistoryAfterReplan(t *testing.T) {
 	if code, _ := e.do(search, "GET", path, nil); code != http.StatusOK {
 		t.Errorf("current work %d", code)
 	}
-	for _, sub := range []string{"/goals", "/events", "/view", "/runs", "/actions"} {
+	for _, sub := range []string{"/goals", "/events", "/view", "/runs", "/actions", "/experience"} {
 		if code, _ := e.do(search, "GET", path+sub, nil); code != http.StatusForbidden {
 			t.Errorf("cross-scope history %s returned %d", sub, code)
 		}
 		if code, _ := e.do(op, "GET", path+sub, nil); code != http.StatusOK {
 			t.Errorf("unscoped history %s returned %d", sub, code)
+		}
+	}
+	if code, _ := e.do(search, "POST", path+"/commands", map[string]any{"type": "incident", "payload": map[string]any{"incident": map[string]any{"operation": "claim", "role": "commander", "generation": 2}}}, "If-Match", "2", "Idempotency-Key", "cross-scope"); code != http.StatusForbidden {
+		t.Errorf("duty history command returned %d", code)
+	}
+	for _, items := range []any{nil, []any{}} {
+		if code, _ := e.do(op, "POST", path+"/improvements", map[string]any{"items": items}); code != http.StatusBadRequest {
+			t.Errorf("empty batch returned %d", code)
+		}
+	}
+	for _, state := range []work.Status{work.StatusActive, work.StatusFailed} {
+		w, err := e.store.GetWork(e.ctx, "t1", created["id"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.Status == state {
+			continue
+		}
+		if _, err := e.store.ApplyWork(e.ctx, work.Mutation{TenantID: "t1", WorkID: w.ID, ExpectedVersion: w.Version, Status: &state, ActorType: "system", ActorID: "test", Now: e.now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		who     caller
+		visible bool
+	}{{search, false}, {op, true}} {
+		code, res := e.do(tc.who, "GET", "/api/incident-metrics?scope=page&limit=1", nil)
+		if code != 200 || (res["next"] != nil) != tc.visible {
+			t.Errorf("cursor leaked or missing for %s: %v", tc.who.user, res["next"])
+		}
+	}
+	for _, scope := range []string{"page", "all"} {
+		for _, tc := range []struct {
+			who     caller
+			subject string
+			count   float64
+		}{
+			{search, "", 0}, {op, "service://prod/checkout", 0}, {op, "service://prod/search", 1},
+		} {
+			code, res := e.do(tc.who, "GET", "/api/incident-metrics?scope="+scope+"&subject="+tc.subject, nil)
+			report, _ := res["report"].(map[string]any)
+			if code != 200 || report["incidents"] != tc.count {
+				t.Errorf("%s %s %s: status=%d incidents=%v want %v", scope, tc.who.user, tc.subject, code, report["incidents"], tc.count)
+			}
+		}
+	}
+}
+
+func TestExplicitImprovementItems(t *testing.T) {
+	e := newSecEnv(t)
+	op := caller{user: "oncall", roles: "operator"}
+	code, res := e.do(op, "POST", "/api/works", map[string]any{"kind": "incident", "goal": map[string]any{"intent": "restore", "subject_refs": []string{"service://prod/search"}}}, "Idempotency-Key", "new")
+	if code != 201 {
+		t.Fatal(code, res)
+	}
+	path := "/api/works/" + res["id"].(string)
+	if code, v := e.do(op, "POST", path+"/commands", map[string]any{"type": "cancel"}, "If-Match", "1", "Idempotency-Key", "cancel"); code != 200 {
+		t.Fatal(code, v)
+	}
+	for _, title := range []string{"Review capacity", "REVIEW CAPACITY"} {
+		code, v := e.do(op, "POST", path+"/improvements", map[string]any{"items": []any{map[string]any{"title": title}}})
+		if code != 201 || v["items"].([]any)[0].(map[string]any)["title"] != "Review capacity" {
+			t.Fatal(code, v)
 		}
 	}
 }

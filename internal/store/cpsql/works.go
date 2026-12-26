@@ -85,7 +85,7 @@ func (s *Store) createOnce(ctx context.Context, tx *sql.Tx, n work.NewWork) (wor
 	w, err := scanWork(scanAppend(row, &existingHash))
 	switch {
 	case err == nil:
-		if existingHash != reqHash {
+		if existingHash != reqHash && !n.MatchesImprovementRetry(w, existingHash) {
 			return work.Work{}, false, work.ErrIdempotencyConflict
 		}
 		return w, false, nil
@@ -174,8 +174,16 @@ func (s *Store) goalSubjectRows(column string) string {
 
 // GoalSubjectRefs includes past generations for reads that span the Work's history.
 func (s *Store) GoalSubjectRefs(ctx context.Context, tenantID, workID string) ([]string, error) {
+	return s.GoalSubjectRefsFor(ctx, tenantID, []string{workID})
+}
+
+// GoalSubjectRefsFor covers one bounded incident graph and its follow-ups.
+func (s *Store) GoalSubjectRefsFor(ctx context.Context, tenantID string, ids []string) ([]string, error) {
+	if len(ids) == 0 || len(ids) > 256 {
+		return nil, work.ErrLimit
+	}
 	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT DISTINCT refs.value FROM work_goals g CROSS JOIN `+s.goalSubjectRows("g.goal")+
-		` WHERE g.tenant_id=? AND g.work_id=?`), tenantID, workID)
+		` WHERE g.tenant_id=? AND g.work_id IN (`+placeholders(len(ids))+`)`), append([]any{tenantID}, anys(ids)...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -222,6 +230,10 @@ func (s *Store) ListWorks(ctx context.Context, f work.Filter) ([]work.Work, erro
 	if f.Subject != "" {
 		where = append(where, `id IN (SELECT work_id FROM work_subject_links WHERE tenant_id=? AND subject_kind='subject' AND subject_id=?)`)
 		args = append(args, f.TenantID, f.Subject)
+		if f.CurrentSubjectOnly {
+			where = append(where, "EXISTS (SELECT 1 FROM "+s.goalSubjectRows("agent_works.goal")+" WHERE refs.value=?)")
+			args = append(args, f.Subject)
+		}
 	}
 	if len(f.SubjectPatterns) != 0 {
 		// Filter the goal in this row. Subject links also include past generations.

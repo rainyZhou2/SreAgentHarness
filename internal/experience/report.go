@@ -89,6 +89,7 @@ type OverturnedConclusion struct {
 }
 
 type Report struct {
+	Next            *Cursor                `json:"-"`
 	RCACoverage     Metric                 `json:"rca_coverage"`
 	ReviewCoverage  Metric                 `json:"rca_review_coverage"`
 	Inconclusive    Metric                 `json:"rca_inconclusive_rate"`

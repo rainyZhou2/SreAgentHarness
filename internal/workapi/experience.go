@@ -32,13 +32,7 @@ func (a *API) incidentSample(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	root, err := a.Store.GetWork(ctx, p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	src := experience.Source{Ledger: a.Store, Observations: a.IncidentObservations}
-	d, err := src.Read(ctx, root, a.Clock.Now(), r.Method == http.MethodGet)
+	root, d, err := a.Store.IncidentDetail(ctx, p.Tenant, r.PathValue("id"), a.Clock.Now(), r.Method == http.MethodGet)
 	if err != nil {
 		a.fail(w, r, err)
 		return
@@ -48,6 +42,10 @@ func (a *API) incidentSample(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
+		if err := d.LoadObservations(ctx, p.Tenant, a.IncidentObservations); err != nil {
+			a.fail(w, r, err)
+			return
+		}
 		for _, obs := range d.Observations {
 			if !p.AllowsResource(obs.Service) {
 				a.outOfScope(w, r, p, "incident.experience", "work", root.ID, "observation scope")
@@ -98,16 +96,20 @@ func (a *API) incidentMetrics(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	q := r.URL.Query()
-	f := work.Filter{RootOnly: true, TenantID: p.Tenant, Kind: work.KindIncident, Status: []work.Status{work.StatusSucceeded, work.StatusFailed}, Subject: q.Get("subject"), Limit: queryInt(r, "limit", 20, 50), BeforeID: q.Get("before_id")}
+	now := a.Clock.Now()
+	filter := experience.Query{Tenant: p.Tenant, Kind: work.KindIncident, Subject: q.Get("subject"), Through: now, Visible: func(s experience.Sample) bool { return visibleSample(p, s) }}
+	if p.Scope != nil {
+		filter.Resources = p.Scope.Resources
+	}
 	if kind := q.Get("kind"); kind != "" {
-		f.Kind = work.Kind(kind)
-		if f.Kind != work.KindIncident && f.Kind != work.KindAIInfra {
+		filter.Kind = work.Kind(kind)
+		if filter.Kind != work.KindIncident && filter.Kind != work.KindAIInfra {
 			a.fail(w, r, work.ErrInvalid)
 			return
 		}
 	}
-	if f.Subject != "" && !p.AllowsResource(f.Subject) {
-		a.outOfScope(w, r, p, "incident.metrics", "subject", f.Subject, "resource scope")
+	if filter.Subject != "" && !p.AllowsResource(filter.Subject) {
+		a.outOfScope(w, r, p, "incident.metrics", "subject", filter.Subject, "resource scope")
 		return
 	}
 	scope := q.Get("scope")
@@ -126,55 +128,33 @@ func (a *API) incidentMetrics(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		now := a.Clock.Now()
-		report, err := a.Store.IncidentReport(ctx, experience.Query{Tenant: p.Tenant, Kind: f.Kind, Subject: f.Subject, From: from, Through: now, Visible: func(s experience.Sample) bool { return visibleSample(p, s) }})
-		if err != nil {
-			a.fail(w, r, err)
-			return
+		filter.From = from
+	} else if scope == "page" && !q.Has("from") {
+		filter.Limit = queryInt(r, "limit", 20, 50)
+		id := q.Get("before_id")
+		if q.Get("before_updated") != "" || id != "" {
+			if !cpkit.ValidID(id) || q.Get("before_updated") == "" {
+				a.fail(w, r, work.ErrInvalid)
+				return
+			}
+			updated, ok := queryTime(w, r, "before_updated", time.Time{})
+			if !ok {
+				return
+			}
+			filter.Before = &experience.Cursor{ID: id, Updated: updated}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"scope": "all", "report": report, "as_of": now})
-		return
-	}
-	if scope != "page" || q.Has("from") {
+	} else {
 		a.fail(w, r, work.ErrInvalid)
 		return
 	}
-	if q.Get("before_updated") != "" || f.BeforeID != "" {
-		if !cpkit.ValidID(f.BeforeID) || q.Get("before_updated") == "" {
-			a.fail(w, r, work.ErrInvalid)
-			return
-		}
-		t, ok := queryTime(w, r, "before_updated", time.Time{})
-		if !ok {
-			return
-		}
-		f.BeforeUpdated = &t
-	}
-	roots, err := a.Store.ListWorks(ctx, f)
+	report, err := a.Store.IncidentReport(ctx, filter)
 	if err != nil {
 		a.fail(w, r, err)
 		return
 	}
-	src := experience.Source{Ledger: a.Store}
-	now := a.Clock.Now()
-	var samples []experience.Sample
-	for _, root := range roots {
-		if root.ParentID != "" {
-			continue
-		}
-		d, err := src.Read(ctx, root, now, false)
-		if err != nil {
-			a.fail(w, r, err)
-			return
-		}
-		if visibleSample(p, d.Sample) {
-			samples = append(samples, d.Sample)
-		}
-	}
-	resp := map[string]any{"report": experience.Summarize(samples), "as_of": now, "scope": "page"}
-	if len(roots) == f.Limit {
-		last := roots[len(roots)-1]
-		resp["next"] = map[string]any{"before_updated": last.UpdatedAt, "before_id": last.ID}
+	resp := map[string]any{"report": report, "as_of": now, "scope": scope}
+	if report.Next != nil {
+		resp["next"] = report.Next
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

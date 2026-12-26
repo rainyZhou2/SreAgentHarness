@@ -151,6 +151,15 @@ func TestImprovementContractAndAtomicBatch(t *testing.T) {
 	if _, err := h.svc.CreateImprovements(h.ctx, src, "alice", []Improvement{first}); err != nil {
 		t.Fatal(err)
 	}
+	first.Title = "  FIRST  "
+	if replay, err := h.svc.CreateImprovements(h.ctx, src, "alice", []Improvement{first}); err != nil || len(replay) != 1 || replay[0].Title != "first" {
+		t.Errorf("title case retry must preserve original receipt: %v", err)
+	}
+	changed := src
+	changed.Goal.SubjectRefs = []string{"deployment://other/checkout"}
+	if _, err := h.svc.CreateImprovements(h.ctx, changed, "alice", []Improvement{{Title: "out-of-scope"}}); !errors.Is(err, work.ErrInvalid) {
+		t.Errorf("unbound source scope: %v", err)
+	}
 	first.Owner = "other"
 	if _, err := h.svc.CreateImprovements(h.ctx, src, "alice", []Improvement{{Title: "second"}, first}); !errors.Is(err, work.ErrIdempotencyConflict) {
 		t.Fatal(err)
@@ -174,6 +183,20 @@ func TestImprovementDeadlineAndReopen(t *testing.T) {
 	w := got[0]
 	if _, err := h.command(w.ID, work.CmdReplan, CommandPayload{Goal: &work.GoalSpec{Intent: "bypass"}}); err == nil {
 		t.Fatal("removed acceptance")
+	}
+	amended, err := w.Reassign(&work.Assignment{Generation: w.Generation, Owner: "bob", Due: due}, h.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := w.Generation + 1
+	m := work.Mutation{Goal: &amended, Generation: &gen, Command: &work.CommandRecord{Type: work.CmdReassign}}
+	if err := w.CheckImprovementMutation(m, h.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	amended.Labels["risk"] = "R0"
+	amended.Success = nil
+	if err := w.CheckImprovementMutation(m, h.clock.Now()); !errors.Is(err, work.ErrInvalid) {
+		t.Error("assignment changed acceptance", err)
 	}
 	h.clock.Add(time.Hour)
 	r := Reconciler{Store: h.store, Clock: h.clock.Now}

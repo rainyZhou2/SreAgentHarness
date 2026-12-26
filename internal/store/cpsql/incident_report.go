@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"go-sre-harness/internal/evidenceplan"
 	"go-sre-harness/internal/experience"
@@ -22,6 +23,24 @@ func (s *Store) reader() queryReader {
 		return s.snapshot
 	}
 	return s.db
+}
+
+func (s *Store) IncidentDetail(ctx context.Context, tenant, id string, at time.Time, details bool) (work.Work, experience.Detail, error) {
+	var root work.Work
+	var result experience.Detail
+	err := s.withSnapshot(ctx, func(snapshot *Store) error {
+		var err error
+		root, err = snapshot.GetWork(ctx, tenant, id)
+		if err != nil {
+			return err
+		}
+		result, err = (experience.Source{Ledger: snapshot}).Read(ctx, root, at, details)
+		return err
+	})
+	if err != nil {
+		return work.Work{}, experience.Detail{}, err
+	}
+	return root, result, nil
 }
 
 func (s *Store) IncidentReport(ctx context.Context, q experience.Query) (experience.Report, error) {

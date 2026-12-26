@@ -11,6 +11,9 @@ import (
 // CreateImprovements serializes a bounded batch on its source. A conflicting
 // receipt rolls back all new Works, including their goals and initial events.
 func (s *Store) CreateImprovements(ctx context.Context, src work.Work, batch []work.NewWork) ([]work.Work, error) {
+	if len(batch) == 0 || len(batch) > work.MaxImprovements {
+		return nil, work.ErrInvalid
+	}
 	for i := range batch {
 		n := &batch[i]
 		if n.TenantID != src.TenantID || n.Goal.Labels["source_work"] != src.ID {
@@ -30,6 +33,10 @@ func (s *Store) CreateImprovements(ctx context.Context, src work.Work, batch []w
 			return work.ErrVersionConflict
 		}
 		for i, n := range batch {
+			if err := n.Goal.ValidateImprovementSource(live); err != nil {
+				return err
+			}
+			n.Now = s.now()
 			w, _, err := s.createOnce(ctx, tx, n)
 			if err != nil {
 				return err

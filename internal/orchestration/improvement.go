@@ -35,7 +35,7 @@ type Improvement struct {
 }
 
 // MaxImprovements bounds the Works one postmortem may open.
-const MaxImprovements = 20
+const MaxImprovements = work.MaxImprovements
 
 func priorityOf(p string) int {
 	switch strings.ToLower(p) {
@@ -62,12 +62,13 @@ func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID
 	seen := map[string]bool{}
 	for _, it := range items {
 		title := strings.TrimSpace(it.Title)
+		titleKey := work.ImprovementTitleKey(title)
 		it.Owner = strings.TrimSpace(it.Owner)
 		it.Priority = strings.ToLower(strings.TrimSpace(it.Priority))
-		if title == "" || len(title) > work.MaxTitle || seen[strings.ToLower(title)] {
+		if title == "" || len(title) > work.MaxTitle || seen[titleKey] {
 			return nil, fmt.Errorf("%w: improvements require unique bounded titles", work.ErrInvalid)
 		}
-		seen[strings.ToLower(title)] = true
+		seen[titleKey] = true
 		kind, tpl := it.Kind, it.Template
 		if kind == "" {
 			kind = work.KindRequest
@@ -76,7 +77,7 @@ func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID
 			tpl = work.TemplateFollowUp
 		}
 		labels := map[string]string{"source_work": src.ID, "improvement": "true", "priority": firstNonEmpty(strings.ToLower(it.Priority), "medium")}
-		key := "improvement:" + src.ID + ":" + cpkit.HashBytes([]byte(strings.ToLower(title)))[7:23]
+		key := "improvement:" + src.ID + ":" + cpkit.HashBytes([]byte(titleKey))[7:23]
 		if src.Generation > 1 {
 			labels["source_generation"] = strconv.Itoa(src.Generation)
 			key += ":g" + labels["source_generation"]
@@ -90,7 +91,7 @@ func (s *Service) CreateImprovements(ctx context.Context, src work.Work, actorID
 		if env := src.Goal.Labels["environment"]; env != "" {
 			labels["environment"] = env
 		}
-		goal := work.GoalSpec{Intent: cpkit.Truncate("improve: "+title, work.MaxIntent), Description: cpkit.Truncate(it.Why, work.MaxDescription),
+		goal := work.GoalSpec{Intent: work.ImprovementIntent(title), Description: cpkit.Truncate(it.Why, work.MaxDescription),
 			SubjectRefs: src.Goal.SubjectRefs, Success: it.Success, Deadline: it.Due, Labels: labels,
 			Constraints: work.Constraints{ProductionWrites: work.WritesApprovalRequired, DataClass: src.Goal.Constraints.DataClass}}
 		if err := goal.Normalize(); err != nil {

@@ -19,6 +19,7 @@ import (
 )
 
 type Ledger interface {
+	GoalSubjectRefsFor(context.Context, string, []string) ([]string, error)
 	PostmortemsFor(context.Context, string, string) ([]work.Work, error)
 	IncidentDuty(context.Context, string, string) (*duty.State, error)
 	workeval.Ledger
@@ -99,12 +100,13 @@ type Assessment struct {
 	Reviewer    string `json:"-"`
 }
 type Source struct {
-	Ledger       Ledger
-	Observations func(context.Context, string, string) ([]Observation, bool, error)
+	Ledger Ledger
 }
+
 type Detail struct {
-	at   time.Time
-	used map[string]bool
+	runIDs []string
+	at     time.Time
+	used   map[string]bool
 	Sample
 	references          *evidence.ReferenceResolver
 	Effects             []Effect      `json:"effects,omitempty"`
@@ -254,11 +256,29 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 		return d, err
 	}
 	d.Postmortem, d.Remediation = &pm, &remediation
+	ids := make([]string, 0, len(parts)+len(related))
+	for _, part := range parts {
+		if part.Generation > 1 {
+			ids = append(ids, part.ID)
+		}
+	}
 	for _, item := range related {
+		if item.Generation > 1 {
+			ids = append(ids, item.ID)
+		}
 		if item.TenantID != w.TenantID || item.Goal.Labels["source_work"] != w.ID {
 			return d, work.ErrInvalid
 		}
 		d.Scope = append(d.Scope, item.Goal.SubjectRefs...)
+	}
+	// Run links and action costs include prior generations. Authorize their
+	// historical subjects without changing the diagnosis fingerprint.
+	if len(ids) > 0 {
+		historical, err := src.Ledger.GoalSubjectRefsFor(ctx, w.TenantID, ids)
+		if err != nil {
+			return d, err
+		}
+		d.Scope = append(d.Scope, historical...)
 	}
 	slices.Sort(d.Scope)
 	d.Scope = slices.Compact(d.Scope)
@@ -278,14 +298,24 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 		attr := d.buildAttribution(w, meta)
 		d.Attribution = &attr
 	}
-	for j, id := range runIDs {
-		if src.Observations == nil || j >= 16 || len(d.Observations) >= 64 {
+	d.runIDs = runIDs
+	d.ObservationsPartial = len(runIDs) > 0
+	return d, nil
+}
+
+// LoadObservations reads run artifacts only after the ledger snapshot has closed
+// and the caller has been authorized for every resource in the history.
+func (d *Detail) LoadObservations(ctx context.Context, tenant string, read func(context.Context, string, string) ([]Observation, bool, error)) error {
+	d.ObservationsPartial = false
+	d.Observations = nil
+	for j, id := range d.runIDs {
+		if read == nil || j >= 16 || len(d.Observations) >= 64 {
 			d.ObservationsPartial = true
 			break
 		}
-		obs, partial, err := src.Observations(ctx, w.TenantID, id)
+		obs, partial, err := read(ctx, tenant, id)
 		if err != nil {
-			return d, err
+			return err
 		}
 		d.ObservationsPartial = d.ObservationsPartial || partial
 		if len(obs) > 64-len(d.Observations) {
@@ -294,7 +324,7 @@ func (src Source) Read(ctx context.Context, w work.Work, at time.Time, details b
 		}
 		d.Observations = append(d.Observations, obs...)
 	}
-	return d, nil
+	return nil
 }
 
 func compareAction(a, b Change) int {

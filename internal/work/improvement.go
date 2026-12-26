@@ -3,12 +3,48 @@ package work
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/outcome"
 )
+
+const MaxImprovements = 20
+
+// Keep the historical title normalization used by persisted idempotency keys.
+func ImprovementTitleKey(title string) string {
+	return strings.ToLower(strings.TrimSpace(title))
+}
+
+func ImprovementIntent(title string) string {
+	return cpkit.Truncate("improve: "+title, MaxIntent)
+}
+
+// Match the original casing before hashing, including receipts written by older versions.
+func (n NewWork) MatchesImprovementRetry(previous Work, receipt string) bool {
+	if !previous.IsImprovement() || ImprovementTitleKey(previous.Title) != ImprovementTitleKey(n.Title) || n.Goal.Intent != ImprovementIntent(n.Title) {
+		return false
+	}
+	n.Title = previous.Title
+	n.Goal.Intent = ImprovementIntent(previous.Title)
+	return n.RequestHash() == receipt
+}
+
+func (g GoalSpec) ValidateImprovementSource(src Work) error {
+	gen := g.Labels["source_generation"]
+	if gen == "" {
+		gen = "1"
+	}
+	if g.Labels["source_work"] != src.ID || gen != strconv.Itoa(src.Generation) ||
+		!slices.Equal(g.SubjectRefs, src.Goal.SubjectRefs) || g.Constraints.DataClass != src.Goal.Constraints.DataClass ||
+		g.Constraints.ProductionWrites != WritesApprovalRequired {
+		return invalidf("improvement differs from source scope or generation")
+	}
+	return g.ValidateImprovement()
+}
 
 type Assignment struct {
 	Generation int           `json:"generation"`
@@ -140,20 +176,28 @@ func (w Work) CheckImprovementMutation(m Mutation, now time.Time) error {
 	if m.Status != nil && *m.Status == StatusSucceeded && w.NeedsAssignment(now) {
 		return invalidf("improvement requires assignment")
 	}
-	if m.Goal == nil {
+	assigning := m.Command != nil && (m.Command.Type == CmdReassign || m.Command.Type == CmdReopen)
+	if !assigning && m.Goal == nil {
 		return nil
 	}
-	if m.Command == nil || (m.Command.Type != CmdReassign && m.Command.Type != CmdReopen) {
-		return invalidf("improvement goal requires assignment")
+	if !assigning || (m.Command.Type == CmdReopen) != w.Status.Terminal() || m.Generation == nil || *m.Generation != w.Generation+1 || m.Goal == nil || m.Goal.Deadline == nil {
+		return invalidf("improvement goal requires assignment to the next generation")
 	}
-	if err := m.Goal.ValidateImprovement(); err != nil {
+	a := Assignment{Generation: w.Generation, Owner: m.Goal.Labels["owner"], Due: *m.Goal.Deadline}
+	if !w.MachineSuccess() {
+		a.Success = m.Goal.Success
+	}
+	expected, err := w.Reassign(&a, now)
+	if err != nil {
 		return err
 	}
-	if (w.ImprovementOverdue(now) || w.Status.Terminal()) && strings.EqualFold(strings.TrimSpace(w.Goal.Labels["owner"]), m.Goal.Labels["owner"]) {
-		return invalidf("assignment must change the owner")
+	want, err := cpkit.Hash(expected)
+	if err != nil {
+		return invalidf("invalid assignment")
 	}
-	if m.Goal.Deadline == nil || !m.Goal.Deadline.After(now) {
-		return invalidf("assignment requires a future deadline")
+	actual, err := cpkit.Hash(*m.Goal)
+	if err != nil || actual != want {
+		return invalidf("assignment changed protected improvement fields")
 	}
 	return nil
 }

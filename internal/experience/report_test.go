@@ -244,3 +244,7 @@ func TestIndependentReviewRejectsCopiedAndExpiredEvidence(t *testing.T) {
 func (recoveryHistory) PostmortemsFor(context.Context, string, string) ([]work.Work, error) {
 	return nil, nil
 }
+
+func (recoveryHistory) GoalSubjectRefsFor(context.Context, string, []string) ([]string, error) {
+	return nil, nil
+}

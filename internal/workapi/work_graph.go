@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/incident"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/projection/workview"
@@ -208,50 +209,46 @@ func (a *API) workView(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) createImprovements(w http.ResponseWriter, r *http.Request) {
-	p, ok := principal(w, r)
-	if !ok {
-		return
-	}
-	src, err := a.Store.GetWork(r.Context(), p.Tenant, r.PathValue("id"))
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	for _, ref := range src.Goal.SubjectRefs {
-		if !p.AllowsResource(ref) {
-			a.outOfScope(w, r, p, "work.improvements", "work", src.ID, "the Work is outside the caller's scope")
-			return
-		}
-	}
-	var req struct {
-		// Items overrides the follow-ups derived from the postmortem report.
-		Items []orchestration.Improvement `json:"items,omitempty"`
-	}
+	// Omission asks for report-derived follow-ups. An explicit null or
+	// empty list must not create tasks the operator did not select.
+	var items []orchestration.Improvement
+	req := &struct {
+		Items *[]orchestration.Improvement `json:"items"`
+	}{Items: &items}
 	if !decode(w, r, &req) {
 		return
 	}
-	if len(req.Items) == 0 {
-		if a.Postmortems == nil {
-			writeErr(w, http.StatusServiceUnavailable, "disabled", "postmortem reports are not configured; pass items")
+	if req == nil || req.Items == nil || items != nil && len(items) == 0 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "items must be a non-empty array when supplied")
+		return
+	}
+	var p auth.Principal
+	var src work.Work
+	if items == nil {
+		actor, source, rep, ok := a.postmortemFor(w, r, "work.improvements")
+		if !ok {
 			return
 		}
-		rep, err := a.Postmortems.Build(r.Context(), p.Tenant, src.ID)
-		if err != nil {
-			a.fail(w, r, err)
-			return
-		}
-		if !a.checkHistory(w, r, p, src.ID) {
-			return
-		}
+		p, src = actor, source
 		for _, f := range rep.FollowUps {
-			req.Items = append(req.Items, orchestration.Improvement{Title: f.Title, Why: f.Why, Priority: f.Priority})
+			items = append(items, orchestration.Improvement{Title: f.Title, Why: f.Why, Priority: f.Priority})
 		}
-		if len(req.Items) == 0 {
+		if len(items) == 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "note": "the report derived no follow-ups"})
 			return
 		}
+	} else {
+		var ok bool
+		p, ok = principal(w, r)
+		if !ok {
+			return
+		}
+		src, ok = a.readWork(w, r, p)
+		if !ok {
+			return
+		}
 	}
-	works, err := a.Service.CreateImprovements(r.Context(), src, p.Subject, req.Items)
+	works, err := a.Service.CreateImprovements(r.Context(), src, p.Subject, items)
 	if err != nil {
 		a.fail(w, r, err)
 		return
