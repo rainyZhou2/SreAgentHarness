@@ -13,6 +13,12 @@
     "artifactClaim"
   ],
   "properties": {
+    "jetstreamReplicas": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 5,
+      "description": "Require this replica count on run, work and event streams. Omit to preserve existing replication and use the server default on creation."
+    },
     "image": {
       "type": "object",
       "additionalProperties": false,

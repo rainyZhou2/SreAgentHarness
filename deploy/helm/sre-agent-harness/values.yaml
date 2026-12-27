@@ -8,6 +8,7 @@ replicas:
   api: 2
   worker: 3
   scheduler: 2
+jetstreamReplicas: null
 runtimeSecret: harness-runtime
 migrationSecret: harness-migration
 artifactClaim: harness-artifacts

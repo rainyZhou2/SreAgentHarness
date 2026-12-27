@@ -11,7 +11,11 @@ for name, count in {"kind: Deployment":3, "kind: PodDisruptionBudget":3, "kind: 
                     "name: HARNESS_ACTIONS_ENABLED, value: \"false\"":3}.items():
     if data.count(name) != count:
         sys.exit("unexpected chart contract: " + name)'
-for setting in replicas.api=0 image.digest=invalid runtimeSecret=harness-migration; do
+helm template check "$chart" --set jetstreamReplicas=3 | python3 -c '
+import sys
+if sys.stdin.read().count("name: HARNESS_JETSTREAM_REPLICAS, value: \"3\"") != 3:
+    sys.exit("expected JetStream replication on every runtime role")'
+for setting in jetstreamReplicas=0 jetstreamReplicas=6 replicas.api=0 image.digest=invalid runtimeSecret=harness-migration; do
   if helm template check "$chart" --set "$setting" >/dev/null 2>&1; then
     echo "Unexpectedly accepted $setting" >&2
     exit 1

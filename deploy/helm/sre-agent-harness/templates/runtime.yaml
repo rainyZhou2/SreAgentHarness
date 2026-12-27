@@ -59,6 +59,9 @@ spec:
             - name: HARNESS_NATS_URL
               valueFrom:
                 secretKeyRef: {name: {{ $.Values.runtimeSecret | quote }}, key: nats-url}
+            {{- with $.Values.jetstreamReplicas }}
+            - {name: HARNESS_JETSTREAM_REPLICAS, value: {{ . | quote }}}
+            {{- end }}
             - {name: HARNESS_AUTO_MIGRATE, value: "false"}
             - {name: HARNESS_ACTIONS_ENABLED, value: "false"}
             - {name: HARNESS_REQUIRE_DISTINCT_APPROVER, value: "true"}
