@@ -11,6 +11,7 @@ import { formatRelativeTime } from "../../lib/format";
 import type { SessionSummary } from "../../bridge/types";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
+import { usePendingMemoryCount } from "../memory/useLearnedMemories";
 import { SessionMenu, type SessionMutation } from "./SessionMenu";
 import "./SessionSidebar.css";
 
@@ -46,7 +47,7 @@ export function SessionSidebar() {
   const deferredSearch = useDeferredValue(search);
   const sessionsQuery = useSessionsQuery(scope, true, { status, q: deferredSearch });
   const approvals = useApprovalsQuery(scope, true);
-  const works = useWorksQuery(scope, true, "active");
+  const works = useWorksQuery(scope, !offline, "active");
 
   const sessions = sessionsQuery.data?.sessions ?? [];
   const error = sessionsQuery.error ? toDesktopError(sessionsQuery.error) : null;
@@ -57,11 +58,12 @@ export function SessionSidebar() {
   const roles = whoami?.roles?.join(", ") ?? "";
   const approvalsCount = approvals.data?.approvals.length ?? 0;
   const worksCount = works.data?.items.length ?? 0;
+  const memoryCount = usePendingMemoryCount();
   const destinations = [
     { icon: "pulse", title: t("works.title"), open: openWorks, active: worksOpen, count: worksCount },
     { icon: "check-circle", title: t("approvals.title"), open: openApprovals, active: approvalsOpen, count: approvalsCount },
     { icon: "sparkles", title: t("sidebar.skillsTools"), open: openTools, active: toolsOpen, count: 0 },
-    { icon: "book", title: t("sidebar.memory"), open: openMemory, active: memoryOpen, count: 0 },
+    { icon: "book", title: t("sidebar.memory"), open: openMemory, active: memoryOpen, count: memoryCount },
   ] as const;
 
   const groups = useMemo(() => {
@@ -290,6 +292,11 @@ export function SessionSidebar() {
           </div>
         ) : null}
 
+        {sessionsQuery.data?.trimmed && !collapsed && (
+          <button type="button" className="btn btn-sm" onClick={() => void sessionsQuery.latest()}>
+            {locale === "zh" ? "返回最新对话" : "Back to latest"}
+          </button>
+        )}
         {sessionsQuery.data?.skipped ? (
           <p className="session-sidebar__note">{t("sidebar.partial")}</p>
         ) : null}
@@ -319,6 +326,12 @@ export function SessionSidebar() {
               <ul className="session-list">{group.sessions.map(renderSession)}</ul>
             </section>
           ))
+        )}
+        {sessionsQuery.hasNextPage && !collapsed && (
+          <button type="button" className="btn btn-sm" disabled={sessionsQuery.isFetching}
+            onClick={() => void sessionsQuery.fetchNextPage()}>
+            {t("sidebar.more")}
+          </button>
         )}
       </nav>
 

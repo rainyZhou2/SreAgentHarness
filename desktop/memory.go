@@ -39,74 +39,47 @@ func (a *App) DeleteMyMemory(key string) error {
 	return c.Do(a.ctx, http.MethodDelete, "/api/me/memories/"+url.PathEscape(strings.TrimSpace(key)), nil, nil)
 }
 
-// ---- learned (long-term) memory: review what the agent proposes ----
-
-func memoryList(a *App, status string) ([]map[string]any, error) {
-	out, err := a.get("/api/memories?limit=200&status=" + url.QueryEscape(status))
-	if err != nil {
-		return nil, err
-	}
-	var res []map[string]any
-	raw, _ := out["memories"].([]any)
-	for _, r := range raw {
-		if m, ok := r.(map[string]any); ok && m["scope"] != "user" {
-			res = append(res, m)
-		}
-	}
-	return res, nil
+type LearnedMemoryPage struct {
+	Memories   []map[string]any `json:"memories"`
+	NextCursor string           `json:"next_cursor,omitempty"`
+	AtLimit    bool             `json:"at_limit,omitempty"`
 }
 
-// LearnedMemories returns the long-term memories the agent proposed and
-// that await review (each with the ACTIVE memory it would replace, so the
-// reviewer sees what changes), and the active ones in use. Only ACTIVE
-// memories reach later runs.
-func (a *App) LearnedMemories() (map[string]any, error) {
-	var pending []map[string]any
-	for _, st := range []string{"CANDIDATE", "VALIDATING"} {
-		l, err := memoryList(a, st)
-		if err != nil {
-			return nil, err
-		}
-		pending = append(pending, l...)
+func (a *App) LearnedMemoriesPage(status, query, cursor string) (LearnedMemoryPage, error) {
+	var page LearnedMemoryPage
+	switch status {
+	case "CANDIDATE", "VERIFIED", "APPROVED", "STALE":
+	default:
+		return page, errors.New("invalid learned memory status")
 	}
-	active, err := memoryList(a, "ACTIVE")
+	if len(query) > 1024 || len(cursor) > 2048 {
+		return page, errors.New("invalid memory query or cursor")
+	}
+	c, err := a.c()
 	if err != nil {
-		return nil, err
+		return page, err
 	}
-	for _, p := range pending {
-		subject, _ := p["subject"].(string)
-		if subject == "" {
-			continue
-		}
-		for _, o := range active {
-			if o["id"] != p["id"] && o["subject"] == subject && o["scope"] == p["scope"] && o["scope_id"] == p["scope_id"] {
-				p["replaces"] = o
-				break
-			}
-		}
+	params := url.Values{"limit": {"200"}, "status": {status}, "q": {query}, "cursor": {cursor}}
+	if err := c.Get(a.ctx, "/api/memories?"+params.Encode(), &page); err != nil {
+		return LearnedMemoryPage{}, err
 	}
-	if pending == nil {
-		pending = []map[string]any{}
+	if page.Memories == nil {
+		return LearnedMemoryPage{}, errors.New("invalid learned memory response")
 	}
-	if active == nil {
-		active = []map[string]any{}
-	}
-	stale, err := memoryList(a, "STALE")
-	if err != nil {
-		return nil, err
-	}
-	if stale == nil {
-		stale = []map[string]any{}
-	}
-	// Clean-up suggestions come from the memory curator; a server without it
-	// (404) simply has none.
-	suggestions := []any{}
-	if out, err := a.get("/api/memory/curation?status=PENDING&limit=100"); err == nil {
-		if l, ok := out["proposals"].([]any); ok && l != nil {
-			suggestions = l
+	// Some servers cap results without issuing cursors. Count before hiding personal memories.
+	page.AtLimit = len(page.Memories) >= 200 && page.NextCursor == ""
+	visible := page.Memories[:0]
+	for _, m := range page.Memories {
+		if m["scope"] != "user" {
+			visible = append(visible, m)
 		}
 	}
-	return map[string]any{"pending": pending, "active": active, "stale": stale, "suggestions": suggestions}, nil
+	page.Memories = visible
+	return page, nil
+}
+
+func (a *App) CurationSuggestions() (map[string]any, error) {
+	return a.get("/api/memory/curation?status=PENDING&limit=200")
 }
 
 // RunCuration asks the server to look for memories worth setting aside
@@ -121,7 +94,7 @@ func (a *App) RunCuration() (map[string]any, error) {
 	return out, c.Do(a.ctx, http.MethodPost, "/api/memory/curation/run", map[string]string{}, &out)
 }
 
-// DecideCuration applies (sets the memories aside, restorably) or dismisses
+// DecideCuration applies (sets the memories aside) or dismisses
 // a suggestion.
 func (a *App) DecideCuration(id, decision, reason string) error {
 	if id == "" || (decision != "apply" && decision != "dismiss") {
@@ -135,12 +108,23 @@ func (a *App) DecideCuration(id, decision, reason string) error {
 		map[string]string{"decision": decision, "reason": reason}, nil)
 }
 
-// ReviewMemory approves or rejects a proposal, or archives an active memory.
-// decision is "approve", "reject" or "archive"; expectedStatus is the status
-// the reviewer saw (the server refuses if it changed meanwhile).
+// ApproveMemory is version-pinned. Only the verifier can make a revision eligible.
+func (a *App) ApproveMemory(id string, expectedVersion int64) error {
+	if id == "" || expectedVersion < 1 {
+		return errors.New("invalid memory approval")
+	}
+	c, err := a.c()
+	if err != nil {
+		return err
+	}
+	return c.Do(a.ctx, http.MethodPost, "/api/memories/"+url.PathEscape(id)+"/approve",
+		map[string]int64{"expected_version": expectedVersion}, nil)
+}
+
 func (a *App) ReviewMemory(id, expectedStatus, decision, reason string) error {
-	to := map[string]string{"approve": "ACTIVE", "reject": "REJECTED", "archive": "ARCHIVED"}[decision]
-	if to == "" || id == "" || expectedStatus == "" {
+	reject := decision == "reject" && (expectedStatus == "CANDIDATE" || expectedStatus == "VERIFIED")
+	archive := decision == "archive" && (expectedStatus == "APPROVED" || expectedStatus == "STALE")
+	if id == "" || (!reject && !archive) {
 		return errors.New("invalid review request")
 	}
 	c, err := a.c()
@@ -148,17 +132,22 @@ func (a *App) ReviewMemory(id, expectedStatus, decision, reason string) error {
 		return err
 	}
 	return c.Do(a.ctx, http.MethodPost, "/api/memories/"+url.PathEscape(id)+"/transition",
-		map[string]string{"expected_status": expectedStatus, "to": to, "reason": reason}, nil)
+		map[string]string{"expected_status": expectedStatus, "to": "REVOKED", "reason": reason}, nil)
 }
 
-// ReviseMemory writes a new version of a memory's title and content (the
-// status is unchanged); used to correct a proposal before approving it.
-func (a *App) ReviseMemory(id string, expectedVersion int64, title, content, reason string) (map[string]any, error) {
+// ReviseMemory returns changed learned memories to CANDIDATE for fresh verification.
+func (a *App) ReviseMemory(id string, expectedVersion int64, title, content, reason string, evidenceRefs []string) (map[string]any, error) {
+	if id == "" || expectedVersion < 1 || strings.TrimSpace(title) == "" || strings.TrimSpace(content) == "" {
+		return nil, errors.New("invalid memory revision")
+	}
 	c, err := a.c()
 	if err != nil {
 		return nil, err
 	}
 	var out map[string]any
 	body := map[string]any{"expected_version": expectedVersion, "title": title, "content": content, "reason": reason}
+	if len(evidenceRefs) > 0 {
+		body["evidence_refs"] = evidenceRefs
+	}
 	return out, c.Do(a.ctx, http.MethodPatch, "/api/memories/"+url.PathEscape(id), body, &out)
 }
