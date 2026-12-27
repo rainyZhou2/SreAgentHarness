@@ -952,6 +952,10 @@ func (a *API) assertFact(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &f) {
 		return
 	}
+	if orchestration.ReservedReceipt(f.Predicate) {
+		a.outOfScope(w, r, p, "world.assert_fact", "subject", f.SubjectRef, "reserved verification receipt")
+		return
+	}
 	f.ID, f.TenantID = "", p.Tenant
 	if !p.AllowsResource(f.SubjectRef) {
 		a.outOfScope(w, r, p, "world.assert_fact", "subject", f.SubjectRef, "subject is outside the caller's scope")

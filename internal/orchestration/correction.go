@@ -52,7 +52,14 @@ func (s *Service) OpenCorrection(ctx context.Context, tenant, incident, claim, a
 		if !ok {
 			break
 		}
-		it.Success, err = correctionGoal(w, rec.ID, it.Title, it.Success)
+		if s.Catalog == nil {
+			return zero, fmt.Errorf("%w: missing correction catalog", work.ErrInvalid)
+		}
+		tpl, ok := s.Catalog.Get(it.Template)
+		if !ok {
+			return zero, fmt.Errorf("%w: unknown correction template", work.ErrInvalid)
+		}
+		it.Success, err = buildCorrectionGoal(w, rec.ID, it.Title, it.Success, tpl.RequireFailback)
 		if err != nil {
 			return zero, err
 		}
@@ -78,7 +85,7 @@ func boundCorrection(parent, child work.Work, proof string) bool {
 	}
 	requested := *parent.Goal.Success
 	requested.StableFor = child.Goal.Success.StableFor
-	want, err := correctionGoal(parent, proof, child.Title, &requested)
+	want, err := buildCorrectionGoal(parent, proof, child.Title, &requested, child.Template.RequireFailback)
 	return err == nil && want.Hash() == child.Goal.Success.Hash()
 }
 
@@ -119,7 +126,7 @@ func (s *Service) CorrectionProof(ctx context.Context, child work.Work, a action
 			return zero, err
 		}
 		d := a.Preflight.Preview.Diffs[0]
-		if change.Target == a.TargetRef && change.Field == d.Field && change.After == d.Before && change.Before != d.After {
+		if prior.TargetUID == a.TargetUID && change.Target == a.TargetRef && change.Field == d.Field && change.After == d.Before && change.Before != d.After {
 			return rec, nil
 		}
 	}

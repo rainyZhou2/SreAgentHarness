@@ -29,13 +29,16 @@ type MatchedTrial struct {
 // CleanCandidate checks a prospective change against a healthy baseline.
 // The trusted probe counts requests exposed to the condition being mitigated.
 func (t MatchedTrial) CleanCandidate(before, after string, exposures int) bool {
+	return t.CleanComparison(before, after) && exposures > 0 && exposures <= t.Candidate.Samples
+}
+func (t MatchedTrial) CleanComparison(before, after string) bool {
 	a, b := t.Candidate, t.Control
 	return t.Start.Before(t.End) && before != after && a.Value == after && b.Value == before &&
 		experimentLabel.MatchString(a.Unit) && experimentLabel.MatchString(b.Unit) && a.Unit != b.Unit &&
 		experimentHash.MatchString(a.Input) && a.Input == b.Input &&
 		experimentHash.MatchString(a.Digest) && experimentHash.MatchString(b.Digest) && a.Digest != b.Digest &&
 		a.Samples == b.Samples && a.Samples >= minTrialSamples && a.Samples <= maxTrialSamples &&
-		a.Failures == 0 && b.Failures == 0 && exposures > 0 && exposures <= a.Samples
+		a.Failures == 0 && b.Failures == 0
 }
 
 // Reproduction is supplied by a trusted experiment adapter. Context identifies

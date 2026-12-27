@@ -24,7 +24,7 @@ type RecheckSample struct {
 	Baseline, Replay ProbeWindow
 }
 
-func correctionGoal(src work.Work, proof, title string, requested *outcome.Spec) (*outcome.Spec, error) {
+func buildCorrectionGoal(src work.Work, proof, title string, requested *outcome.Spec, failback bool) (*outcome.Spec, error) {
 	original := src.Goal.Success
 	if original == nil || requested == nil || requested.StableFor <= 0 || requested.StableFor < original.StableFor || proof == "" {
 		return nil, fmt.Errorf("%w: stable business acceptance required", work.ErrInvalid)
@@ -48,7 +48,16 @@ func correctionGoal(src work.Work, proof, title string, requested *outcome.Spec)
 	if fresh <= 0 || src.Goal.PrimarySubject() == "" {
 		return nil, fmt.Errorf("%w: invalid correction window or subject", work.ErrInvalid)
 	}
-	goal.AllOf = append(goal.AllOf, outcome.Objective{ID: recheckID, Kind: outcome.KindState, TargetRef: src.Goal.PrimarySubject(), State: &outcome.StateExpr{Predicate: "recheck_" + id[7:], Equals: "passed"}, Freshness: cpkit.Duration(fresh)})
+	subject := src.Goal.PrimarySubject()
+	objective, prefix := recheckID, "recheck_"
+	if failback {
+		subject = src.Goal.FailbackSubject()
+		if subject == "" {
+			return nil, fmt.Errorf("%w: unambiguous failback subject required", work.ErrInvalid)
+		}
+		objective, prefix = work.FailbackObjectiveID, "failback_"
+	}
+	goal.AllOf = append(goal.AllOf, outcome.Objective{ID: objective, Kind: outcome.KindState, TargetRef: subject, State: &outcome.StateExpr{Predicate: prefix + id[7:], Equals: "passed"}, Freshness: cpkit.Duration(fresh)})
 	if err := goal.Normalize(); err != nil {
 		return nil, err
 	}
@@ -63,7 +72,7 @@ func (p ProbeWindow) valid() bool {
 // supersedes earlier passing samples even before the freshness limit.
 func RecheckFact(w work.Work, a action.Record, r RecheckSample, now time.Time) (world.Fact, error) {
 	var zero world.Fact
-	if w.Status != work.StatusVerifying || w.Goal.Success == nil || w.Goal.Labels["source_work"] == "" || w.Goal.Labels["improvement"] != "true" ||
+	if w.Template.RequireFailback || w.Status != work.StatusVerifying || w.Goal.Success == nil || w.Goal.Labels["source_work"] == "" || w.Goal.Labels["improvement"] != "true" ||
 		a.ID == "" || a.TenantID != w.TenantID || a.WorkID != w.ID || a.Generation != w.Generation || a.DryRun || a.State != action.StateVerified || a.Inspect == nil || a.Inspect.Applied == nil || !*a.Inspect.Applied || a.UpdatedAt.IsZero() {
 		return zero, fmt.Errorf("%w: verified corrective action required", work.ErrInvalid)
 	}

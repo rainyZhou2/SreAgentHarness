@@ -185,6 +185,10 @@ func (s *Store) GetAction(ctx context.Context, tenantID, id string) (action.Reco
 		tenantID, id))
 }
 
+func (s *Store) LatestWorkAction(ctx context.Context, tenantID, workID string) (action.Record, error) {
+	return scanRecord(s.db.QueryRowContext(ctx, s.q(`SELECT record,version FROM work_actions WHERE tenant_id=? AND work_id=? ORDER BY created_at DESC,id DESC LIMIT 1`), tenantID, workID))
+}
+
 // ListActions lists the actions of a Work, oldest first.
 func (s *Store) ListActions(ctx context.Context, tenantID, workID string) ([]action.Record, error) {
 	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT record, version FROM work_actions WHERE tenant_id=? AND work_id=?

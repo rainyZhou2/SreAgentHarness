@@ -8,7 +8,15 @@ import (
 	"go-sre-harness/internal/work"
 )
 
+type FailbackTrial struct {
+	Target, TargetUID, TargetVersion string
+	Diff                             action.FieldDiff
+	Impaired                         evidence.MatchedTrial
+	During, After                    evidence.RouteWindow
+}
+
 type ReviewTrial struct {
+	Failback                                       *FailbackTrial `json:"failback,omitempty"`
 	ActionID, IntentHash, TargetUID, TargetVersion string
 	Diff                                           action.FieldDiff
 	Exposures                                      int
@@ -16,20 +24,49 @@ type ReviewTrial struct {
 }
 
 func (v ReviewTrial) valid(a action.Record, at time.Time) bool {
+	return v.validFor(a, at, false)
+}
+
+func (v ReviewTrial) validFor(a action.Record, at time.Time, requireFailback bool) bool {
 	if a.Preflight == nil || a.Preflight.Preview == nil || len(a.Preflight.Preview.Diffs) != 1 {
 		return false
 	}
-	return v.ActionID == a.ID && v.IntentHash == a.IntentHash && v.TargetUID == a.TargetUID &&
+	bound := v.ActionID == a.ID && v.IntentHash == a.IntentHash && v.TargetUID == a.TargetUID &&
 		v.TargetVersion == a.TargetVersion && v.Diff == a.Preflight.Preview.Diffs[0] &&
-		!a.CreatedAt.IsZero() && !v.Trial.Start.Before(a.CreatedAt) && !v.Trial.End.After(at) && at.Sub(v.Trial.End) <= 45*time.Second &&
-		v.Trial.CleanCandidate(v.Diff.Before, v.Diff.After, v.Exposures)
+		!a.CreatedAt.IsZero() && !v.Trial.Start.Before(a.CreatedAt) && !v.Trial.End.After(at) && at.Sub(v.Trial.End) <= 45*time.Second
+	if !bound {
+		return false
+	}
+	if !requireFailback {
+		return v.Failback == nil && v.Trial.CleanCandidate(v.Diff.Before, v.Diff.After, v.Exposures)
+	}
+	p := v.Failback
+	if p == nil || v.Exposures != 0 || p.Target != a.TargetRef || p.TargetUID != v.TargetUID || p.TargetVersion != v.TargetVersion || p.Diff != v.Diff {
+		return false
+	}
+	prior, current := p.Impaired, v.Trial
+	if !prior.CleanCandidate(v.Diff.Before, v.Diff.After, p.During.Exposures) || !current.CleanComparison(v.Diff.Before, v.Diff.After) || prior.End.After(current.Start) || at.Sub(prior.Start) > 10*time.Minute {
+		return false
+	}
+	for _, unit := range []string{prior.Candidate.Unit, prior.Control.Unit} {
+		if unit == current.Candidate.Unit || unit == current.Control.Unit {
+			return false
+		}
+	}
+	return prior.Candidate.Input == current.Candidate.Input && prior.Candidate.Digest == current.Candidate.Digest && prior.Control.Digest == current.Control.Digest &&
+		prior.Candidate.Samples == current.Candidate.Samples &&
+		p.During.Protected() && p.During.Requests == prior.Candidate.Samples && p.During.Start.Equal(prior.Start) && p.During.End.Equal(prior.End) &&
+		p.After.PrimaryHealthy() && p.After.Requests == current.Candidate.Samples && p.After.Start.Equal(current.Start) && p.After.End.Equal(current.End)
 }
 func (r ModelReviewer) permits(w work.Work, a action.Record, obs ReviewEvidence) bool {
 	if !r.authorized(w, a) || !obs.valid(time.Now()) {
 		return false
 	}
 	if obs.Trial == nil {
-		return w.Kind == work.KindIncident || !r.RequireCorrectionTrial
+		return !w.Template.RequireFailback && (w.Kind == work.KindIncident || !r.RequireCorrectionTrial)
+	}
+	if w.Template.RequireFailback {
+		return obs.Trial.validFor(a, obs.ObservedAt, true)
 	}
 	return obs.Trial.valid(a, obs.ObservedAt)
 }

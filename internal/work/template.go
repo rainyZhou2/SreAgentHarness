@@ -210,6 +210,7 @@ type Template struct {
 	// RequireMachineSuccess forbids human fallback, including when the template
 	// is selected directly rather than spawned as a child.
 	RequireMachineSuccess bool `json:"require_machine_success,omitempty"`
+	RequireFailback       bool `json:"require_failback,omitempty"`
 	// RequiredObjectiveIDs requires goal.Success.AllOf to contain objectives
 	// with every listed ID so templates cannot be closed on partial surrogates.
 	RequiredObjectiveIDs []string `json:"required_objective_ids,omitempty"`
@@ -236,9 +237,42 @@ type RunbookRef struct {
 
 var stageIDRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,47}$`)
 
+const FailbackObjectiveID = "correction_failback"
+
+func (g GoalSpec) FailbackSubject() string {
+	var ref string
+	if g.Success == nil {
+		return ""
+	}
+	for _, o := range g.Success.AllOf {
+		if o.Kind != outcome.KindMetric || o.Optional || o.TargetRef == "" {
+			continue
+		}
+		if ref != "" && ref != o.TargetRef {
+			return ""
+		}
+		ref = o.TargetRef
+	}
+	if ref == "" && len(g.SubjectRefs) == 1 {
+		return g.SubjectRefs[0]
+	}
+	if slices.Contains(g.SubjectRefs, ref) {
+		return ref
+	}
+	return ""
+}
+
 // ValidateGoal enforces the pinned template's goal contract at creation and on
 // every amendment. Callers normalize the goal before this check.
 func (t Template) ValidateGoal(goal GoalSpec) error {
+	if t.RequireFailback {
+		if goal.Success == nil || goal.Success.StableFor <= 0 || len(goal.Success.AllOf) < 2 || !slices.ContainsFunc(goal.Success.AllOf, func(o outcome.Objective) bool {
+			return o.ID == FailbackObjectiveID && !o.Optional && o.Kind == outcome.KindState && o.TargetRef != "" && o.TargetRef == goal.FailbackSubject() && o.State != nil && strings.HasPrefix(o.State.Predicate, "failback_") && o.State.Equals == "passed" && o.Freshness > 0
+		}) {
+			return invalidf("failback requires a bound route objective alongside business acceptance")
+		}
+	}
+
 	if t.RepeatFrom != "" || t.RequireMachineSuccess {
 		if _, err := machineSuccess(goal.Success); err != nil {
 			return invalidf("template %s requires a machine-verifiable goal: %v", t.ID, err)
@@ -306,6 +340,16 @@ func checkForbiddenMetrics(templateID string, spec *outcome.Spec, forbidden []st
 
 // Normalize validates the template and fills defaults.
 func (t *Template) Normalize() error {
+	if t.RequireFailback {
+		if !t.RequireMachineSuccess || t.Kind != KindRequest || len(t.Stages) < 2 || t.RepeatFrom != "" {
+			return invalidf("failback requires a machine-verified request")
+		}
+		last := t.Stages[len(t.Stages)-1]
+		if last.Type != StageVerify || last.Verify == nil || last.Verify.Spec != nil || last.OnTimeout == "continue" || last.OnFailure == OnFailSkip {
+			return invalidf("failback requires mandatory final verification of the work goal")
+		}
+	}
+
 	if !stageIDRe.MatchString(t.ID) {
 		return invalidf("template id %q is invalid", t.ID)
 	}

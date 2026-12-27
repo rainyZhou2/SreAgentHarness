@@ -36,3 +36,43 @@ func TestReviewCandidateEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestFailbackReviewRequiresTwoMatchedConditions(t *testing.T) {
+	now := time.Now().UTC()
+	d := action.FieldDiff{Field: "route", Before: "standby", After: "smart"}
+	a := action.Record{Plan: action.Plan{ID: "x", CreatedAt: now.Add(-time.Minute), TargetRef: "cfg://a", IntentHash: "h", TargetUID: "u", TargetVersion: "v"}, Preflight: &action.PreflightResult{Preview: &action.ChangePreview{Diffs: []action.FieldDiff{d}}}}
+	trial := func(n string, end time.Time) evidence.MatchedTrial {
+		input := "sha256:" + strings.Repeat("a", 64)
+		return evidence.MatchedTrial{Start: end.Add(-time.Second), End: end, Candidate: evidence.TrialArm{Unit: n + "1", Value: d.After, Samples: 24, Input: input, Digest: "sha256:" + strings.Repeat("b", 64)}, Control: evidence.TrialArm{Unit: n + "2", Value: d.Before, Samples: 24, Input: input, Digest: "sha256:" + strings.Repeat("c", 64)}}
+	}
+	impaired, healthy := trial("old", now.Add(-2*time.Minute)), trial("new", now.Add(-5*time.Second))
+	v := ReviewTrial{ActionID: "x", IntentHash: "h", TargetUID: "u", TargetVersion: "v", Diff: d, Trial: healthy}
+	proof := FailbackTrial{Target: a.TargetRef, TargetUID: "u", TargetVersion: "v", Diff: d, Impaired: impaired, During: evidence.RouteWindow{Start: impaired.Start, End: impaired.End, Requests: 24, Exposures: 24, FallbackOK: 24}, After: evidence.RouteWindow{Start: healthy.Start, End: healthy.End, Requests: 24, PrimaryOK: 24}}
+	v.Failback = &proof
+	if !v.validFor(a, now, true) || v.validFor(a, now, false) {
+		t.Fatal("invalid mode binding")
+	}
+	for i := range 7 {
+		bad := proof
+		v.Failback = &bad
+		switch i {
+		case 0:
+			bad.After.PrimaryOK--
+		case 1:
+			bad.TargetUID = "other"
+		case 2:
+			bad.Impaired.Candidate.Input = ""
+		case 3:
+			bad.During.Exposures = 0
+		case 4:
+			bad.After.Start = now
+		case 5:
+			bad.Impaired.Control.Unit = healthy.Candidate.Unit
+		case 6:
+			v.Failback = nil
+		}
+		if v.validFor(a, now, true) {
+			t.Fatalf("unsafe approval %d", i)
+		}
+	}
+}

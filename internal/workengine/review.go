@@ -101,6 +101,7 @@ Distinguish contemporaneous observations from cumulative counters, earlier incid
 Explain any discrepancies, reject unresolved conflicts.
 For corrections evaluate the controlled finding, alternatives and measurable post_change_acceptance.
 A candidate_trial compares the proposed change to the present configuration under matched inputs in isolation. Exposures count affected candidate requests. Assess it separately from the original path reproduction and current live traffic. It cannot replace post-change verification.
+For a failback trial, compare the impaired trial with the new healthy trial. Verify actual route outcomes, fallback cost, and the reversal plan. Healthy traffic on standby alone cannot establish primary recovery.
 The runtime checks acceptance after dispatch, independent of the action arguments.
 Distinguish healthy diverted traffic from evidence about the original route.
 Reject unsupported or conflicting proposals.

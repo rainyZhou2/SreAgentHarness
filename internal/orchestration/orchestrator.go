@@ -1684,7 +1684,19 @@ func (d *driver) verifyStage(ctx context.Context, stage work.Stage, st stageStat
 	// Source errors become INCONCLUSIVE objectives inside the evaluation.
 	ectx, sp := obs.Tracer().Start(ctx, "outcome.evaluate", trace.WithAttributes(attribute.String("work_id", w.ID),
 		attribute.String("work.stage_id", stage.ID)))
-	ev := d.o.Evaluator.Evaluate(ectx, *spec, outcome.Input{TenantID: w.TenantID, WorkID: w.ID, Now: now,
+	evaluator := *d.o.Evaluator
+	if w.Template.RequireFailback {
+		reader, err := d.failbackReader(ectx, evaluator.States)
+		if err != nil {
+			sp.End()
+			return step{}, err
+		}
+		evaluator.States = reader
+		if prev != nil && prev.EvaluatedAt.Before(reader.action.UpdatedAt) {
+			prev = nil
+		}
+	}
+	ev := evaluator.Evaluate(ectx, *spec, outcome.Input{TenantID: w.TenantID, WorkID: w.ID, Now: now,
 		DefaultTarget: w.Goal.PrimarySubject(), Previous: prev})
 	sp.SetAttributes(attribute.String("outcome.verdict", string(ev.Verdict)))
 	sp.End()

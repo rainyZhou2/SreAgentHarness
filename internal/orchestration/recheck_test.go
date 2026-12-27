@@ -15,17 +15,17 @@ func TestCorrectionRequiresFreshExposureAfterChange(t *testing.T) {
 	ref := "service://lab/s"
 	original := &outcome.Spec{StableFor: cpkit.Duration(20 * time.Second), AllOf: []outcome.Objective{{ID: "error", Kind: outcome.KindMetric, Metric: &outcome.MetricExpr{Source: "prometheus", Query: "errors", Operator: outcome.OpLTE, Threshold: .01, Aggregate: outcome.AggAll}, Window: cpkit.Duration(time.Minute)}}}
 	src := work.Work{ID: "parent", TenantID: "t", Generation: 2, Goal: work.GoalSpec{SubjectRefs: []string{ref}, Success: original}}
-	spec, err := correctionGoal(src, "proof1", "protect", original)
+	spec, err := buildCorrectionGoal(src, "proof1", "protect", original, false)
 	if err != nil || len(spec.AllOf) != 2 || len(original.AllOf) != 1 {
 		t.Fatal(spec, err)
 	}
-	other, err := correctionGoal(src, "proof2", "protect", original)
+	other, err := buildCorrectionGoal(src, "proof2", "protect", original, false)
 	if err != nil || other.AllOf[1].State.Predicate == spec.AllOf[1].State.Predicate {
 		t.Fatal("evidence replay")
 	}
 	weakened := *original
 	weakened.AllOf = nil
-	if _, err := correctionGoal(src, "proof1", "protect", &weakened); err == nil {
+	if _, err := buildCorrectionGoal(src, "proof1", "protect", &weakened, false); err == nil {
 		t.Fatal("dropped business acceptance")
 	}
 	w := work.Work{ID: "fix", TenantID: "t", Generation: 1, Status: work.StatusVerifying, Goal: work.GoalSpec{Labels: map[string]string{"source_work": "parent", "improvement": "true"}, Success: spec}}
@@ -65,7 +65,7 @@ func TestCorrectionRequiresFreshExposureAfterChange(t *testing.T) {
 func TestBoundCorrection(t *testing.T) {
 	g := &outcome.Spec{StableFor: cpkit.Duration(60 * time.Second), AllOf: []outcome.Objective{{ID: "healthy", Kind: outcome.KindState, State: &outcome.StateExpr{Predicate: "ready", Equals: "true"}}}}
 	parent := work.Work{ID: "incident", TenantID: "t", Generation: 1, Status: work.StatusSucceeded, Kind: work.KindIncident, Goal: work.GoalSpec{Success: g, SubjectRefs: []string{"service://lab/checkout"}}}
-	goal, err := correctionGoal(parent, "proof", "title", g)
+	goal, err := buildCorrectionGoal(parent, "proof", "title", g, false)
 	if err != nil {
 		t.Fatal(err)
 	}
