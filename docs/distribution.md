@@ -38,9 +38,9 @@ Provision PostgreSQL 14+, NATS with JetStream and a shared writable PVC before i
 | Secret `harness-migration` | `database-url` for a dedicated migration login / 独立迁移账号 |
 | PVC `harness-artifacts` | Multi-node ReadWriteMany, writable by UID/GID 65532 / 多节点共享可写 |
 
-Start with `{"demo_tools":false}` in `tools.json`. The chart disables action dispatch and service account token mounting. Use read-only integrations for this initial deployment. The migration Job runs before installation and upgrades. Set `migrate=false` only when migrations are managed separately. Rotate token files and restart all roles together after credential changes.
+Start with `{}` in `tools.json`. The chart disables action dispatch and service account token mounting. Use read-only integrations for this initial deployment. The migration Job runs before installation and upgrades. Set `migrate=false` only when migrations are managed separately. Rotate token files and restart all roles together after credential changes.
 
-初始工具配置使用 `{"demo_tools":false}`。Chart 默认关闭动作派发和服务账号令牌挂载。首次部署请使用只读集成。安装与升级前自动执行迁移，仅在独立管理迁移时设 `migrate=false`。凭据轮换后协调重启各角色。
+初始工具配置使用 `{}`。Chart 默认关闭动作派发和服务账号令牌挂载。首次部署请使用只读集成。安装与升级前自动执行迁移，仅在独立管理迁移时设 `migrate=false`。凭据轮换后协调重启各角色。
 
 Use the versioned chart archive with `image.digest` taken from `container.txt`. Specify `image.repository` for a mirror or fork. For a source checkout the chart defaults to the local test version. Rendering does not contact a cluster.
 

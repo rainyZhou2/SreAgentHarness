@@ -62,7 +62,7 @@ SQL
 token_hash=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 "${k[@]}" create secret generic harness-runtime \
   --from-literal=database-url="postgres://runtime:$password@postgres/postgres?sslmode=disable" \
-  --from-literal=nats-url=nats://nats:4222 --from-literal=tools.json='{"demo_tools":false}' \
+  --from-literal=nats-url=nats://nats:4222 --from-literal=tools.json='{}' \
   --from-literal=tokens.json="[{\"sha256\":\"$token_hash\",\"tenant\":\"local\",\"subject\":\"probe\",\"roles\":[\"viewer\"]}]"
 "${k[@]}" apply -f - <<'YAML'
 apiVersion: v1

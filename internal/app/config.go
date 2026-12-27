@@ -57,7 +57,7 @@ type ModelSettings struct {
 type StrategyConfig struct {
 	// Default strategy for profiles that do not name one.
 	Default string `json:"default,omitempty"`
-	// Aliases maps legacy or alternative names to a strategy plugin instance.
+	// Aliases maps alternative names to a strategy plugin instance.
 	Aliases map[string]string `json:"aliases,omitempty"`
 }
 
@@ -373,10 +373,10 @@ func envDefaults(e Env) (File, error) {
 		DefaultTenant: e.str("HARNESS_DEFAULT_TENANT", "tenant-a"), DefaultProfile: "sre-diagnosis", DefaultProfileVersion: 7}
 	budget, _ := strconv.ParseFloat(e.str("HARNESS_MODEL_DAILY_BUDGET_USD", "0"), 64)
 	f.Models = ModelSettings{DailyBudgetUSD: budget, MaxInflightPerTenant: e.int("HARNESS_MODEL_MAX_INFLIGHT_PER_TENANT", 32)}
-	f.Strategy = StrategyConfig{Default: "llm", Aliases: map[string]string{"rule_based_demo": "llm"}}
-	if e.str("HARNESS_STRATEGY", "llm") == "rule" {
-		f.Strategy = StrategyConfig{Default: "rule_based", Aliases: map[string]string{"llm": "rule_based", "rule_based_demo": "rule_based"}}
+	if v := e.str("HARNESS_STRATEGY", "llm"); v != "llm" {
+		return File{}, fmt.Errorf("unsupported HARNESS_STRATEGY %q: configure strategy plugins in HARNESS_CONFIG", v)
 	}
+	f.Strategy = StrategyConfig{Default: "llm"}
 	p := f.Plugins
 	p["telemetry"] = one("otlp", nil)
 	p["artifact_store"] = one("fs", map[string]any{"root": e.str("HARNESS_ARTIFACT_DIR", "./data/artifacts")})
@@ -407,7 +407,7 @@ func envDefaults(e Env) (File, error) {
 		models = append(models, plugin.NewSpec("openai", map[string]any{"base_url": url, "model": model,
 			"api_key": e("HARNESS_OPENAI_API_KEY"), "disable_thinking": e.bool("HARNESS_OPENAI_DISABLE_THINKING", false)}))
 	}
-	p["model_provider"] = append(models, plugin.NewSpec("scripted", nil))
+	p["model_provider"] = models
 
 	p["profile_source"] = one("builtin", nil)
 	p["route_policy"] = one("priority", nil)
@@ -430,7 +430,7 @@ func envDefaults(e Env) (File, error) {
 
 	p["embedder"] = one("hashing", nil)
 	p["memory_retriever"] = one("hybrid", map[string]any{"top_k": e.int("HARNESS_MEMORY_TOP_K", 5)})
-	p["strategy"] = plugin.Specs{{Name: "llm"}, {Name: "rule_based"}}
+	p["strategy"] = one("llm", nil)
 	p["grader"] = one("substring", nil)
 	p["job"] = plugin.Specs{
 		plugin.NewSpec("consolidator", map[string]any{"interval": e.dur("HARNESS_CONSOLIDATE_INTERVAL", 10*time.Second).String()}),
@@ -480,9 +480,6 @@ func toolSpecs(path string) (plugin.Specs, error) {
 		return nil, err
 	}
 	var out plugin.Specs
-	if c.DemoTools == nil || *c.DemoTools {
-		out = append(out, plugin.Spec{Name: "demo"})
-	}
 	out = append(out, plugin.Spec{Name: "web"})
 	if c.Prometheus != nil {
 		out = append(out, plugin.NewSpec("prometheus", c.Prometheus))

@@ -1,5 +1,4 @@
 {
-  "demo_tools": true,
   "prometheus": {"url": "http://127.0.0.1:9090", "max_series": 20},
   "kubernetes": {"api_server": "https://127.0.0.1:6443", "token_file": "/path/to/sa-token",
                  "ca_file": "/path/to/ca.crt", "namespaces": ["staging"], "dry_run": true},

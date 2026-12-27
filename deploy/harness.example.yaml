@@ -11,7 +11,6 @@ models:
 
 strategy:
   default: llm
-  aliases: {rule_based_demo: llm}
 
 plugins:
   telemetry: [otlp]                      # OTEL_EXPORTER_OTLP_ENDPOINT enables export
@@ -62,10 +61,8 @@ plugins:
     - name: openai
       enabled: false
       config: {base_url: "http://vllm:8000/v1", model: "qwen3-32b"}
-    - scripted                           # deterministic fallback
 
   tools:
-    - {name: demo, enabled: false}
     - {name: web, config: {max_bytes: 524288, timeout: 15s}}
     - name: prometheus
       config: {url: "http://prometheus:9090", max_series: 50}
@@ -84,7 +81,7 @@ plugins:
   # embedder: {name: http, config: {base_url: "https://api.openai.com/v1", model: text-embedding-3-small,
   #   api_key_env: OPENAI_API_KEY, dimensions: 512, timeout: 10s}}
   memory_retriever: {name: hybrid, config: {top_k: 5}}
-  strategy: [llm, rule_based]
+  strategy: [llm]
   grader: substring
   # Isolated per-run execution behind harness.sandbox.exec (optional):
   # a fresh container per call, no network, no credentials, run workspace

@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 
-	"go-sre-harness/internal/cognitive"
 	gw "go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/gateway/anthropic"
 	"go-sre-harness/internal/gateway/gemini"
@@ -62,18 +61,6 @@ type OpenAIConfig struct {
 }
 
 func init() {
-	plugin.Register(plugin.ModelProvider, plugin.StaticDefinition("scripted", "v1.0.0", "deterministic rule-based model; keeps the harness runnable without keys",
-		plugin.StrictConfig[Common](),
-		func(_ context.Context, _ *plugin.Host, c plugin.Config) (plugin.ModelBackend, error) {
-			var cfg Common
-			if err := c.Decode(&cfg); err != nil {
-				return plugin.ModelBackend{}, err
-			}
-			return cfg.apply(plugin.ModelBackend{Provider: cognitive.ScriptedModel(cognitive.RuleBased{}),
-				Endpoints: []gw.Endpoint{gw.ScriptedEndpoint()},
-				Aliases: map[string][]string{"sre-reasoning": {"local-scripted"}, "sre-fast": {"local-scripted"},
-					"local": {"local-scripted"}}}), nil
-		}))
 	plugin.Register(plugin.ModelProvider, plugin.StaticDefinition("anthropic", "v1.0.0", "Claude via the Anthropic Messages API",
 		plugin.StrictConfig[AnthropicConfig](),
 		func(_ context.Context, _ *plugin.Host, c plugin.Config) (plugin.ModelBackend, error) {

@@ -107,7 +107,7 @@ go run ./cmd/harness work-bench compare bench/cases/008_inference_ttft_queue_sat
 | 模式 | 启动命令 | 适用场景 |
 | --- | --- | --- |
 | [桌面端](desktop/README.zh-CN.md) | `desktop/build.sh run` | 桌面应用内置 SQLite，也可连接团队服务端 |
-| [本地 CLI](docs/reference.zh-CN.md#本地命令) | `go run ./cmd/harness local` | 单用户 SQLite，内置规则策略 |
+| [本地 CLI](docs/reference.zh-CN.md#本地命令) | `go run ./cmd/harness local` | 单用户 SQLite。使用 `harness local init` 配置推理模型 |
 | [团队服务端](docs/reference.zh-CN.md#部署) | `go run ./cmd/harness all` | 团队共享 PostgreSQL，启动前配置数据库连接 |
 
 使用 CLI 时，另开终端运行 `go run ./cmd/harness chat`，输入 `diagnose high latency service=checkout`。如需配置模型提供方，可在启动本地服务前运行 `go run ./cmd/harness local init`。

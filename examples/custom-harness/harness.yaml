@@ -5,17 +5,15 @@ settings:
 
 strategy:
   default: llm
-  aliases: {rule_based_demo: llm}
 
 plugins:
   artifact_store: {name: fs, config: {root: "${HARNESS_ARTIFACT_DIR:-./data/artifacts}"}}
   tools:
-    - demo
     - name: hello
       config: {greeting: "Hi"}
   policy:
     name: freeze_window
-    config: {deny: ["demo.restart"]}
+    config: {deny: ["operations.restart"]}
   api: [memory, eval, hello]
   job:
     - {name: consolidator, config: {interval: 10s}}

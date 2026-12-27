@@ -26,8 +26,7 @@ kind: ConfigMap
 metadata: {name: harness-tools, namespace: sre-harness}
 data:
   tools.json: |
-    {"demo_tools": false,
-     "prometheus": {"url": "http://prometheus.monitoring:9090"},
+    {"prometheus": {"url": "http://prometheus.monitoring:9090"},
      "kubernetes": {"in_cluster": true, "namespaces": ["prod"], "dry_run": true}}
 ---
 apiVersion: v1

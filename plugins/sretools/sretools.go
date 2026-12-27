@@ -57,10 +57,6 @@ func (s remoteSource) Tools(ctx context.Context) ([]tools.Tool, error) {
 func (s remoteSource) Close() error { return s.c.Close() }
 
 func init() {
-	plugin.Register(plugin.Tools, plugin.StaticDefinition("demo", "v1.0.0", "local metrics (R0) and restart (R2) tools", nil,
-		func(context.Context, *plugin.Host, plugin.Config) (plugin.ToolSource, error) {
-			return static(tools.DemoTools()), nil
-		}))
 	plugin.Register(plugin.Tools, plugin.StaticDefinition("web", "v1.0.0", "web.fetch (R0): read a public page as text; untrusted output",
 		plugin.StrictConfig[WebConfig](),
 		func(_ context.Context, h *plugin.Host, c plugin.Config) (plugin.ToolSource, error) {

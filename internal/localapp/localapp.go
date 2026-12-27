@@ -137,7 +137,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	reg := tools.NewRegistry(tools.DemoTools()...)
+	reg := tools.NewRegistry()
 	registerLocalTools(reg, os.Getenv, cfg.Log)
 	reg.Register(artifactq.New(arts))
 	reg.Register(verify.ReviewTool{})
@@ -251,7 +251,7 @@ func Run(ctx context.Context, cfg Config) error {
 		Config: planner.Config{ModelAlias: "sre-reasoning", MaxRepairs: 2, MaxNodes: 20,
 			MaxOutputTokens: 8000, MaxChildren: 8, MaxTotalRuns: 24, MaxDepth: 3, MaxIterations: 8,
 			MaxModelCalls: 40, MaxEstimatedTokens: 400000, ApprovalMode: "auto", ApprovalApprovers: 1,
-			FallbackProfileID: "sre-diagnosis", FallbackVersion: 8, FallbackReact: true, Router: router,
+			FallbackReact: true, Router: router,
 			Cache: planner.NewMemoryCache(10*time.Minute, 256)}}
 
 	worker := kernel.NewWorker(kernel.Config{ID: "local-worker", Compactor: localCompactor(modelGW, cfg.Log), LeaseTTL: 30 * time.Second,
@@ -438,7 +438,7 @@ func seedProfiles(ctx context.Context, store *localstore.Store) error {
 	return nil
 }
 
-func buildGateway(arts *artifact.FS, ledger gateway.Ledger, log *slog.Logger) (*gateway.Gateway, error) {
+func buildGateway(arts artifact.Store, ledger gateway.Ledger, log *slog.Logger) (*gateway.Gateway, error) {
 	var providers []gateway.Provider
 	anthropicEnabled, openaiEnabled := false, false
 	openaiModel := ""
@@ -459,7 +459,7 @@ func buildGateway(arts *artifact.FS, ledger gateway.Ledger, log *slog.Logger) (*
 		providers = append(providers, gemini.New(gemini.Config{APIKey: key, BaseURL: os.Getenv("HARNESS_GEMINI_BASE_URL")}))
 		_ = model // Gemini uses an endpoint; the default policy below is extended by env providers only.
 	}
-	providers = append(providers, cognitive.ScriptedModel(cognitive.RuleBased{}))
+
 	pol := gateway.DefaultPolicy(anthropicEnabled, openaiEnabled, openaiModel)
 	return gateway.New(pol, ledger, arts, gateway.Admission{}, log, providers...), nil
 }

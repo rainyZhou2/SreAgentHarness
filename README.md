@@ -107,7 +107,7 @@ Each model can select a predefined action or abstain at one decision point. Appr
 | Mode | Startup command | Use case |
 | --- | --- | --- |
 | [Desktop](desktop/README.md) | `desktop/build.sh run` | Wails v2 with a bundled SQLite runtime, or connect to a team server |
-| [Local CLI](docs/reference.md#local-cli) | `go run ./cmd/harness local` | Single-user SQLite with a built-in rule-based strategy |
+| [Local CLI](docs/reference.md#local-cli) | `go run ./cmd/harness local` | Single-user SQLite. Configure a model with `harness local init` for reasoning |
 | [Team server](docs/reference.md#deployment) | `go run ./cmd/harness all` | Shared PostgreSQL database. Configure the connection before starting. |
 
 For the CLI, run `go run ./cmd/harness chat` in a second terminal and try `diagnose high latency service=checkout`. To select a model provider, run `go run ./cmd/harness local init` before starting the local server.

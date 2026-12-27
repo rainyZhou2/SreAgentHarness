@@ -269,13 +269,6 @@ var (
 	PriceHaiku55  = Pricing{Version: "anthropic-2026-11", InputPerMTok: 0.10, OutputPerMTok: 0.50, CachedInputPerMTok: 0.01, CacheWritePerMTok: 0.125}
 )
 
-// ScriptedEndpoint is the deterministic local model (always available).
-func ScriptedEndpoint() Endpoint {
-	return Endpoint{ID: "local-scripted", ProviderID: "scripted", ModelID: "rule-based-sre", ModelVersion: "1",
-		Capabilities: Capabilities{Tools: true, Streaming: true}, ContextWindow: 1_000_000, MaxOutput: 32_000,
-		Pricing: Pricing{Version: "free"}, Priority: 9, ChatTemplateVersion: "neutral-v1"}
-}
-
 // AnthropicEndpoints are the Claude 5.5 endpoints.
 func AnthropicEndpoints() []Endpoint {
 	return []Endpoint{
@@ -358,8 +351,6 @@ func ComposePolicy(id string, parts ...PolicyPart) (RoutePolicy, error) {
 	return p, nil
 }
 
-// DefaultPolicy builds the route policy from what is configured: the
-// scripted local model always exists so the harness runs without a key.
 func DefaultPolicy(anthropicEnabled, openaiEnabled bool, openaiModel string) RoutePolicy {
 	var parts []PolicyPart
 	if anthropicEnabled {
@@ -370,8 +361,6 @@ func DefaultPolicy(anthropicEnabled, openaiEnabled bool, openaiModel string) Rou
 		parts = append(parts, PolicyPart{Endpoints: []Endpoint{OpenAICompatibleEndpoint(openaiModel, 0, 0)},
 			Aliases: map[string][]string{"sre-reasoning": {"openai-compatible"}, "sre-fast": {"openai-compatible"}}})
 	}
-	parts = append(parts, PolicyPart{Endpoints: []Endpoint{ScriptedEndpoint()},
-		Aliases: map[string][]string{"sre-reasoning": {"local-scripted"}, "sre-fast": {"local-scripted"}, "local": {"local-scripted"}}})
 	p, err := ComposePolicy("default", parts...)
 	if err != nil {
 		panic(err)

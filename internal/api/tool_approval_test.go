@@ -18,7 +18,7 @@ import (
 
 func TestReplacingReadArgumentsRetainsTurnApproval(t *testing.T) {
 	f := newFixture(t, false)
-	registry := tools.NewRegistry(tools.DemoTools()...)
+	registry := tools.NewRegistry(&tools.Func{Desc: tools.Descriptor{Name: "demo.metrics", Version: "1", Risk: domain.RiskR0, TargetArg: "service", InputSchema: json.RawMessage(`{"type":"object","properties":{"service":{"type":"string"}},"required":["service"],"additionalProperties":false}`)}})
 	gate := policy.Guarded(policy.Default())
 	f.h = (&api.Server{Store: f.st, Artifacts: f.arts, Tools: registry, Policy: gate}).Handler()
 	code, reply := f.do("alice", "operator", "POST", "/api/sessions/"+f.aliceSess+"/turns",
@@ -28,7 +28,9 @@ func TestReplacingReadArgumentsRetainsTurnApproval(t *testing.T) {
 	}
 	id := reply["turn"].(map[string]any)["run_id"].(string)
 	retriever := &memory.Retriever{Store: f.st, Artifacts: f.arts, Embedder: memory.HashingEmbedder{Dims: 256}}
-	worker := kernel.NewWorker(kernel.Config{ID: "test", Memory: retriever}, f.st, f.arts, cognitive.RuleBased{}, registry, gate, nil)
+	worker := kernel.NewWorker(kernel.Config{ID: "test", Memory: retriever}, f.st, f.arts, &cognitive.Scripted{Fn: func(in cognitive.ReasoningInput) (domain.Decision, error) {
+		return domain.Decision{SchemaVersion: 1, ContextSnapshotID: in.ContextSnapshotID, Kind: domain.DecisionTool, ReasonSummary: "Read metrics", Tool: &domain.ToolCall{Name: "demo.metrics", Args: json.RawMessage(`{"service":"checkout"}`)}}, nil
+	}}, registry, gate, nil)
 	ctx := context.Background()
 	for _, step := range []domain.StepKind{domain.StepRetrieve, domain.StepReason} {
 		if err := worker.ExecuteOne(ctx, id); err != nil {

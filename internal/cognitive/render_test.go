@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/tools"
 )
 
 func TestRenderTime(t *testing.T) {
@@ -100,9 +99,7 @@ func TestRejectedReadRoundTrip(t *testing.T) {
 		in.Observations[0].Note != "partial" || len(in.Observations[1].Content) != 0 || in.Observations[1].Note != "rejected by approver" {
 		t.Fatalf("parsed observations: %+v", in.Observations)
 	}
-	in.Tools = append(in.Tools, tools.Descriptor{Name: "demo.metrics", Risk: domain.RiskR0})
-	decision, err := (RuleBased{}).Decide(t.Context(), in)
-	if err != nil || decision.Kind != domain.DecisionFinal || decision.Tool != nil {
-		t.Fatalf("rejected read requested again: %+v %v", decision, err)
+	if in.Observations[1].Outcome != "blocked" || in.Observations[1].Tool != "demo.metrics" {
+		t.Fatal("rejected read lost its blocked outcome")
 	}
 }

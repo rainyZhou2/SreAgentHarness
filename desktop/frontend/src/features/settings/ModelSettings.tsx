@@ -28,8 +28,7 @@ export function ModelSettings({ canEdit }: { canEdit: boolean }) {
   const currentModel = current?.model ?? "";
   const configured = current?.tenant_configured ?? false;
   const currentRecord = catalog.models.find((model) => model.spec.model === currentModel);
-  const isUnconfigured =
-    !configured && (currentModel === "" || currentModel === "rule-based-sre");
+  const isUnconfigured = !configured && !currentModel;
   const currentLabel = isUnconfigured
     ? t("models.notConfigured")
     : currentRecord

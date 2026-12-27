@@ -22,7 +22,7 @@ describe("ModelSettings", () => {
   it("saves a new model through PutExtension", async () => {
     const putExtension = vi.fn(async () => ({}));
     installMockBridge({
-      Extensions: async () => ({ models: [], current_model: { model: "rule-based-sre" } }),
+      Extensions: async () => ({ models: [], current_model: {} }),
       PutExtension: putExtension,
     });
 
@@ -32,6 +32,7 @@ describe("ModelSettings", () => {
       </ConnectionContext.Provider>,
     );
 
+    expect(await screen.findByText("No model is configured yet.")).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: /Add model/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Save" }));
 

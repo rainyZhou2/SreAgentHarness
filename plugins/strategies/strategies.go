@@ -24,12 +24,6 @@ type LLMConfig struct {
 }
 
 func init() {
-	plugin.Register(plugin.Strategy, plugin.StaticDefinition("rule_based", "v1.0.0", "deterministic rules; no model calls", nil,
-		func(context.Context, *plugin.Host, plugin.Config) (plugin.StrategyBuilder, error) {
-			return plugin.StrategyBuilderFunc(func(profile.Spec, plugin.StrategyRuntime) (cognitive.Strategy, error) {
-				return cognitive.RuleBased{}, nil
-			}), nil
-		}))
 	plugin.Register(plugin.Strategy, plugin.StaticDefinition("llm", "v1.0.0", "model-driven ReAct loop through the model gateway",
 		plugin.StrictConfig[LLMConfig](),
 		func(_ context.Context, _ *plugin.Host, c plugin.Config) (plugin.StrategyBuilder, error) {

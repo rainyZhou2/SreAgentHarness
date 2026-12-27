@@ -25,7 +25,7 @@ import (
 // "frozen" are safety-critical and can never be changed by an evolution
 // candidate (§12.4): only humans editing a new profile version may.
 type Spec struct {
-	Strategy            string `json:"strategy"`              // llm | rule_based
+	Strategy            string `json:"strategy"`
 	ModelAlias          string `json:"model_alias,omitempty"` // evolvable within AllowedAliases
 	Effort              string `json:"effort,omitempty"`      // evolvable
 	PromptPrefixVersion string `json:"prompt_prefix_version,omitempty"`

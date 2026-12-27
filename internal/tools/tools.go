@@ -283,45 +283,6 @@ func (f *Func) Invoke(ctx context.Context, key string, args json.RawMessage) (js
 // Calls reports how many times the tool body ran (for side-effect tests).
 func (f *Func) Calls() int64 { return f.calls.Load() }
 
-// DemoTools returns simulated SRE tools. They touch no real system:
-// demo.metrics is read-only (R0); demo.restart pretends to restart a service
-// and is classified R2 so it always goes through human approval.
-func DemoTools() []Tool {
-	metrics := &Func{
-		Desc: Descriptor{Name: "demo.metrics", Version: "1", Risk: domain.RiskR0, TargetArg: "service",
-			Description: "Read simulated latency/error/connection-pool metrics for a service.", InputSchema: serviceSchema},
-		Fn: func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
-			var in struct {
-				Service string `json:"service"`
-			}
-			if err := json.Unmarshal(args, &in); err != nil || in.Service == "" {
-				return nil, fmt.Errorf("demo.metrics: service is required")
-			}
-			return json.Marshal(map[string]any{
-				"service": in.Service, "p99_latency_ms": 2400, "error_rate": 0.07,
-				"db_pool_active": 100, "db_pool_max": 100, "db_pool_wait_ms": 1800,
-				"cpu_utilization": 0.41, "source": "simulated",
-			})
-		},
-	}
-	restart := &Func{
-		Desc: Descriptor{Name: "demo.restart", Version: "1", Risk: domain.RiskR2, TargetArg: "service",
-			Description: "Simulated rolling restart of a service (no real effect).", InputSchema: serviceSchema},
-		Fn: func(_ context.Context, key string, args json.RawMessage) (json.RawMessage, error) {
-			var in struct {
-				Service string `json:"service"`
-			}
-			_ = json.Unmarshal(args, &in)
-			return json.Marshal(map[string]any{
-				"service": in.Service, "operation_id": "sim-" + key[:min(12, len(key))], "result": "simulated restart completed",
-			})
-		},
-	}
-	return []Tool{metrics, restart}
-}
-
-var serviceSchema = json.RawMessage(`{"type":"object","properties":{"service":{"type":"string","description":"Service name, e.g. checkout"}},"required":["service"],"additionalProperties":false}`)
-
 // SchemaSetHash identifies the exact tool schema set shown to a model (§33.2).
 func SchemaSetHash(ds []Descriptor) string {
 	h := sha256.New()

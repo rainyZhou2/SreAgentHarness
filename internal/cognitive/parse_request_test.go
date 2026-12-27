@@ -1,7 +1,6 @@
 package cognitive
 
 import (
-	"context"
 	"encoding/json"
 	"regexp"
 	"strconv"
@@ -9,7 +8,7 @@ import (
 
 	"go-sre-harness/internal/domain"
 	gw "go-sre-harness/internal/gateway"
-	"go-sre-harness/internal/gateway/scripted"
+
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/untrusted"
 )
@@ -75,34 +74,6 @@ func splitObservationNote(body string) (string, string) {
 		return strings.TrimSpace(body[:i]), body[i+len(marker):]
 	}
 	return body, ""
-}
-
-// ScriptedModel adapts a Strategy into a scripted gateway provider: the
-// strategy decides, and its decision is streamed back as tool calls exactly
-// like a real model's output.
-func ScriptedModel(s Strategy) *scripted.Provider {
-	return scripted.New(func(req gw.Request) (scripted.Script, error) {
-		in := ParseRequest(req)
-		d, err := s.Decide(context.Background(), in)
-		if err != nil {
-			return scripted.Script{}, err
-		}
-		if d.Kind == domain.DecisionTool && d.Tool != nil {
-			return scripted.Script{Text: d.ReasonSummary, ToolCalls: []gw.ToolCall{{Name: d.Tool.Name, Args: d.Tool.Args}}}, nil
-		}
-		concl := map[string]any{"answer": d.Answer, "reason_summary": d.ReasonSummary}
-		if d.ProposedAction != nil {
-			concl["proposed_action"] = d.ProposedAction
-		}
-		if len(d.Hypotheses) > 0 {
-			concl["hypotheses"] = d.Hypotheses
-		}
-		if len(d.EvidenceRefs) > 0 {
-			concl["evidence_refs"] = d.EvidenceRefs
-		}
-		args, _ := json.Marshal(concl)
-		return scripted.Script{Text: d.ReasonSummary, ToolCalls: []gw.ToolCall{{Name: ConclusionTool, Args: args}}}, nil
-	})
 }
 
 func toolsDescriptor(t gw.ToolSchema) tools.Descriptor {
