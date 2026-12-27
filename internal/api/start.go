@@ -45,7 +45,7 @@ func (s *Server) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 	}
 	var rollout *string
 	if req.ProfileID == "" {
-		req.ProfileID, req.ProfileVersion = s.DefaultProfile, s.DefaultVersion
+		req.ProfileID = s.DefaultProfile
 	}
 	if req.ProfileVersion == 0 && s.ResolveProfile != nil {
 		req.ProfileVersion, rollout = s.ResolveProfile(ctx, req.TenantID, req.ProfileID, req.IdempotencyKey)

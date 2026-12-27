@@ -45,10 +45,11 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if body.ProfileID == autoProfile {
 		body.ProfileVersion = 0
 	} else if body.ProfileVersion == 0 {
-		if body.ProfileID == s.DefaultProfile {
-			body.ProfileVersion = s.DefaultVersion
-		} else if s.ResolveProfile != nil {
+		if s.ResolveProfile != nil {
 			body.ProfileVersion, _ = s.ResolveProfile(r.Context(), id.tenant, body.ProfileID, key)
+		}
+		if body.ProfileVersion == 0 && body.ProfileID == s.DefaultProfile {
+			body.ProfileVersion = s.DefaultVersion
 		}
 	}
 	sess, created, err := s.Store.CreateSession(r.Context(), domain.CreateSessionRequest{TenantID: id.tenant, ActorID: id.actor,
@@ -275,6 +276,11 @@ func (s *Server) submitTurn(w http.ResponseWriter, r *http.Request) {
 		profileID, version = s.AutoProfileID, s.AutoProfileVersion
 		if profileID == "" {
 			profileID, version = s.DefaultProfile, s.DefaultVersion
+		}
+		if s.ResolveProfile != nil {
+			if v, r := s.ResolveProfile(r.Context(), id.tenant, profileID, sessionID); v > 0 {
+				version, rollout = v, r
+			}
 		}
 		initialSteps = []domain.PlannedStep{{Kind: domain.StepPlan, Executor: "planner",
 			InputRef: ref, InputHash: hash, Status: domain.StepPending}}

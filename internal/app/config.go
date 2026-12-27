@@ -16,6 +16,7 @@ import (
 
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/plugin"
+	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/tools/toolconfig"
 	"go-sre-harness/internal/trigger"
@@ -370,7 +371,7 @@ func envDefaults(e Env) (File, error) {
 	}
 	f := File{Plugins: map[string]plugin.Specs{}}
 	f.Settings = plugin.Settings{ModelAlias: e.str("HARNESS_MODEL_ALIAS", "sre-reasoning"), ModelEffort: e("HARNESS_MODEL_EFFORT"),
-		DefaultTenant: e.str("HARNESS_DEFAULT_TENANT", "tenant-a"), DefaultProfile: "sre-diagnosis", DefaultProfileVersion: 7}
+		DefaultTenant: e.str("HARNESS_DEFAULT_TENANT", "tenant-a"), DefaultProfile: profile.DefaultID, DefaultProfileVersion: profile.DefaultVersion}
 	budget, _ := strconv.ParseFloat(e.str("HARNESS_MODEL_DAILY_BUDGET_USD", "0"), 64)
 	f.Models = ModelSettings{DailyBudgetUSD: budget, MaxInflightPerTenant: e.int("HARNESS_MODEL_MAX_INFLIGHT_PER_TENANT", 32)}
 	if v := e.str("HARNESS_STRATEGY", "llm"); v != "llm" {
@@ -394,21 +395,11 @@ func envDefaults(e Env) (File, error) {
 		p["event_bus"] = one("local", nil)
 	}
 
-	var models plugin.Specs
-	if key := e("ANTHROPIC_API_KEY"); key != "" {
-		models = append(models, plugin.NewSpec("anthropic", map[string]any{"api_key": key,
-			"base_url": e("HARNESS_ANTHROPIC_BASE_URL"), "effort": e("HARNESS_ANTHROPIC_EFFORT")}))
-	}
-	if key := e("GEMINI_API_KEY"); key != "" {
-		models = append(models, plugin.NewSpec("gemini", map[string]any{"api_key": key,
-			"base_url": e("HARNESS_GEMINI_BASE_URL"), "model": e("HARNESS_GEMINI_MODEL")}))
-	}
-	if url, model := e("HARNESS_OPENAI_BASE_URL"), e("HARNESS_OPENAI_MODEL"); url != "" && model != "" {
-		models = append(models, plugin.NewSpec("openai", map[string]any{"base_url": url, "model": model,
-			"api_key": e("HARNESS_OPENAI_API_KEY"), "disable_thinking": e.bool("HARNESS_OPENAI_DISABLE_THINKING", false)}))
+	models, err := plugin.ModelSpecs(e)
+	if err != nil {
+		return File{}, err
 	}
 	p["model_provider"] = models
-
 	p["profile_source"] = one("builtin", nil)
 	p["route_policy"] = one("priority", nil)
 	p["context_assembler"] = one("sectioned", nil)

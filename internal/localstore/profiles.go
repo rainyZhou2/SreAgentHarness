@@ -1,6 +1,7 @@
 package localstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,12 +11,31 @@ import (
 	contracts "go-sre-harness/internal/store"
 )
 
+func canonicalProfile(raw json.RawMessage) json.RawMessage {
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil
+	}
+	b, _ := json.Marshal(value)
+	return b
+}
+
 func (s *Store) RegisterProfile(ctx context.Context, tenantID, profileID string, version int64, spec json.RawMessage) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return writeValueLocked(ctx, s, func() (bool, error) {
 		key := profileKey(tenantID, profileID, version)
-		if _, exists := s.profiles[key]; exists {
+
+		if !json.Valid(spec) {
+			return false, fmt.Errorf("invalid profile JSON")
+		}
+		if p, exists := s.profiles[key]; exists {
+			normalized := canonicalProfile(spec)
+			if !bytes.Equal(canonicalProfile(p.Spec), normalized) {
+				return false, domain.ErrVersionConflict
+			}
 			return false, nil
 		}
 		var parsed struct {
@@ -40,16 +60,9 @@ func (s *Store) ListProfiles(ctx context.Context, tenantID string) ([]domain.Pro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []domain.ProfileInfo
-	// The default is the highest version of sre-diagnosis, matching the server.
-	var defaultVersion int64
-	for _, p := range s.profiles {
-		if p.TenantID == tenantID && p.ID == "sre-diagnosis" && p.Version > defaultVersion {
-			defaultVersion = p.Version
-		}
-	}
 	for _, p := range s.sortedProfiles(tenantID) {
 		out = append(out, domain.ProfileInfo{ID: p.ID, Version: p.Version, Status: p.Status,
-			Strategy: p.Strategy, Default: p.ID == "sre-diagnosis" && p.Version == defaultVersion})
+			Strategy: p.Strategy, Default: p.Default})
 	}
 	return out, nil
 }

@@ -34,7 +34,7 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	_, _ = localapp.LoadEnvFile(*data)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	g, real, cleanup, err := localapp.NewEvalGateway(log)
+	g, real, cleanup, err := localapp.NewEvalGateway(ctx, log)
 	if err != nil {
 		fmt.Fprintln(stderr, "harness compact-eval:", err)
 		return 1

@@ -1,11 +1,11 @@
 // Package localapp assembles the single-process harness used by the desktop
-// local runtime. It has no PostgreSQL, NATS, scheduler process or plugin host:
+// local runtime. It has no PostgreSQL, NATS, separate scheduler process:
 // the SQLite store, kernel worker, API and event loop live in one process.
 package localapp
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,15 +29,13 @@ import (
 	"go-sre-harness/internal/eval"
 	"go-sre-harness/internal/extensions"
 	"go-sre-harness/internal/gateway"
-	"go-sre-harness/internal/gateway/anthropic"
-	"go-sre-harness/internal/gateway/gemini"
-	"go-sre-harness/internal/gateway/openai"
 	"go-sre-harness/internal/graph"
 	"go-sre-harness/internal/kernel"
 	"go-sre-harness/internal/localstore"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/planner"
+
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/reasoning"
@@ -52,7 +50,7 @@ import (
 	"go-sre-harness/internal/trigger"
 	"go-sre-harness/internal/verify"
 	"go-sre-harness/internal/workengine"
-	"go-sre-harness/plugins/profiles"
+	_ "go-sre-harness/plugins/models"
 )
 
 const tenant = "local"
@@ -133,10 +131,12 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	arts := &artifact.FS{Root: filepath.Join(cfg.DataDir, "artifacts"), MaxBytes: local.ArtifactMaxBytes, MinFreeBytes: local.MinFreeBytes}
-	modelGW, err := buildGateway(arts, store, cfg.Log)
+	route, providers, closeModels, err := configuredRoutes(ctx, cfg.Log)
 	if err != nil {
 		return err
 	}
+	defer closeModels()
+	modelGW := gateway.New(route, store, arts, gateway.Admission{}, cfg.Log, providers...)
 	reg := tools.NewRegistry()
 	registerLocalTools(reg, os.Getenv, cfg.Log)
 	reg.Register(artifactq.New(arts))
@@ -173,7 +173,7 @@ func Run(ctx context.Context, cfg Config) error {
 	reg.SetTenantSource(extRT)
 
 	assembler := cognitive.Assembler{PromptPrefixVersion: "sre-prefix-v6",
-		ProfileRef: "sre-diagnosis@7", MaxContextTokens: 120_000,
+		ProfileRef: fmt.Sprintf("%s@%d", profile.DefaultID, profile.DefaultVersion), MaxContextTokens: 120_000,
 		MaxObservationBytes: 16_000, MaxOutputTokens: 8_000}
 	strategy := &cognitive.LLM{Gateway: modelGW, Artifacts: arts, Assembler: assembler, Alias: "sre-reasoning"}
 	// Per-profile strategies carry the profile's evolvable reasoning layer
@@ -210,10 +210,7 @@ func Run(ctx context.Context, cfg Config) error {
 			reg.Register(sandboxexec.Tool{Backend: sbx})
 		}
 	}
-	offlineGW, err := buildGateway(arts, gateway.NewMemLedger(), cfg.Log)
-	if err != nil {
-		return err
-	}
+	offlineGW := gateway.New(route, gateway.NewMemLedger(), arts, gateway.Admission{}, cfg.Log, providers...)
 	evalSvc := &eval.Service{Store: store, Artifacts: arts, Registry: reg, Log: cfg.Log.With("component", "eval"),
 		// Offline replay uses its own ledger: evaluation calls belong to no
 		// run and must not be charged to the tenant. The candidate's
@@ -254,7 +251,7 @@ func Run(ctx context.Context, cfg Config) error {
 			FallbackReact: true, Router: router,
 			Cache: planner.NewMemoryCache(10*time.Minute, 256)}}
 
-	worker := kernel.NewWorker(kernel.Config{ID: "local-worker", Compactor: localCompactor(modelGW, cfg.Log), LeaseTTL: 30 * time.Second,
+	worker := kernel.NewWorker(kernel.Config{ID: "local-worker", Compactor: localCompactor(modelGW, cfg.Log, len(route.Aliases["sre-reasoning"]) > 0), LeaseTTL: 30 * time.Second,
 		StepTimeout: 2 * time.Minute, Checkpoints: true, Rules: rules, Planner: plannerSvc,
 		Memory: retriever, PlanMemory: retriever, CapabilityMap: graphSvc,
 		Skills: extRT, ToolToggles: store, PlanApprovers: 1, PlanApprovalMode: "auto", Observer: metrics,
@@ -267,8 +264,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("load local token: %w", err)
 	}
-	server := &api.Server{Store: store, Artifacts: arts, DefaultProfile: "sre-diagnosis", DefaultVersion: 7,
-		AutoProfileID: "sre-diagnosis", AutoProfileVersion: 10, PollInterval: 250 * time.Millisecond,
+	server := &api.Server{Store: store, Artifacts: arts, DefaultProfile: profile.DefaultID, DefaultVersion: profile.DefaultVersion, ResolveProfile: evalSvc.ResolveProfile,
+		AutoProfileID: profile.DefaultID, AutoProfileVersion: profile.DefaultVersion, PollInterval: 250 * time.Millisecond,
 		StreamMode: api.StreamPoll, Log: cfg.Log, Rules: rules.Rules, Tools: reg, Policy: pol, Metrics: metrics,
 		Graph:        graphSvc,
 		Auth:         &auth.Chain{Authenticators: []auth.Authenticator{tokens}},
@@ -276,8 +273,12 @@ func Run(ctx context.Context, cfg Config) error {
 
 	server.Extend(&extensions.API{Runtime: extRT, Registry: reg, Toggles: store,
 		DefaultRules: func(ctx context.Context, tenantID string) (profile.Rules, string, error) {
-			r, err := rules.Rules(ctx, tenantID, "sre-diagnosis", 10)
-			return r, "sre-diagnosis@10", err
+			version, err := store.ActiveVersion(ctx, tenantID, profile.DefaultID)
+			if err != nil {
+				return profile.Rules{}, "", err
+			}
+			r, err := rules.Rules(ctx, tenantID, profile.DefaultID, version)
+			return r, fmt.Sprintf("%s@%d", profile.DefaultID, version), err
 		},
 		ResolveModel: func(tenantID string) (string, string, error) {
 			ep, err := modelGW.Resolve(gateway.Request{ModelAlias: "sre-reasoning"}, gateway.Scope{TenantID: tenantID})
@@ -420,48 +421,15 @@ func reconcileLoop(ctx context.Context, store *localstore.Store, graphSvc *graph
 }
 
 func seedProfiles(ctx context.Context, store *localstore.Store) error {
-	type seed struct {
-		version int64
-		spec    string
+	_, err := store.RegisterProfile(ctx, tenant, profile.DefaultID, profile.DefaultVersion, []byte(profile.DefaultSpec))
+	if err != nil && !errors.Is(err, domain.ErrVersionConflict) {
+		return fmt.Errorf("seed profile: %w", err)
 	}
-	for _, p := range []seed{{1, profiles.DemoSpec}, {7, profiles.CapabilityMapSpec}, {8, profiles.FlowSpec},
-		{9, profiles.InteractiveFlowSpec}, {10, profiles.AutoSpec}} {
-		if _, err := store.RegisterProfile(ctx, tenant, "sre-diagnosis", p.version, json.RawMessage(p.spec)); err != nil {
-			return fmt.Errorf("seed profile %d: %w", p.version, err)
-		}
+	_, err = store.ActiveVersion(ctx, tenant, profile.DefaultID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return store.SetActiveVersion(ctx, tenant, profile.DefaultID, profile.DefaultVersion)
 	}
-	// The auto profile is the default channel version; rollout/canary
-	// resolution reads this flag.
-	if err := store.SetActiveVersion(ctx, tenant, "sre-diagnosis", 10); err != nil {
-		return fmt.Errorf("set active profile: %w", err)
-	}
-	return nil
-}
-
-func buildGateway(arts artifact.Store, ledger gateway.Ledger, log *slog.Logger) (*gateway.Gateway, error) {
-	var providers []gateway.Provider
-	anthropicEnabled, openaiEnabled := false, false
-	openaiModel := ""
-	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
-		providers = append(providers, anthropic.New(anthropic.Config{APIKey: key, BaseURL: os.Getenv("HARNESS_ANTHROPIC_BASE_URL")}))
-		anthropicEnabled = true
-	}
-	if url := os.Getenv("HARNESS_OPENAI_BASE_URL"); url != "" {
-		openaiModel = os.Getenv("HARNESS_OPENAI_MODEL")
-		providers = append(providers, openai.New(openai.Config{BaseURL: url, APIKey: os.Getenv("HARNESS_OPENAI_API_KEY")}))
-		openaiEnabled = true
-	}
-	if key := os.Getenv("GEMINI_API_KEY"); key != "" {
-		model := os.Getenv("HARNESS_GEMINI_MODEL")
-		if model == "" {
-			model = "gemini-flash-latest"
-		}
-		providers = append(providers, gemini.New(gemini.Config{APIKey: key, BaseURL: os.Getenv("HARNESS_GEMINI_BASE_URL")}))
-		_ = model // Gemini uses an endpoint; the default policy below is extended by env providers only.
-	}
-
-	pol := gateway.DefaultPolicy(anthropicEnabled, openaiEnabled, openaiModel)
-	return gateway.New(pol, ledger, arts, gateway.Admission{}, log, providers...), nil
+	return err
 }
 
 // orPatterns prefers patterns from the local file over the environment.

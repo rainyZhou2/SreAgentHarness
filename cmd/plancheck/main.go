@@ -25,11 +25,11 @@ import (
 	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/gateway"
-	"go-sre-harness/internal/gateway/anthropic"
-	"go-sre-harness/internal/gateway/gemini"
-	"go-sre-harness/internal/gateway/openai"
 	"go-sre-harness/internal/planner"
+	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/tools"
+	_ "go-sre-harness/plugins/models"
+	"log/slog"
 )
 
 func main() {
@@ -38,13 +38,23 @@ func main() {
 	jsonOut := flag.Bool("json", false, "print the full plan result as JSON")
 	flag.Parse()
 
-	provider, policy, err := providerFromEnv()
+	host := plugin.NewHost("plancheck", slog.Default())
+	defer host.Close(context.Background())
+	specs, err := plugin.ModelSpecs(os.Getenv)
+	if err != nil || len(specs) == 0 {
+		if err == nil {
+			err = fmt.Errorf("configure an online model provider")
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	policy, providers, err := plugin.ModelRoutes(context.Background(), host, specs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	arts := artifact.NewMemory()
-	gw := gateway.New(policy, gateway.NewMemLedger(), arts, gateway.Admission{}, nil, provider)
+	gw := gateway.New(policy, gateway.NewMemLedger(), arts, gateway.Admission{}, nil, providers...)
 	svc := &planner.Service{Gateway: gw, Artifacts: arts, Config: planner.Config{
 		ModelAlias:      "sre-reasoning",
 		MaxRepairs:      2,
@@ -106,30 +116,5 @@ func main() {
 		for _, n := range res.Flow.Nodes {
 			fmt.Printf("node %s type=%s tool=%s tools=%v\n", n.ID, n.Type, n.Tool, n.Tools)
 		}
-	}
-}
-
-func providerFromEnv() (gateway.Provider, gateway.RoutePolicy, error) {
-	switch {
-	case os.Getenv("ANTHROPIC_API_KEY") != "":
-		p := anthropic.New(anthropic.Config{APIKey: os.Getenv("ANTHROPIC_API_KEY"),
-			BaseURL: os.Getenv("HARNESS_ANTHROPIC_BASE_URL")})
-		return p, gateway.DefaultPolicy(true, false, ""), nil
-	case os.Getenv("HARNESS_OPENAI_BASE_URL") != "" && os.Getenv("HARNESS_OPENAI_MODEL") != "":
-		p := openai.New(openai.Config{BaseURL: os.Getenv("HARNESS_OPENAI_BASE_URL"),
-			APIKey: os.Getenv("HARNESS_OPENAI_API_KEY")})
-		return p, gateway.DefaultPolicy(false, true, os.Getenv("HARNESS_OPENAI_MODEL")), nil
-	case os.Getenv("GEMINI_API_KEY") != "":
-		model := os.Getenv("GEMINI_MODEL")
-		if model == "" {
-			model = "gemini-3-pro"
-		}
-		p := gemini.New(gemini.Config{APIKey: os.Getenv("GEMINI_API_KEY"), BaseURL: os.Getenv("HARNESS_GEMINI_BASE_URL")})
-		ep := gateway.GeminiEndpoint(model, 0, 0)
-		policy, err := gateway.ComposePolicy("plancheck", gateway.PolicyPart{Endpoints: []gateway.Endpoint{ep},
-			Aliases: map[string][]string{"sre-reasoning": {ep.ID}}})
-		return p, policy, err
-	default:
-		return nil, gateway.RoutePolicy{}, fmt.Errorf("set ANTHROPIC_API_KEY, HARNESS_OPENAI_BASE_URL+HARNESS_OPENAI_MODEL, or GEMINI_API_KEY")
 	}
 }

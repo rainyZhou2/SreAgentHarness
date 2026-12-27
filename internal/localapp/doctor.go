@@ -39,7 +39,7 @@ type DoctorOptions struct {
 	Addr    string // where `harness local` listens (to detect a running one)
 	Getenv  func(string) string
 	HTTP    *http.Client
-	// ProbeModels contacts the configured model providers (default true).
+	// SkipModels disables network probes while retaining configuration checks.
 	SkipModels bool
 }
 
@@ -146,12 +146,12 @@ func Doctor(ctx context.Context, o DoctorOptions) []Check {
 		}
 	}
 
-	// model providers
-	provs := ConfiguredProviders(o.Getenv)
-	if len(provs) == 0 {
-		add(Check{"model", Info, "built-in rule-based model (no provider configured)", "harness local init"})
-	}
-	if !o.SkipModels {
+	provs, err := ConfiguredProviders(o.Getenv)
+	if err != nil {
+		add(Check{"model", Fail, "invalid model settings", "check model and endpoint settings with harness local init"})
+	} else if len(provs) == 0 {
+		add(Check{"model", Warn, "no provider configured, model reasoning is unavailable", "harness local init"})
+	} else if !o.SkipModels {
 		for _, p := range provs {
 			if err := ProbeProvider(ctx, hc, p.Kind, p.BaseURL, p.Key); err != nil {
 				add(Check{"model " + p.Kind, Fail, err.Error(), "harness local init"})

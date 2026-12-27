@@ -23,10 +23,6 @@ const defaultLocalAddr = "127.0.0.1:8080"
 //
 //	harness local [-data DIR] [-addr HOST:PORT]
 //	harness local init|doctor|backup|restore|merge|archive|prune   (see runLocalSub)
-//
-// It creates the data directory and a private bearer token on first run and
-// prints how to call the API. Without a model API key the built-in
-// rule-based model answers, so the full path works offline.
 func RunLocal(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, log *slog.Logger) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		return runLocalSub(ctx, args[0], args[1:], getenv, os.Stdin, stdout, stderr)
@@ -73,14 +69,16 @@ func RunLocal(ctx context.Context, args []string, getenv func(string) string, st
 }
 
 func localBanner(addr, data string, getenv func(string) string) string {
-	model := "built-in rule-based model (no API key set; set ANTHROPIC_API_KEY, GEMINI_API_KEY or HARNESS_OPENAI_BASE_URL for a real model)"
-	switch {
-	case getenv("ANTHROPIC_API_KEY") != "":
-		model = "Anthropic (ANTHROPIC_API_KEY)"
-	case getenv("HARNESS_OPENAI_BASE_URL") != "":
-		model = "OpenAI-compatible (HARNESS_OPENAI_BASE_URL)"
-	case getenv("GEMINI_API_KEY") != "":
-		model = "Gemini (GEMINI_API_KEY)"
+	providers, err := localapp.ConfiguredProviders(getenv)
+	model := "not configured (run harness local init to enable reasoning)"
+	if err != nil {
+		model = "invalid configuration (run harness local doctor)"
+	} else if len(providers) > 0 {
+		names := make([]string, 0, len(providers))
+		for _, p := range providers {
+			names = append(names, p.Kind)
+		}
+		model = strings.Join(names, ", ")
 	}
 	tokenPath := filepath.Join(data, "token")
 	return fmt.Sprintf(`harness local

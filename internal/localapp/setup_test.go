@@ -105,6 +105,9 @@ func TestDoctor(t *testing.T) {
 	if by["database"].Level != OK || by["api token"].Level != OK {
 		t.Fatalf("a fresh install should be healthy: %+v", checks)
 	}
+	if by["model"].Level != Warn || !strings.Contains(by["model"].Detail, "unavailable") {
+		t.Fatalf("unconfigured model: %+v", by["model"])
+	}
 	// A corrupted token pair is reported.
 	_ = os.WriteFile(filepath.Join(dir, "token"), []byte("tampered"), 0o600)
 	for _, c := range Doctor(context.Background(), DoctorOptions{DataDir: dir, Getenv: env, SkipModels: true}) {

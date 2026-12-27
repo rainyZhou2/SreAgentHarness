@@ -414,7 +414,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		return nil, err
 	}
 	autoProfileID := e.str("HARNESS_AUTO_PROFILE", h.Settings.DefaultProfile)
-	autoProfileVersion := e.int64("HARNESS_AUTO_PROFILE_VERSION", 10)
+	autoProfileVersion := e.int64("HARNESS_AUTO_PROFILE_VERSION", h.Settings.DefaultProfileVersion)
 	autoFound := false
 	for _, p := range profiles {
 		if p.ID == autoProfileID && p.Version == autoProfileVersion {
@@ -454,17 +454,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	}
 	breakers := gw.NewBreakers(orInt(cfgFile.Models.CircuitFailureThreshold, 3), orDur(cfgFile.Models.CircuitCooldown.D(), 30*time.Second))
 	// models
-	backends, err := plugin.BuildAll(ctx, plugin.ModelProvider, h, specs["model_provider"])
-	if err != nil {
-		return nil, err
-	}
-	var parts []gw.PolicyPart
-	var providers []gw.Provider
-	for _, b := range backends {
-		parts = append(parts, gw.PolicyPart{Endpoints: b.Endpoints, Aliases: b.Aliases})
-		providers = append(providers, b.Provider)
-	}
-	route, err := gw.ComposePolicy("default", parts...)
+	route, providers, err := plugin.ModelRoutes(ctx, h, specs["model_provider"])
 	if err != nil {
 		return nil, err
 	}

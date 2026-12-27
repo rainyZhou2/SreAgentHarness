@@ -350,20 +350,3 @@ func ComposePolicy(id string, parts ...PolicyPart) (RoutePolicy, error) {
 	}
 	return p, nil
 }
-
-func DefaultPolicy(anthropicEnabled, openaiEnabled bool, openaiModel string) RoutePolicy {
-	var parts []PolicyPart
-	if anthropicEnabled {
-		parts = append(parts, PolicyPart{Endpoints: AnthropicEndpoints(), Aliases: map[string][]string{
-			"sre-reasoning": {"anthropic-opus-5-5", "anthropic-sonnet-5-5"}, "sre-fast": {"anthropic-haiku-5-5"}}})
-	}
-	if openaiEnabled {
-		parts = append(parts, PolicyPart{Endpoints: []Endpoint{OpenAICompatibleEndpoint(openaiModel, 0, 0)},
-			Aliases: map[string][]string{"sre-reasoning": {"openai-compatible"}, "sre-fast": {"openai-compatible"}}})
-	}
-	p, err := ComposePolicy("default", parts...)
-	if err != nil {
-		panic(err)
-	}
-	return p
-}

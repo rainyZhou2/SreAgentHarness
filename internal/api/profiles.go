@@ -15,12 +15,18 @@ func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "cannot list profiles")
 		return
 	}
+	version := s.DefaultVersion
+	if s.ResolveProfile != nil {
+		if v, rollout := s.ResolveProfile(r.Context(), id.tenant, s.DefaultProfile, ""); v > 0 && rollout == nil {
+			version = v
+		}
+	}
 	for i := range profiles {
-		profiles[i].Default = profiles[i].ID == s.DefaultProfile && profiles[i].Version == s.DefaultVersion
+		profiles[i].Default = profiles[i].ID == s.DefaultProfile && profiles[i].Version == version
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"profiles":        profiles,
 		"default_profile": s.DefaultProfile,
-		"default_version": s.DefaultVersion,
+		"default_version": version,
 	})
 }

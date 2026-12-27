@@ -52,8 +52,11 @@ func runLocalSub(ctx context.Context, sub string, args []string, getenv func(str
 
 func localDoctor(ctx context.Context, data, addr string, offline bool, getenv func(string) string, out io.Writer) int {
 	// Settings in local.env apply to the doctor as they do to the server.
-	_, _ = localapp.LoadEnvFile(data)
-	checks := localapp.Doctor(ctx, localapp.DoctorOptions{DataDir: data, Addr: addr, Getenv: os.Getenv, SkipModels: offline})
+	if _, err := localapp.LoadEnvFile(data); err != nil {
+		fmt.Fprintln(out, "harness local doctor: could not load local settings")
+		return 1
+	}
+	checks := localapp.Doctor(ctx, localapp.DoctorOptions{DataDir: data, Addr: addr, Getenv: getenv, SkipModels: offline})
 	fails := 0
 	for _, c := range checks {
 		fmt.Fprintf(out, "[%-4s] %-16s %s\n", c.Level, c.Name, c.Detail)
@@ -96,7 +99,7 @@ func localInit(ctx context.Context, data, provider string, getenv func(string) s
 		return strings.TrimSpace(line)
 	}
 	if provider == "" {
-		fmt.Fprintln(stdout, "Model provider:\n  1) Anthropic\n  2) OpenAI-compatible (OpenAI, DeepSeek, vLLM, Ollama, ...)\n  3) Gemini\n  4) none (built-in rule-based model, works offline)")
+		fmt.Fprintln(stdout, "Model provider:\n  1) Anthropic\n  2) OpenAI-compatible (OpenAI, DeepSeek, vLLM, Ollama, ...)\n  3) Gemini\n  4) skip model setup")
 		switch ask("choose", "1") {
 		case "1", "anthropic":
 			provider = localapp.ProviderAnthropic
@@ -104,8 +107,11 @@ func localInit(ctx context.Context, data, provider string, getenv func(string) s
 			provider = localapp.ProviderOpenAI
 		case "3", "gemini":
 			provider = localapp.ProviderGemini
-		default:
+		case "4", "none":
 			provider = "none"
+		default:
+			fmt.Fprintln(stderr, "harness local init: invalid provider selection")
+			return 2
 		}
 	}
 	upd := map[string]string{}
@@ -133,6 +139,10 @@ func localInit(ctx context.Context, data, provider string, getenv func(string) s
 		base := ask("base URL (including /v1)", firstNonEmpty(getenv("HARNESS_OPENAI_BASE_URL"), "https://api.openai.com/v1"))
 		k := keyFor("HARNESS_OPENAI_API_KEY", "API key (empty if the endpoint needs none)")
 		model := ask("model name", getenv("HARNESS_OPENAI_MODEL"))
+		if strings.TrimSpace(model) == "" {
+			fmt.Fprintln(stderr, "harness local init: an OpenAI-compatible model name is required")
+			return 2
+		}
 		upd["HARNESS_OPENAI_BASE_URL"], upd["HARNESS_OPENAI_API_KEY"], upd["HARNESS_OPENAI_MODEL"] = base, k, model
 		probe = &localapp.Provider{Kind: provider, BaseURL: base, Key: k}
 	case "none":
@@ -161,7 +171,10 @@ func localInit(ctx context.Context, data, provider string, getenv func(string) s
 		fmt.Fprintln(stderr, "harness local init:", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "saved to %s (mode 0600)\nnext: harness local   then, in another terminal: harness chat\n", filepath.Join(data, localapp.EnvFileName))
+	fmt.Fprintf(stdout, "saved to %s (mode 0600)\n", filepath.Join(data, localapp.EnvFileName))
+	if probe != nil {
+		fmt.Fprintln(stdout, "next: harness local   then, in another terminal: harness chat")
+	}
 	return 0
 }
 

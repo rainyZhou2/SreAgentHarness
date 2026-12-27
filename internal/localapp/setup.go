@@ -3,6 +3,7 @@ package localapp
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go-sre-harness/internal/plugin"
 )
 
 // EnvFileName is the file `harness local init` writes model settings to
@@ -178,21 +181,25 @@ func ProbeProvider(ctx context.Context, hc *http.Client, kind, baseURL, key stri
 	}
 }
 
-// ConfiguredProviders lists the model providers the environment selects, as
-// buildGateway reads them.
-func ConfiguredProviders(getenv func(string) string) []Provider {
-	var ps []Provider
-	if k := getenv("ANTHROPIC_API_KEY"); k != "" {
-		ps = append(ps, Provider{ProviderAnthropic, getenv("HARNESS_ANTHROPIC_BASE_URL"), k})
+func ConfiguredProviders(getenv func(string) string) ([]Provider, error) {
+	specs, err := plugin.ModelSpecs(getenv)
+	if err != nil {
+		return nil, err
 	}
-	if u := getenv("HARNESS_OPENAI_BASE_URL"); u != "" {
-		ps = append(ps, Provider{ProviderOpenAI, u, getenv("HARNESS_OPENAI_API_KEY")})
+	providers := make([]Provider, 0, len(specs))
+	for _, spec := range specs {
+		p := Provider{Kind: spec.Name}
+		if err := json.Unmarshal(spec.Config, &p); err != nil {
+			return nil, fmt.Errorf("decode %s configuration: %w", spec.Name, err)
+		}
+		providers = append(providers, p)
 	}
-	if k := getenv("GEMINI_API_KEY"); k != "" {
-		ps = append(ps, Provider{ProviderGemini, getenv("HARNESS_GEMINI_BASE_URL"), k})
-	}
-	return ps
+	return providers, nil
 }
 
 // Provider is one configured model provider.
-type Provider struct{ Kind, BaseURL, Key string }
+type Provider struct {
+	Kind    string `json:"-"`
+	BaseURL string `json:"base_url"`
+	Key     string `json:"api_key"`
+}
