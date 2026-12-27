@@ -195,14 +195,22 @@ jobs:
           fi
       - name: Offline approval and recovery contract
         run: BASE_URL= scripts/work/demo.sh
-      - name: load (SQLite)
-        run: ./harness work-bench load -budget bench/load-budget.json -out .tmp/release-proof/load-sqlite.json
+      - name: load (SQLite, tmpfs latency budget)
+        env:
+          TMPDIR: /dev/shm
+        run: |
+          test "$(stat -f -c %T "$TMPDIR")" = tmpfs
+          ./harness work-bench load -budget bench/load-budget.json -out .tmp/release-proof/load-sqlite.json
       - name: load (PostgreSQL)
         env:
           HARNESS_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
         run: |
           ./harness migrate
           ./harness work-bench load -store postgres -budget bench/load-budget.json -out .tmp/release-proof/load-postgres.json
+      - name: load (SQLite, runner disk)
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./harness work-bench load -out .tmp/release-proof/load-sqlite-disk.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

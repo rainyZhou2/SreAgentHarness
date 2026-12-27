@@ -375,6 +375,8 @@ harness work-bench load -budget bench/load-budget.json            # 临时 SQLit
 HARNESS_DATABASE_URL=postgres://localhost/scratch harness work-bench load -store postgres -works 2000 -events 20000
 ```
 
+CI 对 SQLite 执行两次相同的压测。延迟门禁将临时数据库和 WAL 放在 Linux tmpfs 上（`TMPDIR=/dev/shm`），避免运行器磁盘延迟干扰控制面测量。`bench-results` 中的 `load-sqlite.json` 记录门禁结果，`load-sqlite-disk.json` 记录运行器临时磁盘上的结果。两次压测出现操作错误都会失败，磁盘延迟仅供排查。要验证部署卷的延迟预算，请将 `TMPDIR` 指向该卷上的目录，再执行上面带 `-budget` 的命令。
+
 `-store postgres` 请指向已迁移的临时库：压测会以租户 `load` 写入 Work、事件和事实。
 
 未设置数据库时，数据库相关测试自动跳过。真实模型 tool-call 探针会调用实际 Provider，并在模型没有返回合法 `submit_flow` 计划时以非零退出：

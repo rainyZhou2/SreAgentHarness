@@ -472,6 +472,8 @@ harness work-bench load -budget bench/load-budget.json            # temporary SQ
 HARNESS_DATABASE_URL=postgres://localhost/scratch harness work-bench load -store postgres -works 2000 -events 20000
 ```
 
+CI runs the SQLite workload twice. The latency gate uses a temporary database and WAL on Linux tmpfs (`TMPDIR=/dev/shm`) to isolate the control plane from runner disk latency. The `bench-results` artifact contains `load-sqlite.json` for that run and `load-sqlite-disk.json` for the same workload on the runner's temporary disk. Operation errors fail both runs. Disk latency is diagnostic. To check a deployment volume, set `TMPDIR` to a directory on that volume and run the command above with `-budget`.
+
 Point `-store postgres` at a migrated scratch database: the run writes Works, events and facts under tenant `load`.
 
 PostgreSQL tests (including the control-plane contract tests, which always run on SQLite too) read `HARNESS_PG_TEST_URL` and are skipped when it is unset; use a UTF-8 database, since full-text search on `SQL_ASCII` drops CJK text. The live planner probe exercises the real provider tool-call path (and exits non-zero if the model does not call `submit_flow` with a valid plan):
