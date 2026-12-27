@@ -63,7 +63,7 @@ scripts/release/check-chart.sh --kind-local
 
 The [release workflow](../.github/workflows/release.yml) accepts stable `vMAJOR.MINOR.PATCH` tags. It reuses CI, packages the CLI and desktop clients, publishes a multi-platform image to GHCR and attaches the chart, digest, checksums and benchmark evidence to the release. Verify package visibility and platform signing credentials before publishing.
 
-CI chooses the highest reachable stable version tag on a different commit. Before the first release it uses `d23a0de21988a6c3d5e4a12513fbd559f55a6e77`. Full Git history and tags are required. The candidate runs the old fixtures and the current suite. Compare work durations and costs with a 20% per-case tolerance. A missing required gate, lost verification, extra dispatch, incorrect negative control or stale report fails the check. The configuration proof uses local tier and cannot certify a production environment.
+CI chooses the highest reachable stable version tag on a different commit. Before the first release it uses `57226251853b454481b2bc69f6e43efef3a76e6f`. Full Git history and tags are required. The candidate runs the old fixtures and the current suite. Compare work durations and costs with a 20% per-case tolerance. A missing required gate, lost verification, extra dispatch, incorrect negative control or stale report fails the check. The configuration proof uses local tier and cannot certify a production environment.
 
 发布工作流仅接受正式版本标签。它会复用 CI，构建 CLI、桌面包和多架构镜像，并将 Helm 包、摘要、校验和及回放证据附在发布页。发版前请确认镜像可见性和各平台签名凭据。
 

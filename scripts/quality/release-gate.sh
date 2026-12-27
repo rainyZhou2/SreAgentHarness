@@ -11,7 +11,7 @@ if [[ $(git rev-parse --is-shallow-repository) != false ]]; then
 fi
 head=$(git rev-parse HEAD)
 tags=$(git tag --merged HEAD --sort=-version:refname --list 'v*')
-baseline=d23a0de21988a6c3d5e4a12513fbd559f55a6e77
+baseline=57226251853b454481b2bc69f6e43efef3a76e6f
 while IFS= read -r tag; do
   [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
   [[ $(git rev-parse "$tag^{commit}") != "$head" ]] || continue
