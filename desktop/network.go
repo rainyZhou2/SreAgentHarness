@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"go-sre-harness/desktop/harness"
@@ -71,37 +72,34 @@ func (a *App) applyNetwork(client *harness.Client, network NetworkSettings) erro
 // SetNetwork validates and saves proxy/CA settings. Existing connections pick
 // them up immediately; OIDC discovery uses them on the next refresh/login.
 func (a *App) SetNetwork(network NetworkSettings) error {
-	if _, err := a.buildTransport(network); err != nil {
+	transport, err := a.buildTransport(network)
+	if err != nil {
 		return err
 	}
+	httpClient := &http.Client{Transport: transport, Timeout: 30 * time.Second}
 	a.mu.Lock()
-	a.settings.Network = network
-	client := a.client
-	a.mu.Unlock()
-	if client != nil {
-		if err := a.applyNetwork(client, network); err != nil {
-			return err
-		}
-	}
-	a.mu.Lock()
-	oidcSettings := a.settings.OIDC
-	a.mu.Unlock()
-	if oidcSettings != nil {
-		httpClient, err := a.networkHTTP(network, 30*time.Second)
-		if err != nil {
-			return err
-		}
-		refreshed, err := oidcflow.New(oidcflow.Config{
-			Issuer: oidcSettings.Issuer, ClientID: oidcSettings.ClientID, HTTP: httpClient,
+	defer a.mu.Unlock()
+	next := a.settings
+	next.Network = network
+	var refreshed *oidcflow.Client
+	if id := next.OIDC; id != nil && a.oidcClient != nil {
+		refreshed, err = oidcflow.New(oidcflow.Config{
+			Issuer: id.Issuer, ClientID: id.ClientID, HTTP: httpClient,
 		})
 		if err != nil {
 			return err
 		}
-		a.mu.Lock()
-		a.oidcClient = refreshed
-		a.mu.Unlock()
 	}
-	return a.saveSettings()
+	if err := a.persistLocked(next); err != nil {
+		return err
+	}
+	if a.client != nil {
+		c := *a.client
+		c.HTTP, c.Stream = httpClient, &http.Client{Transport: transport}
+		a.client = &c
+	}
+	a.oidcClient = refreshed
+	return nil
 }
 
 // NetworkDiagnostics checks DNS, TCP, TLS and the control-plane health with the
@@ -111,21 +109,22 @@ func (a *App) NetworkDiagnostics() map[string]any {
 	network := a.settings.Network
 	serverURL := a.settings.ServerURL
 	a.mu.Unlock()
-	out := map[string]any{"proxy": network.ProxyURL, "ca_cert": network.CACertPath}
+	out := map[string]any{"ok": false}
 	client, err := a.networkHTTP(network, 10*time.Second)
 	if err != nil {
-		out["error"] = err.Error()
+		out["error"] = "network configuration unavailable"
 		return out
 	}
 	started := time.Now()
-	req, err := http.NewRequest(http.MethodGet, serverURL+"/healthz", nil)
-	if err != nil {
-		out["error"] = err.Error()
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(a.ctx, http.MethodGet, strings.TrimRight(serverURL, "/")+"/healthz", nil)
+	if err != nil || req.URL.User != nil || req.URL.RawQuery != "" || req.URL.Fragment != "" {
+		out["error"] = "invalid server URL"
 		return out
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		out["error"] = err.Error()
+		out["error"] = "health check failed"
 		return out
 	}
 	defer resp.Body.Close()

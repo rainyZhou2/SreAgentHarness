@@ -72,50 +72,29 @@ func (a *App) ConnectOIDC(serverURL, issuer, clientID string) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	a.oidcAccess = tokens.AccessToken
-	a.oidcExpiry = tokens.Expiry
-	a.mu.Unlock()
-	c, err := harness.New(serverURL, harness.Credentials{Mode: "bearer"})
+	c, who, err := a.verifyOIDC(ctx, serverURL, network, tokens.AccessToken)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.applyNetwork(c, network); err != nil {
-		return nil, err
-	}
-	c.TokenSource = a.oidcToken
-	var who map[string]any
-	if err := c.Get(a.ctx, "/api/whoami", &who); err != nil {
-		return nil, err
-	}
-	subject, _ := who["subject"].(string)
-	if subject == "" {
-		subject = tokens.Subject
+	identity := &OIDCSettings{
+		Issuer: strings.TrimRight(issuer, "/"), ClientID: clientID, Subject: who["subject"].(string),
 	}
 	a.mu.Lock()
-	a.client = c
-	a.locked = false
-	a.settings.ServerURL = serverURL
-	a.settings.Mode = "remote"
-	a.settings.SignedOut = false
-	a.settings.Creds = harness.Credentials{Mode: "bearer"}
-	a.settings.OIDC = &OIDCSettings{
-		Issuer: strings.TrimRight(issuer, "/"), ClientID: clientID, Subject: subject,
-	}
-	a.oidcClient = client
-	a.oidcRefresh = tokens.RefreshToken
-	a.oidcAccess = tokens.AccessToken
-	a.oidcExpiry = tokens.Expiry
-	a.mu.Unlock()
-	a.ensureOIDCRefresh()
-	if tokens.RefreshToken != "" {
-		_ = a.secrets.Set(oidcKeyService, oidcSecretUser(issuer, subject), tokens.RefreshToken)
-	}
-	if err := a.saveSettings(); err != nil {
+	next := a.settings
+	next.ServerURL, next.Mode, next.SignedOut = serverURL, "remote", false
+	next.Creds = harness.Credentials{Mode: "bearer"}
+	next.OIDC = identity
+	if err := a.persistLocked(next); err != nil {
+		a.mu.Unlock()
 		return nil, err
 	}
-	a.logEvent("info", "signed in to %s with OIDC as %s", serverURL, subject)
-	a.RefreshApprovals()
+	a.bindOIDCLocked(c, client, tokens)
+	a.mu.Unlock()
+	a.stopLocal()
+	a.saveRefresh(identity, tokens.RefreshToken)
+	a.ensureOIDCRefresh()
+	a.logEvent("info", "signed in with OIDC")
+	a.refreshApprovals()
 	return who, nil
 }
 
@@ -148,67 +127,107 @@ func (a *App) fetchAuthConfig(serverURL string) (publicAuthConfig, error) {
 	return cfg, nil
 }
 
-func (a *App) restoreOIDC() {
+func (a *App) verifyOIDC(ctx context.Context, serverURL string, network NetworkSettings, token string) (*harness.Client, map[string]any, error) {
+	c, err := harness.New(serverURL, harness.Credentials{Mode: "bearer", Token: token})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := a.applyNetwork(c, network); err != nil {
+		return nil, nil, err
+	}
+	var who map[string]any
+	if err := c.Get(ctx, "/api/whoami", &who); err != nil {
+		return nil, nil, err
+	}
+	if subject, _ := who["subject"].(string); strings.TrimSpace(subject) == "" {
+		return nil, nil, errors.New("OIDC session has no subject")
+	}
+	c.Creds.Token = ""
+	return c, who, nil
+}
+
+func (a *App) clearSessionLocked() {
+	if a.stopWatch != nil {
+		a.stopWatch()
+		a.stopWatch = nil
+	}
+	a.client, a.locked = nil, false
+	a.oidcClient, a.oidcRefresh = nil, ""
+	a.oidcAccess, a.oidcExpiry = "", time.Time{}
+}
+
+func (a *App) bindOIDCLocked(c *harness.Client, client *oidcflow.Client, tokens *oidcflow.Tokens) {
+	a.clearSessionLocked()
+	identity := *a.settings.OIDC
+	a.settings.OIDC = &identity
+	c.TokenSource = func() string {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.settings.OIDC != &identity || a.locked || a.settings.SignedOut {
+			return ""
+		}
+		return a.oidcAccess
+	}
+	a.client, a.oidcClient = c, client
+	a.oidcRefresh, a.oidcAccess, a.oidcExpiry = tokens.RefreshToken, tokens.AccessToken, tokens.Expiry
+}
+
+func (a *App) saveRefresh(identity *OIDCSettings, token string) {
+	if token == "" {
+		return
+	}
+	if err := a.secrets.Set(oidcKeyService, oidcSecretUser(identity.Issuer, identity.Subject), token); err != nil {
+		a.logEvent("warn", "OIDC refresh token could not be saved")
+	}
+}
+
+func (a *App) restoreOIDC() map[string]any {
 	a.mu.Lock()
 	settings := a.settings
 	a.mu.Unlock()
-	if settings.OIDC == nil || settings.OIDC.Issuer == "" || settings.OIDC.ClientID == "" {
-		return
+	if settings.SignedOut || settings.Mode != "remote" || settings.OIDC == nil || settings.OIDC.Issuer == "" || settings.OIDC.ClientID == "" {
+		return nil
 	}
 	refresh, err := a.secrets.Get(oidcKeyService, oidcSecretUser(settings.OIDC.Issuer, settings.OIDC.Subject))
 	if err != nil || refresh == "" {
-		return
+		return nil
 	}
 	network := settings.Network
 	httpClient, err := a.networkHTTP(network, 30*time.Second)
 	if err != nil {
-		return
+		return nil
 	}
 	client, err := oidcflow.New(oidcflow.Config{Issuer: settings.OIDC.Issuer, ClientID: settings.OIDC.ClientID, HTTP: httpClient})
 	if err != nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 	defer cancel()
 	tokens, err := client.Refresh(ctx, refresh)
 	if err != nil {
-		a.logEvent("warn", "OIDC session refresh failed: %v", err)
-		return
+		a.logEvent("warn", "OIDC session refresh failed")
+		return nil
+	}
+	c, who, err := a.verifyOIDC(ctx, settings.ServerURL, network, tokens.AccessToken)
+	if err != nil || who["subject"] != settings.OIDC.Subject {
+		a.logEvent("warn", "OIDC session restore failed")
+		return nil
+	}
+	if tokens.RefreshToken == "" {
+		tokens.RefreshToken = refresh
 	}
 	a.mu.Lock()
-	a.oidcAccess = tokens.AccessToken
-	a.oidcExpiry = tokens.Expiry
+	if a.settings.OIDC != settings.OIDC || a.settings.SignedOut || a.settings.Network != network {
+		a.mu.Unlock()
+		return nil
+	}
+	a.bindOIDCLocked(c, client, tokens)
 	a.mu.Unlock()
-	c, err := harness.New(settings.ServerURL, harness.Credentials{Mode: "bearer"})
-	if err != nil {
-		return
+	if tokens.RefreshToken != refresh {
+		a.saveRefresh(settings.OIDC, tokens.RefreshToken)
 	}
-	if err := a.applyNetwork(c, network); err != nil {
-		return
-	}
-	c.TokenSource = a.oidcToken
-	var who map[string]any
-	if err := c.Get(a.ctx, "/api/whoami", &who); err != nil {
-		a.logEvent("warn", "OIDC session restore failed: %v", err)
-		return
-	}
-	a.mu.Lock()
-	a.client = c
-	a.oidcClient = client
-	a.oidcRefresh = tokens.RefreshToken
-	a.oidcAccess = tokens.AccessToken
-	a.oidcExpiry = tokens.Expiry
-	a.mu.Unlock()
 	a.ensureOIDCRefresh()
-	if tokens.RefreshToken != "" {
-		_ = a.secrets.Set(oidcKeyService, oidcSecretUser(settings.OIDC.Issuer, settings.OIDC.Subject), tokens.RefreshToken)
-	}
-}
-
-func (a *App) oidcToken() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.oidcAccess
+	return who
 }
 
 func (a *App) ensureOIDCRefresh() {
@@ -247,10 +266,14 @@ func (a *App) refreshOIDC() {
 	defer cancel()
 	tokens, err := client.Refresh(ctx, refresh)
 	if err != nil {
-		a.logEvent("warn", "OIDC token refresh failed: %v", err)
+		a.logEvent("warn", "OIDC token refresh failed")
 		return
 	}
 	a.mu.Lock()
+	if a.locked || a.oidcClient != client || a.oidcRefresh != refresh {
+		a.mu.Unlock()
+		return
+	}
 	a.oidcAccess = tokens.AccessToken
 	a.oidcExpiry = tokens.Expiry
 	if tokens.RefreshToken != "" {
@@ -259,7 +282,7 @@ func (a *App) refreshOIDC() {
 	settings := a.settings
 	a.mu.Unlock()
 	if settings.OIDC != nil && tokens.RefreshToken != "" {
-		_ = a.secrets.Set(oidcKeyService, oidcSecretUser(settings.OIDC.Issuer, settings.OIDC.Subject), tokens.RefreshToken)
+		a.saveRefresh(settings.OIDC, tokens.RefreshToken)
 	}
 }
 

@@ -1,9 +1,6 @@
 package main
 
-import (
-	"errors"
-	"time"
-)
+import "errors"
 
 // Lock clears the in-memory OIDC access token while keeping the refresh token
 // in the OS keychain. Only SSO sessions can be unlocked without re-entering a token.
@@ -13,13 +10,8 @@ func (a *App) Lock() error {
 		a.mu.Unlock()
 		return errors.New("locking requires an SSO session")
 	}
-	a.mu.Unlock()
-	a.UnwatchRun()
-	a.mu.Lock()
+	a.clearSessionLocked()
 	a.locked = true
-	a.client = nil
-	a.oidcAccess = ""
-	a.oidcExpiry = time.Time{}
 	a.mu.Unlock()
 	a.logEvent("info", "session locked")
 	return nil
@@ -33,21 +25,11 @@ func (a *App) Unlock() (map[string]any, error) {
 	if !locked {
 		return nil, errors.New("session is not locked")
 	}
-	a.restoreOIDC()
-	a.mu.Lock()
-	client := a.client
-	a.mu.Unlock()
-	if client == nil {
+	who := a.restoreOIDC()
+	if who == nil {
 		return nil, errors.New("session refresh failed; sign in again")
 	}
-	var who map[string]any
-	if err := client.Get(a.ctx, "/api/whoami", &who); err != nil {
-		return nil, err
-	}
-	a.mu.Lock()
-	a.locked = false
-	a.mu.Unlock()
-	a.RefreshApprovals()
+	a.refreshApprovals()
 	return who, nil
 }
 

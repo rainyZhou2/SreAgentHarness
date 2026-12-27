@@ -63,7 +63,7 @@ type App struct {
 	settings    Settings
 	client      *harness.Client
 	cursorStore eventcursor.Store
-	watchRun    string
+	events      eventLog
 	stopWatch   context.CancelFunc
 
 	// emit delivers an event to the UI (Wails runtime events in the window,
@@ -115,7 +115,11 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.settings.Creds.Token = ""
 	if a.settings.Mode != "local" && a.settings.Creds.Mode == "dev" && !a.settings.SignedOut {
-		a.client, _ = harness.New(a.settings.ServerURL, a.settings.Creds)
+		if c, err := harness.New(a.settings.ServerURL, a.settings.Creds); err == nil && a.applyNetwork(c, a.settings.Network) == nil {
+			a.client = c
+		} else {
+			a.logEvent("warn", "saved connection could not be restored")
+		}
 	}
 	if a.settings.Mode == "remote" && a.settings.OIDC != nil && !a.settings.SignedOut {
 		a.restoreOIDC()
@@ -159,13 +163,17 @@ func (a *App) Connect(s Settings) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.Network == (NetworkSettings{}) {
+		s.Network = a.GetSettings().Network
+	}
+	if err := a.applyNetwork(c, s.Network); err != nil {
+		return nil, err
+	}
 	var who map[string]any
 	if err := c.Get(a.ctx, "/api/whoami", &who); err != nil {
-		a.logEvent("error", "sign in to %s failed: %v", s.ServerURL, err)
+		a.logEvent("error", "sign-in failed")
 		return nil, fmt.Errorf("cannot sign in: %w", err)
 	}
-	a.UnwatchRun()
-	a.stopLocal()
 	a.mu.Lock()
 	// The connection dialog carries only the connection; keep the rest.
 	if s.Language == "" {
@@ -177,45 +185,46 @@ func (a *App) Connect(s Settings) (map[string]any, error) {
 	if s.ModelProvider == "" {
 		s.ModelProvider, s.ModelBaseURL, s.ModelName = a.settings.ModelProvider, a.settings.ModelBaseURL, a.settings.ModelName
 	}
-	if s.Network == (NetworkSettings{}) {
-		s.Network = a.settings.Network
-	}
-	if err := a.applyNetwork(c, s.Network); err != nil {
+	old := a.settings.OIDC
+	s.Mode, s.OIDC, s.Creds.Token = "remote", nil, ""
+	s.Preferences, s.SignedOut = a.settings.Preferences, false
+	if err := a.persistLocked(s); err != nil {
+		a.mu.Unlock()
 		return nil, err
 	}
-	if old := a.settings.OIDC; old != nil {
+	a.clearSessionLocked()
+	a.client = c
+	a.mu.Unlock()
+	a.stopLocal()
+	if old != nil {
 		_ = a.secrets.Delete(oidcKeyService, oidcSecretUser(old.Issuer, old.Subject))
 	}
-	s.Mode = "remote"
-	s.OIDC = nil
-	s.Preferences, s.SignedOut = a.settings.Preferences, false
-	a.client, a.settings = c, s
-	a.locked = false
-	a.oidcClient, a.oidcRefresh = nil, ""
-	a.oidcAccess, a.oidcExpiry = "", time.Time{}
-	a.mu.Unlock()
-	a.saveSettings()
-	a.logEvent("info", "signed in to %s as %v (%s)", s.ServerURL, who["subject"], s.Creds.Mode)
-	a.RefreshApprovals()
+	a.logEvent("info", "signed in")
+	a.refreshApprovals()
 	return who, nil
 }
 
 // SetLanguage saves the interface language ("en" or "zh").
 func (a *App) SetLanguage(lang string) error {
-	if lang != "en" && lang != "zh" {
+	if lang != "" && lang != "en" && lang != "zh" {
 		return fmt.Errorf("unsupported language %q", lang)
 	}
 	a.mu.Lock()
-	a.settings.Language = lang
-	a.mu.Unlock()
-	return a.saveSettings()
+	defer a.mu.Unlock()
+	next := a.settings
+	next.Language = lang
+	return a.persistLocked(next)
 }
 
 // saveSettings writes the settings without the token.
 func (a *App) saveSettings() error {
 	a.mu.Lock()
-	saved := a.settings
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	return a.persistLocked(a.settings)
+}
+
+func (a *App) persistLocked(next Settings) error {
+	saved := next
 	saved.Creds.Token = ""
 	b, err := json.MarshalIndent(saved, "", "  ")
 	if err != nil {
@@ -224,7 +233,29 @@ func (a *App) saveSettings() error {
 	if err := os.MkdirAll(filepath.Dir(settingsPath()), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(settingsPath(), b, 0o600)
+	if err := writePrivateFile(settingsPath(), b); err != nil {
+		return err
+	}
+	a.settings = next
+	return nil
+}
+
+func writePrivateFile(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".desktop-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 // zh reports whether the user chose Chinese.
@@ -270,14 +301,6 @@ func (a *App) get(path string) (map[string]any, error) {
 
 // Whoami returns the authenticated principal.
 func (a *App) Whoami() (map[string]any, error) { return a.get("/api/whoami") }
-
-// ListSessions lists the tenant's conversations, most recently used first.
-func (a *App) ListSessions(limit int) (map[string]any, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	return a.get(fmt.Sprintf("/api/sessions?limit=%d", limit))
-}
 
 // CreateSession starts a conversation; an empty profile lets the server
 // choose its automatic routing mode.
@@ -376,22 +399,15 @@ func (a *App) Transcript(sessionID string) (map[string]any, error) {
 	return map[string]any{"view": raw, "branch_id": branch, "turns": out}, nil
 }
 
-// SendMessage submits a turn; the server queues it if a turn is running.
-func (a *App) SendMessage(sessionID, text string) (map[string]any, error) {
+// RunView gathers what the chat shows for one run: the run and result, its
+// steps with inputs and outputs, flow and cost.
+func (a *App) RunView(runID string) (map[string]any, error) {
 	c, err := a.c()
 	if err != nil {
 		return nil, err
 	}
-	body := map[string]any{"text": text, "client_request_id": harness.NewKey()}
-	var out map[string]any
-	return out, c.Do(a.ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(sessionID)+"/turns", body, &out)
-}
-
-// RunView gathers what the chat shows for one run: the run and result, its
-// steps with inputs and outputs, approvals and cost.
-func (a *App) RunView(runID string) (map[string]any, error) {
 	base := "/api/runs/" + url.PathEscape(runID)
-	parts := map[string]string{"run": base, "steps": base + "/steps?expand=io", "approvals": base + "/approvals", "cost": base + "/cost",
+	parts := map[string]string{"run": base, "steps": base + "/steps?expand=io", "cost": base + "/cost",
 		"flow": base + "/flow"}
 	out := map[string]any{}
 	var mu sync.Mutex
@@ -401,12 +417,16 @@ func (a *App) RunView(runID string) (map[string]any, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			v, err := a.get(path)
+			var v map[string]any
+			err := c.Get(a.ctx, path, &v)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
+				var apiErr *harness.APIError
 				if key == "run" {
 					firstErr = err
+				} else if key != "flow" || !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+					out["partial"] = true
 				}
 				return
 			}
@@ -447,7 +467,7 @@ func (a *App) Command(runID string, req CommandRequest) (map[string]any, error) 
 	}
 	var out map[string]any
 	if err := c.Do(a.ctx, http.MethodPost, "/api/runs/"+url.PathEscape(runID)+"/commands", body, &out); err != nil {
-		a.logEvent("warn", "command %s on run %s failed: %v", req.Type, runID, err)
+		a.logEvent("warn", "run command failed")
 		return nil, err
 	}
 	return out, nil
@@ -466,23 +486,34 @@ func (a *App) Plugins() (map[string]any, error) { return a.get("/api/admin/plugi
 // as "run:event" ({run_id, event}) and model deltas as "run:delta"
 // ({run_id, delta}); it replaces any previous watch.
 func (a *App) WatchRun(runID string, afterSeq int64) error {
-	c, err := a.c()
-	if err != nil {
-		return err
+	a.mu.Lock()
+	c := a.client
+	if c == nil {
+		a.mu.Unlock()
+		return errors.New("not connected")
 	}
+	if a.stopWatch != nil {
+		a.stopWatch()
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.stopWatch = cancel
+	a.mu.Unlock()
 	var who struct {
 		Tenant  string `json:"tenant"`
 		Subject string `json:"subject"`
 	}
-	if err := c.Get(a.ctx, "/api/whoami", &who); err != nil {
+	if err := c.Get(ctx, "/api/whoami", &who); err != nil {
+		cancel()
 		return fmt.Errorf("load event cursor identity: %w", err)
 	}
 	a.mu.Lock()
 	store := a.cursorStore
 	a.mu.Unlock()
 	if store == nil {
+		var err error
 		store, err = eventcursor.NewFileStore(filepath.Join(filepath.Dir(settingsPath()), "cursors"))
 		if err != nil {
+			cancel()
 			return err
 		}
 		a.mu.Lock()
@@ -493,20 +524,16 @@ func (a *App) WatchRun(runID string, afterSeq int64) error {
 		}
 		a.mu.Unlock()
 	}
-	a.UnwatchRun()
-	ctx, cancel := context.WithCancel(a.ctx)
-	a.mu.Lock()
-	a.watchRun, a.stopWatch = runID, cancel
-	a.mu.Unlock()
 	identity := harness.SubscriptionIdentity{ServerURL: c.BaseURL, TenantID: who.Tenant, SubjectID: who.Subject}
 	go func() {
+		defer cancel()
 		err := c.StreamEventsPersistent(ctx, runID, afterSeq, store, identity, func(e harness.Event) {
 			a.emit("run:event", map[string]any{"run_id": runID, "event": e})
 		}, func(d harness.Delta) {
 			a.emit("run:delta", map[string]any{"run_id": runID, "delta": d})
 		})
 		if err != nil && ctx.Err() == nil {
-			a.logEvent("warn", "event stream of run %s stopped: %v", runID, err)
+			a.logEvent("warn", "run event stream stopped")
 			a.emit("run:stream-error", map[string]any{"run_id": runID, "error": err.Error()})
 		}
 	}()
@@ -519,7 +546,7 @@ func (a *App) UnwatchRun() {
 	defer a.mu.Unlock()
 	if a.stopWatch != nil {
 		a.stopWatch()
-		a.stopWatch, a.watchRun = nil, ""
+		a.stopWatch = nil
 	}
 }
 
@@ -598,11 +625,9 @@ func (a *App) SetToolEnabled(name string, enabled bool) (map[string]any, error) 
 	return out, c.Do(a.ctx, http.MethodPut, "/api/tools/"+url.PathEscape(name), map[string]any{"enabled": enabled}, &out)
 }
 
-var extKinds = map[string]bool{"mcp-servers": true, "http-tools": true, "skills": true, "models": true}
+var extKinds = map[string]bool{"mcp-servers": true, "http-tools": true, "skills": true, "models": true, "web-tools": true}
 
-// PutExtension creates or replaces an extension (admin). kind is
-// mcp-servers, http-tools or skills; expectedVersion 0 means create-only,
-// a positive value is an optimistic-concurrency check.
+// PutExtension checks the current version. Zero means create only.
 func (a *App) PutExtension(kind, name string, spec map[string]any, enabled bool, expectedVersion int64) (map[string]any, error) {
 	if !extKinds[kind] {
 		return nil, fmt.Errorf("unknown extension kind %q", kind)

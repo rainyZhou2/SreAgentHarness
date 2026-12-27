@@ -27,6 +27,13 @@ export interface NetworkSettings {
   ca_cert_path?: string;
 }
 
+export interface DesktopPreferences {
+  theme: "" | "light" | "dark";
+  no_glass: boolean;
+  notify_off: boolean;
+  poll_seconds: number;
+}
+
 export interface Settings {
   server_url: string;
   creds: Credentials;
@@ -144,6 +151,8 @@ export interface ActionChangePreview {
 }
 
 export interface ActionApprovalCard {
+  state?: string;
+  expires_at?: string;
   action_id: string;
   work_id?: string;
   generation?: number;
@@ -216,6 +225,7 @@ export interface WorkSummary {
 }
 
 export interface WorkViewData {
+  history?: import("./workflow").WorkHistory;
   incident?: IncidentHandoff;
   work: WorkSummary;
   waiting_on?: string;
@@ -250,6 +260,10 @@ export interface ParsedTranscript {
 }
 
 export interface ToolInfo {
+  input_schema?: unknown;
+  target_arg?: string;
+  source?: string;
+  trust?: string;
   name: string;
   description?: string;
   risk?: string;
@@ -516,12 +530,40 @@ export interface RuntimeEvents {
 export type RuntimeEventName = keyof RuntimeEvents;
 
 export interface WailsRuntime {
+  WindowSetLightTheme?(): void;
+  WindowSetDarkTheme?(): void;
+  WindowSetSystemDefaultTheme?(): void;
   EventsOn?(name: string, handler: (data: unknown) => void): (() => void) | void;
   EventsOff?(name: string, ...additional: string[]): void;
 }
 
 /** The exported Go methods the desktop shell provides on `window.go.main.App`. */
 export interface AppBridge {
+  Plugins(): Promise<unknown>;
+  Capabilities(days: number): Promise<unknown>;
+  GraphSearch(q: string, kinds: string[], limit: number): Promise<unknown>;
+  GraphNeighborhood(ref: string, depth: number): Promise<unknown>;
+  GraphRelate(src: string, dst: string, relation: string, weight: number): Promise<unknown>;
+  GraphUnrelate(src: string, dst: string, relation: string): Promise<void>;
+  ProbeMCP(name: string, spec: Record<string, unknown> | null): Promise<unknown>;
+  LearnedMemoriesPage(status: string, query: string, cursor: string): Promise<unknown>;
+  CurationSuggestions(): Promise<unknown>;
+  ApproveMemory(id: string, expectedVersion: number): Promise<void>;
+  ReviewMemory(id: string, expectedStatus: string, decision: string, reason: string): Promise<void>;
+  ReviseMemory(id: string, expectedVersion: number, title: string, content: string, reason: string, evidenceRefs: string[]): Promise<unknown>;
+  RunCuration(): Promise<unknown>;
+  DecideCuration(id: string, decision: string, reason: string): Promise<void>;
+  RunView(runID: string): Promise<unknown>;
+  ProvideInput(runID: string, expectedVersion: number, value: unknown): Promise<unknown>;
+  ReconcileAction(actionID: string): Promise<unknown>;
+  ResolveAction(actionID: string, applied: boolean, comment: string): Promise<unknown>;
+  WorkPostmortem(id: string): Promise<string>;
+  CreatePostmortem(id: string): Promise<unknown>;
+  SetPreferences(preferences: DesktopPreferences): Promise<void>;
+  About(): Promise<unknown>;
+  RecentLog(limit: number): Promise<unknown>;
+  ExportDiagnostics(): Promise<string>;
+  LocalStatus(): Promise<unknown>;
   GetSettings(): Promise<unknown>;
   Extensions(): Promise<unknown>;
   Tools(): Promise<unknown>;
@@ -538,8 +580,7 @@ export interface AppBridge {
   NetworkDiagnostics(): Promise<unknown>;
   ConnectLocal(): Promise<unknown>;
   Whoami(): Promise<unknown>;
-  ListSessions(limit: number): Promise<unknown>;
-  SearchSessions(status: string, q: string, limit: number): Promise<unknown>;
+  SearchSessions(status: string, q: string, limit: number, cursor: string): Promise<unknown>;
   CreateSession(title: string, profileID: string): Promise<unknown>;
   RenameSession(id: string, title: string): Promise<unknown>;
   ArchiveSession(id: string, archived: boolean): Promise<unknown>;
@@ -587,17 +628,7 @@ export interface AppBridge {
     intentHash: string,
     comment: string,
   ): Promise<unknown>;
-  ActionApprovalCard?(actionID: string): Promise<unknown>;
-  WorkExperience?(id: string): Promise<unknown>;
-  RecallRunbooks?(
-    subject: string,
-    alertType: string,
-    environment: string,
-    fingerprint: string,
-    recallOnly: boolean,
-  ): Promise<unknown>;
   Transcript(sessionID: string): Promise<unknown>;
-  SendMessage(sessionID: string, text: string): Promise<unknown>;
   SendTurn(sessionID: string, text: string, context: TurnContext): Promise<unknown>;
   GetRunProjection(runID: string): Promise<unknown>;
   WatchRun(runID: string, afterSeq: number): Promise<void>;
@@ -606,7 +637,7 @@ export interface AppBridge {
   OpenURL(raw: string): Promise<void>;
   AttachmentImage(runID: string, index: number): Promise<string>;
   SaveAttachment(runID: string, index: number, suggested: string): Promise<string>;
-  SetLanguage?(lang: "en" | "zh"): Promise<void>;
+  SetLanguage(lang: "" | "en" | "zh"): Promise<void>;
 }
 
 export interface GoBindings {

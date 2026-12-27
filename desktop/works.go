@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"go-sre-harness/desktop/harness"
 )
@@ -41,8 +43,19 @@ func (a *App) WorkView(id string) (map[string]any, error) {
 	if strings.TrimSpace(id) == "" {
 		return nil, errors.New(a.tr("work id is required", "缺少 Work ID"))
 	}
+	c, err := a.c()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+	defer cancel()
+	get := func(path string) (map[string]any, error) {
+		var out map[string]any
+		err := c.Get(ctx, path, &out)
+		return out, err
+	}
 	base := "/api/works/" + url.PathEscape(id)
-	w, err := a.get(base)
+	w, err := get(base)
 	if err != nil {
 		return nil, err
 	}
@@ -51,17 +64,14 @@ func (a *App) WorkView(id string) (map[string]any, error) {
 	for key, path := range map[string]string{
 		"view":       base + "/view",
 		"events":     base + "/events?limit=500",
-		"actions":    base + "/actions",
+		"actions":    base + "/actions?include=approval_cards",
 		"outcomes":   base + "/outcomes",
 		"hypotheses": base + "/hypotheses",
-		"evidence":   base + "/evidence",
-		"runs":       base + "/runs",
-		"watches":    base + "/watches",
 		"evaluation": base + "/evaluation",
 	} {
-		v, err := a.get(path)
+		v, err := get(path)
 		if err != nil {
-			errs[key] = err.Error()
+			errs[key] = "unavailable"
 			continue
 		}
 		if key == "view" {
@@ -69,42 +79,29 @@ func (a *App) WorkView(id string) (map[string]any, error) {
 			continue
 		}
 		out[key] = v["items"]
+		if key == "actions" {
+			cards, included := v["approval_cards"]
+			if !included {
+				cards = pendingApprovalCards(asList(v["items"]), get)
+			}
+			out["approval_cards"] = cards
+		}
 	}
 	if len(errs) > 0 {
 		out["errors"] = errs
-	}
-	// Enrich actions with structured approval diff cards (optional per action).
-	if actionsList, ok := out["actions"].([]any); ok && len(actionsList) > 0 {
-		cards := map[string]any{}
-		for _, item := range actionsList {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			aid, _ := m["id"].(string)
-			if strings.TrimSpace(aid) == "" {
-				continue
-			}
-			if card, cerr := a.get("/api/actions/" + url.PathEscape(aid) + "/approval-card"); cerr == nil && card != nil {
-				cards[aid] = card
-			}
-		}
-		if len(cards) > 0 {
-			out["approval_cards"] = cards
-		}
 	}
 	// Attach root incident 4-dimension attribution & invalidated strategy warnings when available.
 	kind, _ := w["kind"].(string)
 	parentID, _ := w["parent_work_id"].(string)
 	if (kind == "incident" || kind == "ai_infra") && parentID == "" {
-		if exp, xerr := a.get(base + "/experience"); xerr == nil && exp != nil {
+		if exp, xerr := get(base + "/experience"); xerr == nil && exp != nil {
 			out["experience"] = exp
 		}
 		q := url.Values{}
 		if kind != "" {
 			q.Set("kind", kind)
 		}
-		if metricsResp, merr := a.get("/api/incident-metrics?" + q.Encode()); merr == nil && metricsResp != nil {
+		if metricsResp, merr := get("/api/incident-metrics?" + q.Encode()); merr == nil && metricsResp != nil {
 			if rep, ok := metricsResp["report"].(map[string]any); ok {
 				if inv, ok := rep["invalidated_recommendations"]; ok && inv != nil {
 					out["invalidated_recommendations"] = inv
@@ -113,6 +110,23 @@ func (a *App) WorkView(id string) (map[string]any, error) {
 		}
 	}
 	return out, nil
+}
+
+// Servers without inline cards only need separate reads for pending decisions.
+func pendingApprovalCards(actions []any, get func(string) (map[string]any, error)) map[string]any {
+	cards := map[string]any{}
+	for _, item := range actions {
+		rec, _ := item.(map[string]any)
+		id, _ := rec["id"].(string)
+		if rec["state"] != "WAITING_APPROVAL" || id == "" {
+			continue
+		}
+		card, err := get("/api/actions/" + url.PathEscape(id) + "/approval-card")
+		if err == nil {
+			cards[id] = card
+		}
+	}
+	return cards
 }
 
 // WorkCommand sends a Work command (pause, resume, cancel, replan, resolve,
@@ -129,72 +143,25 @@ func (a *App) WorkCommand(id, typ string, payload map[string]any, expectedVersio
 	if reason != "" {
 		body["reason"] = reason
 	}
-	h := http.Header{}
 	if expectedVersion <= 0 {
-		cur, err := a.get("/api/works/" + url.PathEscape(id))
-		if err != nil {
-			return nil, err
-		}
-		if v, ok := cur["version"].(float64); ok && v > 0 {
-			expectedVersion = int64(v)
-		}
+		return nil, errors.New(a.tr("reload the Work before making a change", "请刷新任务后重试"))
 	}
-	if expectedVersion > 0 {
-		h.Set("If-Match", strconv.Quote(strconv.FormatInt(expectedVersion, 10)))
-	}
+	h := http.Header{}
+	h.Set("If-Match", strconv.Quote(strconv.FormatInt(expectedVersion, 10)))
 	var out map[string]any
 	if err := c.DoWith(a.ctx, http.MethodPost, "/api/works/"+url.PathEscape(id)+"/commands", h, body, &out); err != nil {
-		a.logEvent("warn", "work command %s on %s failed: %v", typ, id, err)
+		a.logEvent("warn", "work command failed")
 		return nil, err
 	}
 	return out, nil
 }
 
-// ActionApprovalCard returns the structured field diff, dry-run provenance and
-// verification window bound to an action's pinned intent hash.
-func (a *App) ActionApprovalCard(actionID string) (map[string]any, error) {
-	if strings.TrimSpace(actionID) == "" {
-		return nil, errors.New(a.tr("action id is required", "缺少 Action ID"))
-	}
-	return a.get("/api/actions/" + url.PathEscape(actionID) + "/approval-card")
-}
-
-// WorkExperience returns the 4-dimension action contribution and review state of a root incident Work.
-func (a *App) WorkExperience(id string) (map[string]any, error) {
-	if strings.TrimSpace(id) == "" {
-		return nil, errors.New(a.tr("work id is required", "缺少 Work ID"))
-	}
-	return a.get("/api/works/" + url.PathEscape(id) + "/experience")
-}
-
-// RecallRunbooks queries active, reviewed, redacted and non-revoked runbooks for the caller's scope.
-func (a *App) RecallRunbooks(subject, alertType, environment, fingerprint string, recallOnly bool) (map[string]any, error) {
-	q := url.Values{}
-	if subject = strings.TrimSpace(subject); subject != "" {
-		q.Set("subject", subject)
-	}
-	if alertType = strings.TrimSpace(alertType); alertType != "" {
-		q.Set("alert_type", alertType)
-	}
-	if environment = strings.TrimSpace(environment); environment != "" {
-		q.Set("environment", environment)
-	}
-	if fingerprint = strings.TrimSpace(fingerprint); fingerprint != "" {
-		q.Set("fingerprint", fingerprint)
-	}
-	if recallOnly {
-		q.Set("recall", "true")
-	}
-	path := "/api/runbooks"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
-	}
-	return a.get(path)
-}
-
 // DecideAction approves or rejects a controlled action. The intent hash
 // binds the decision to the plan the user saw.
 func (a *App) DecideAction(actionID string, approve bool, intentHash, comment string) (map[string]any, error) {
+	if strings.TrimSpace(actionID) == "" || strings.TrimSpace(intentHash) == "" {
+		return nil, errors.New(a.tr("action and intent hash are required", "缺少动作或意图摘要"))
+	}
 	decision := "approve"
 	if !approve {
 		decision = "reject"

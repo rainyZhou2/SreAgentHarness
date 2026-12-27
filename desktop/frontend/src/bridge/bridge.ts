@@ -5,7 +5,6 @@ import {
 } from "./errors";
 import { parseProjection } from "./projection";
 import {
-  parseApprovalCard,
   parseApprovals,
   parseAudit,
   parseCreateSession,
@@ -180,12 +179,8 @@ export const bridge = {
     return parseWhoami(await getAppBridge().Whoami());
   },
 
-  async listSessions(): Promise<ParsedSessionList> {
-    return parseSessions(await getAppBridge().ListSessions(100));
-  },
-
-  async searchSessions(status: string, q: string): Promise<ParsedSessionList> {
-    return parseSessions(await getAppBridge().SearchSessions(status, q, 100));
+  async searchSessions(status: string, q: string, cursor: string): Promise<ParsedSessionList> {
+    return parseSessions(await getAppBridge().SearchSessions(status, q, 100, cursor));
   },
 
   async createSession(title: string): Promise<{ id: string }> {
@@ -228,10 +223,6 @@ export const bridge = {
     return parseTranscript(await getAppBridge().Transcript(sessionID));
   },
 
-  async sendMessage(sessionID: string, text: string): Promise<{ turnID?: string; runID?: string }> {
-    return parseSendMessage(await getAppBridge().SendMessage(sessionID, text));
-  },
-
   async sendTurn(
     sessionID: string,
     text: string,
@@ -267,9 +258,17 @@ export const bridge = {
     payload: Record<string, unknown> = {},
     reason = "",
   ): Promise<CommandResult> {
-    return parseCommandResult(
+    const result = parseCommandResult(
       await getAppBridge().WorkCommand(id, type, payload, expectedVersion, reason),
     );
+    // The Work endpoint returns the updated Work, while run commands return a receipt.
+    const work = result.raw;
+    if (result.status === "UNKNOWN" && work.id === id && typeof work.status === "string" &&
+      /^(NEW|PLANNING|ACTIVE|WAITING|VERIFYING|BLOCKED|SUSPENDED|SUCCEEDED|FAILED|CANCELLED)$/.test(work.status) &&
+      typeof work.version === "number" && Number.isSafeInteger(work.version) && work.version >= expectedVersion) {
+      return { ...result, status: "APPLIED" };
+    }
+    return result;
   },
 
   async decideWorkAction(
@@ -283,14 +282,6 @@ export const bridge = {
       throw new DataContractError("DecideAction bridge is unavailable");
     }
     return fn(actionID, approve, intentHash, comment);
-  },
-
-  async actionApprovalCard(actionID: string) {
-    const fn = getAppBridge().ActionApprovalCard;
-    if (!fn) {
-      throw new DataContractError("ActionApprovalCard bridge is unavailable");
-    }
-    return parseApprovalCard(await fn(actionID));
   },
 
   async getRunProjection(runID: string): Promise<ParsedProjection> {
@@ -340,12 +331,8 @@ export const bridge = {
     return getAppBridge().SaveAttachment(runID, index, suggested);
   },
 
-  async setLanguage(language: "en" | "zh"): Promise<void> {
-    const app = window.go?.main?.App;
-    if (!app?.SetLanguage) {
-      return;
-    }
-    await app.SetLanguage(language);
+  async setLanguage(language: "" | "en" | "zh"): Promise<void> {
+    await getAppBridge().SetLanguage(language);
   },
 };
 

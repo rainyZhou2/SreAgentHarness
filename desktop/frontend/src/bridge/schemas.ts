@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { DataContractError } from "./errors";
 import { incidentHandoffSchema } from "./incident";
+import { parseWorkHistory } from "./workflow";
 import type {
   ActionApprovalCard,
   AuditEntry,
@@ -75,6 +76,10 @@ const toolCatalogSchema = z.object({
     name: z.string().min(1),
     description: z.string().optional(),
     risk: z.string().optional(),
+    source: z.string().optional(),
+    trust: z.string().optional(),
+    target_arg: z.string().optional(),
+    input_schema: z.unknown(),
     enabled: z.boolean(),
     allowed_by_profile: z.boolean().optional(),
   })),
@@ -121,7 +126,7 @@ const approvalSchema = z
     action_hash: z.string().min(1),
     risk_class: z.string().min(1),
     tool_name: z.string().min(1),
-    target: z.string().min(1),
+    target: z.string(),
     required_approvals: z.number(),
     status: z.string().min(1),
     expires_at: z.string().min(1),
@@ -172,6 +177,11 @@ const workStageSchema = z
   })
   .passthrough();
 
+const workOutcomeSchema = z.object({
+  verdict: z.string(),
+  reasons: z.array(z.string()).nullish().transform((reasons) => reasons ?? []),
+});
+
 const workActionSchema = z
   .object({
     id: z.string().min(1),
@@ -200,6 +210,8 @@ const workActionSchema = z
 const approvalCardSchema = z
   .object({
     action_id: z.string().min(1),
+    state: z.string().optional(),
+    expires_at: z.string().datetime({ offset: true }).optional(),
     work_id: z.string().optional(),
     generation: z.number().optional(),
     action_name: z.string().optional(),
@@ -303,6 +315,7 @@ const turnSchema = z
   .passthrough();
 
 export interface ParsedSessions {
+  nextCursor?: string;
   sessions: SessionSummary[];
   skipped: number;
 }
@@ -346,7 +359,11 @@ export function parseSessions(raw: unknown): ParsedSessions {
       skipped += 1;
     }
   }
-  return { sessions, skipped };
+  const cursor = (raw as { next_cursor?: unknown }).next_cursor;
+  if (cursor !== undefined && (typeof cursor !== "string" || cursor.length > 4096)) {
+    throw new DataContractError("invalid session cursor");
+  }
+  return { sessions, skipped, nextCursor: cursor || undefined };
 }
 
 export function parseApprovals(raw: unknown): ParsedApprovals {
@@ -497,10 +514,7 @@ export function parseWorkView(raw: unknown): WorkViewData {
       stages.push(parsed.data);
     }
   }
-  const outcome =
-    view && view.last_outcome && typeof view.last_outcome === "object"
-      ? (view.last_outcome as WorkViewData["outcome"])
-      : undefined;
+  const outcome = workOutcomeSchema.safeParse(view?.last_outcome);
   const approvalCards: Record<string, ActionApprovalCard> = {};
   if (record.approval_cards && typeof record.approval_cards === "object") {
     for (const [aid, rawCard] of Object.entries(record.approval_cards as Record<string, unknown>)) {
@@ -528,6 +542,7 @@ export function parseWorkView(raw: unknown): WorkViewData {
     }
   }
   return {
+    history: parseWorkHistory(record),
     work: summary,
     ...(incident ? { incident } : {}),
     ...(typeof view?.waiting_on === "string" ? { waiting_on: view.waiting_on } : {}),
@@ -539,19 +554,11 @@ export function parseWorkView(raw: unknown): WorkViewData {
     ...(Object.keys(approvalCards).length > 0 ? { approval_cards: approvalCards } : {}),
     ...(attribution ? { attribution } : {}),
     ...(invalidated.length > 0 ? { invalidated_recommendations: invalidated } : {}),
-    ...(outcome ? { outcome } : {}),
+    ...(outcome.success ? { outcome: outcome.data } : {}),
     ...(record.errors && typeof record.errors === "object"
       ? { errors: record.errors as Record<string, string> }
       : {}),
   };
-}
-
-export function parseApprovalCard(raw: unknown): ActionApprovalCard {
-  const parsed = approvalCardSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new DataContractError("approval card: invalid payload");
-  }
-  return parsed.data;
 }
 
 export function parseTranscript(raw: unknown): ParsedTranscript {

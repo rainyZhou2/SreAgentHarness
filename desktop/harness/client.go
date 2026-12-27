@@ -99,9 +99,10 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 	if c.Creds.Mode == "bearer" {
 		token := c.Creds.Token
 		if c.TokenSource != nil {
-			if current := c.TokenSource(); current != "" {
-				token = current
-			}
+			token = c.TokenSource()
+		}
+		if token == "" {
+			return nil, errors.New("bearer session is unavailable")
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	} else {

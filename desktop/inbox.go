@@ -18,11 +18,14 @@ import (
 
 // SearchSessions lists chats by status ("active" or "archived") whose title
 // contains q (empty = all).
-func (a *App) SearchSessions(status, q string, limit int) (map[string]any, error) {
+func (a *App) SearchSessions(status, q string, limit int, cursor string) (map[string]any, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
 	v := url.Values{"limit": {fmt.Sprint(limit)}}
+	if cursor != "" {
+		v.Set("cursor", cursor)
+	}
 	if status != "" {
 		v.Set("status", status)
 	}
@@ -241,8 +244,8 @@ func (a *App) PendingApprovals() (map[string]any, error) { return a.get("/api/ap
 // ApproveFromInbox approves or rejects an approval without opening its
 // chat: it reads the run version and sends the command.
 func (a *App) ApproveFromInbox(runID, approvalID, actionHash string, approve bool, reason string) (map[string]any, error) {
-	if runID == "" || approvalID == "" {
-		return nil, errors.New(a.tr("run and approval are required", "缺少 Run 或审批"))
+	if runID == "" || approvalID == "" || strings.TrimSpace(actionHash) == "" {
+		return nil, errors.New(a.tr("run, approval and action hash are required", "缺少 Run、审批或动作摘要"))
 	}
 	run, err := a.get("/api/runs/" + url.PathEscape(runID))
 	if err != nil {
@@ -253,6 +256,9 @@ func (a *App) ApproveFromInbox(runID, approvalID, actionHash string, approve boo
 		if v, ok := r["version"].(float64); ok {
 			ver = int64(v)
 		}
+	}
+	if ver <= 0 {
+		return nil, errors.New(a.tr("missing run version", "缺少运行版本"))
 	}
 	typ := "approve_tool"
 	if !approve {
@@ -283,7 +289,7 @@ func (a *App) watchApprovals() {
 	for {
 		out, err := a.PendingApprovals()
 		if err != nil && !failing && a.Connected() {
-			a.logEvent("warn", "approvals refresh failed: %v", err)
+			a.logEvent("warn", "approval refresh failed")
 		}
 		failing = err != nil
 		if err == nil {
@@ -339,8 +345,8 @@ func (a *App) notifyApproval(ap map[string]any) {
 		Data: map[string]interface{}{"run_id": str("run_id"), "session_id": str("session_id"), "approval_id": str("id")}})
 }
 
-// RefreshApprovals re-polls the inbox now (after a decision).
-func (a *App) RefreshApprovals() {
+// refreshApprovals re-polls the inbox now (after a decision).
+func (a *App) refreshApprovals() {
 	select {
 	case a.inboxKick <- struct{}{}:
 	default:

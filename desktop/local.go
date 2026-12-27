@@ -84,18 +84,19 @@ func (a *App) ConnectLocal() (map[string]any, error) {
 		return nil, err
 	}
 	a.mu.Lock()
-	a.client = c
-	a.locked = false
-	a.settings.Mode = "local"
-	a.settings.ServerURL = ep.URL
-	a.settings.Creds = harness.Credentials{Mode: "bearer", Tenant: "local", Actor: "desktop",
-		Roles: "operator,approver,admin"}
-	a.settings.SignedOut = false
-	a.mu.Unlock()
-	if err := a.saveSettings(); err != nil {
+	next := a.settings
+	next.Mode, next.ServerURL, next.OIDC, next.SignedOut = "local", ep.URL, nil, false
+	next.Creds = c.Creds
+	next.Creds.Token = ""
+	if err := a.persistLocked(next); err != nil {
+		a.mu.Unlock()
+		a.stopLocal()
 		return nil, err
 	}
-	a.logEvent("info", "local runtime ready at %s", ep.URL)
+	a.clearSessionLocked()
+	a.client = c
+	a.mu.Unlock()
+	a.logEvent("info", "local runtime ready")
 	a.emit("local:ready", a.LocalStatus())
 	a.emit("connection:ready", a.LocalStatus())
 	return a.LocalStatus(), nil
