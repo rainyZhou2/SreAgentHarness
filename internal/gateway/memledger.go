@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -9,6 +10,8 @@ import (
 // MemLedger is an in-memory Ledger for unit tests and single-process tools.
 type MemLedger struct {
 	mu       sync.Mutex
+	recent   bool
+	order    []string
 	Requests map[string]*MemRequest
 	Attempts []AttemptRecord
 	Results  []AttemptResult
@@ -24,11 +27,35 @@ type MemRequest struct {
 
 func NewMemLedger() *MemLedger { return &MemLedger{Requests: map[string]*MemRequest{}} }
 
+const recentLedgerLimit = 256
+
+// NewRecentLedger retains a bounded history per record type for offline calls.
+// Its partial usage history is unsuitable for budget admission.
+func NewRecentLedger() *MemLedger {
+	m := NewMemLedger()
+	m.recent = true
+	return m
+}
+
+func appendRecord[T any](records []T, rec T, recent bool) []T {
+	if recent && len(records) == recentLedgerLimit {
+		clear(records[:1])
+		records = records[1:]
+	}
+	return append(records, rec)
+}
+
 func (m *MemLedger) CreateModelRequest(_ context.Context, sc Scope, rec RequestRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.FenceOK != nil && !m.FenceOK(sc) {
 		return &Error{Code: ErrFenceLost, Msg: "fence token no longer current"}
+	}
+	if m.recent && m.Requests[rec.ID] == nil {
+		if len(m.order) == recentLedgerLimit {
+			delete(m.Requests, m.order[0])
+		}
+		m.order = appendRecord(m.order, rec.ID, true)
 	}
 	m.Requests[rec.ID] = &MemRequest{Record: rec}
 	return nil
@@ -37,21 +64,26 @@ func (m *MemLedger) CreateModelRequest(_ context.Context, sc Scope, rec RequestR
 func (m *MemLedger) StartModelAttempt(_ context.Context, _ Scope, rec AttemptRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.Attempts = append(m.Attempts, rec)
+	m.Attempts = appendRecord(m.Attempts, rec, m.recent)
 	return nil
 }
 
 func (m *MemLedger) AppendUsage(_ context.Context, _ string, rec UsageRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.Usage = append(m.Usage, rec)
+	if m.recent && rec.Usage != nil {
+		// A pointer to Response.Usage would retain the entire model response.
+		usage := *rec.Usage
+		rec.Usage = &usage
+	}
+	m.Usage = appendRecord(m.Usage, rec, m.recent)
 	return nil
 }
 
 func (m *MemLedger) FinishModelAttempt(_ context.Context, _ Scope, rec AttemptResult) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.Results = append(m.Results, rec)
+	m.Results = appendRecord(m.Results, rec, m.recent)
 	return nil
 }
 
@@ -67,6 +99,9 @@ func (m *MemLedger) FinishModelRequest(_ context.Context, _ Scope, rec RequestRe
 func (m *MemLedger) SpentMicros(_ context.Context, _ string, _ time.Time) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.recent {
+		return 0, errors.ErrUnsupported
+	}
 	// effective = latest revision per attempt
 	latest := map[string]UsageRecord{}
 	for _, u := range m.Usage {

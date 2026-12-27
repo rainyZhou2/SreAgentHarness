@@ -1,5 +1,4 @@
 {{- if .Values.migrate }}
-{{- if eq .Values.migrationSecret .Values.runtimeSecret }}{{ fail "use a separate migration identity" }}{{ end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -13,6 +12,7 @@ spec:
   template:
     spec:
       {{- include "harness.pod" . | nindent 6 }}
+      automountServiceAccountToken: false
       restartPolicy: Never
       containers:
         - name: migrate
@@ -22,4 +22,15 @@ spec:
             - name: HARNESS_DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: {{ .Values.migrationSecret | quote }}, key: database-url}
+          {{- with .Values.migrationCAKey }}
+          volumeMounts:
+            - {name: migration-ca, mountPath: /migration, readOnly: true}
+      volumes:
+        - name: migration-ca
+          secret:
+            secretName: {{ $.Values.migrationSecret | quote }}
+            defaultMode: 0440
+            items:
+              - {key: {{ . | quote }}, path: ca.crt}
+          {{- end }}
 {{- end }}

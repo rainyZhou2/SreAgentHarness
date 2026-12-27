@@ -389,6 +389,12 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		}
 		h.Tools.Register(sandboxexec.Tool{Backend: sbx})
 	}
+	if mode == "worker" {
+		// Standalone workers need extension tools for stage runs but do not start the Work engine.
+		if _, err := plugin.BuildAll(ctx, plugin.WorkExt, h, specs["work_extension"]); err != nil {
+			return nil, err
+		}
+	}
 	if err := applyToolOverlays(h.Tools, cfgFile.ToolOverlays, log); err != nil {
 		return nil, err
 	}
@@ -459,7 +465,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	h.Gateway.SetBreakers(breakers)
 	// Calls that belong to no run (playbook induction) use the same routes
 	// with an in-memory ledger: they cannot be lease-fenced.
-	h.OfflineGateway = gw.New(route, gw.NewMemLedger(), h.Artifacts, gw.Admission{}, log, providers...)
+	h.OfflineGateway = gw.New(route, gw.NewRecentLedger(), h.Artifacts, gw.Admission{}, log, providers...)
 	h.Gateway.SetSecurity(h.Security)
 	h.OfflineGateway.SetSecurity(h.Security)
 	if scorer != nil {

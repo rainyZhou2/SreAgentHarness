@@ -417,6 +417,12 @@ func (w *Worker) ExecuteOne(ctx context.Context, runID string) (err error) {
 	lease.Deadline = time.Now().Add(w.cfg.StepTimeout)
 	log := w.log.With("run_id", lease.RunID, "step_seq", lease.StepSeq, "attempt", lease.AttemptNo, "kind", lease.Kind)
 
+	subject := lease.Subject
+	if subject == "" {
+		subject = "run:" + lease.RunID
+	}
+	ctx = security.WithCaller(ctx, security.Caller{TenantID: lease.TenantID, Subject: subject,
+		WorkID: lease.WorkID, RunID: lease.RunID, Environment: lease.Environment})
 	execCtx, cancel := context.WithDeadline(ctx, lease.Deadline)
 	defer cancel()
 	hb := w.startHeartbeat(lease, cancel, claimSent)
@@ -437,7 +443,7 @@ func (w *Worker) ExecuteOne(ctx context.Context, runID string) (err error) {
 	// fenced commit lets the database decide whether the lease is ours.
 
 	if execErr == nil && w.cfg.Checkpoints && !res.Complete {
-		w.attachCheckpoint(ctx, lease, &res)
+		w.attachCheckpoint(execCtx, lease, &res)
 	}
 	commitBase := context.WithoutCancel(ctx)
 	if execErr != nil {
@@ -691,12 +697,6 @@ func (w *Worker) startHeartbeat(lease domain.Lease, cancel context.CancelFunc, v
 // ---------- executors ----------
 
 func (w *Worker) execute(ctx context.Context, lease domain.Lease, st *execState) (domain.StepSuccess, error) {
-	subject := lease.Subject
-	if subject == "" {
-		subject = "run:" + lease.RunID
-	}
-	ctx = security.WithCaller(ctx, security.Caller{TenantID: lease.TenantID, Subject: subject,
-		WorkID: lease.WorkID, RunID: lease.RunID, Environment: lease.Environment})
 	switch lease.Kind {
 	case domain.StepReason:
 		return w.executeReason(ctx, lease, st)

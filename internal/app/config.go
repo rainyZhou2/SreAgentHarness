@@ -353,6 +353,12 @@ func loadConfig(e Env, path string) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
+	if backend := e("HARNESS_ARTIFACT_BACKEND"); backend != "" {
+		stores := cfg.Plugins["artifact_store"].Enabled()
+		if (backend != "s3" && backend != "fs") || len(stores) != 1 || stores[0].Name != backend {
+			return File{}, fmt.Errorf("HARNESS_ARTIFACT_BACKEND must match the enabled artifact store")
+		}
+	}
 	// A file replaces the entire authenticator chain, including the dev default.
 	tier, err := governance.ResolveTier(e)
 	if err != nil {

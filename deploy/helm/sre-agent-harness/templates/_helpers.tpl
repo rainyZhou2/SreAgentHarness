@@ -6,8 +6,32 @@
 {{- end -}}
 {{- end }}
 
+{{- define "harness.validate" -}}
+{{- if eq .Values.migrationSecret .Values.runtimeSecret -}}
+{{- fail "use a separate migration identity" -}}
+{{- end -}}
+{{- if or (eq .Values.runtimeEnvSecret .Values.migrationSecret) (eq .Values.runtimeEnvSecret .Values.runtimeSecret) -}}
+{{- fail "runtimeEnvSecret must be separate from runtimeSecret and migrationSecret" -}}
+{{- end -}}
+{{- if and .Values.runtimeFileKeys (has .Values.runtimeConfigKey .Values.runtimeFileKeys) -}}
+{{- fail "runtimeFileKeys must not include runtimeConfigKey" -}}
+{{- end -}}
+{{- if and .Values.serviceAccountToken (or (not .Values.serviceAccountName) (eq .Values.serviceAccountName "default")) -}}
+{{- fail "serviceAccountToken requires a dedicated serviceAccountName" -}}
+{{- end -}}
+{{- if and .Values.actions.enabled (not (and .Values.runtimeConfigKey .Values.actions.allowlist .Values.actions.scope)) -}}
+{{- fail "actions.enabled requires runtimeConfigKey, actions.allowlist and actions.scope" -}}
+{{- end -}}
+{{- if eq .Values.artifactBackend "s3" -}}
+{{- if or .Values.artifactClaim (not .Values.runtimeConfigKey) -}}
+{{- fail "artifactBackend=s3 requires runtimeConfigKey and an empty artifactClaim" -}}
+{{- end -}}
+{{- else if not .Values.artifactClaim -}}
+{{- fail "artifactBackend=fs requires artifactClaim" -}}
+{{- end -}}
+{{- end }}
+
 {{- define "harness.pod" -}}
-automountServiceAccountToken: false
 securityContext:
   runAsNonRoot: true
   runAsUser: 65532

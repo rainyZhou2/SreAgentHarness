@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/cognitive"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/kernel"
@@ -79,5 +80,34 @@ func TestWorkerBindsAuthorizedDecisionToSideEffectCommit(t *testing.T) {
 	if request.ActionID != capture.lease.Intent.ID || request.InputHash != capture.lease.Intent.InputHash ||
 		request.RunID != capture.lease.RunID || request.Subject != capture.lease.Subject || request.Environment != capture.lease.Environment {
 		t.Fatalf("request=%+v lease=%+v", request, capture.lease)
+	}
+}
+
+func TestWorkerAuthorizesCheckpointAsLeaseHolder(t *testing.T) {
+	var calls int32
+	tool := fixedTool{name: "service.query", risk: domain.RiskR0, out: `{"healthy":true}`, calls: &calls}
+	agent := &scripted{decide: func(n int, _ cognitive.ReasoningInput) (domain.Decision, error) {
+		if n == 0 {
+			return toolDecision(tool.name, `{"service":"checkout"}`), nil
+		}
+		return finalDecision("done"), nil
+	}}
+	env := newLoopEnvWith(t, kernel.Config{}, agent, []tools.Tool{tool}, false)
+	capture := &securityCommitCapture{StateStore: env.st}
+	authorizer := &kernelSecurityAuthorizer{}
+	worker := kernel.NewWorker(kernel.Config{ID: "w1", Checkpoints: true, Rules: &profile.RulesFor{Loader: env.st}}, capture, artifact.WithSecurity(env.arts, authorizer), agent, tools.NewRegistry(tool, kernel.BatchTool{}), policy.Engine{Environment: "staging"}, nil)
+	for range 2 {
+		if err := worker.ExecuteOne(t.Context(), env.run.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 || capture.result.CheckpointRef == "" || capture.result.CheckpointHash == "" {
+		t.Fatalf("calls=%d checkpoint=%q", calls, capture.result.CheckpointRef)
+	}
+	authorizer.mu.Lock()
+	defer authorizer.mu.Unlock()
+	req := authorizer.request
+	if req.Operation != security.ArtifactWrite || req.TenantID != capture.lease.TenantID || req.RunID != env.run.ID || req.Subject != capture.lease.Subject || req.Environment != capture.lease.Environment {
+		t.Fatalf("checkpoint principal mismatch: %+v", req)
 	}
 }

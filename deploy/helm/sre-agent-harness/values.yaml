@@ -10,7 +10,28 @@ replicas:
   scheduler: 2
 jetstreamReplicas: null
 runtimeSecret: harness-runtime
+# Optional runtimeSecret keys mounted read-only as /auth/<key>.
+runtimeConfigKey: ""
+runtimeFileKeys: []
+# Separate Secret with environment variable names as keys.
+runtimeEnvSecret: ""
 migrationSecret: harness-migration
+# Optional migrationSecret key mounted at /migration/ca.crt for sslrootcert.
+migrationCAKey: ""
+deploymentTier: local
+actions:
+  enabled: false
+  dryRun: true
+  allowlist: []
+  scope: []
+serviceAccountName: ""
+serviceAccountToken: false
+metrics:
+  enabled: false
+# Null leaves the not-ready and unreachable eviction windows to the cluster.
+nodeEvictionSeconds: null
+# To omit the PVC, configure the s3 plugin via runtimeConfigKey and clear artifactClaim.
+artifactBackend: fs
 artifactClaim: harness-artifacts
 migrate: true
 resources:

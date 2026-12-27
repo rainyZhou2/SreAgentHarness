@@ -3,24 +3,97 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 chart=deploy/helm/sre-agent-harness
 helm lint --strict "$chart"
-helm template check "$chart" | python3 -c '
+python3 - "$chart" <<'PY'
+import json
+import subprocess
 import sys
-data=sys.stdin.read()
-for name, count in {"kind: Deployment":3, "kind: PodDisruptionBudget":3, "kind: Job":1, "kind: Service":1,
-                    "automountServiceAccountToken: false":4, "readOnlyRootFilesystem: true":4,
-                    "name: HARNESS_ACTIONS_ENABLED, value: \"false\"":3}.items():
-    if data.count(name) != count:
-        sys.exit("unexpected chart contract: " + name)'
-helm template check "$chart" --set jetstreamReplicas=3 | python3 -c '
-import sys
-if sys.stdin.read().count("name: HARNESS_JETSTREAM_REPLICAS, value: \"3\"") != 3:
-    sys.exit("expected JetStream replication on every runtime role")'
-for setting in jetstreamReplicas=0 jetstreamReplicas=6 replicas.api=0 image.digest=invalid runtimeSecret=harness-migration; do
-  if helm template check "$chart" --set "$setting" >/dev/null 2>&1; then
-    echo "Unexpectedly accepted $setting" >&2
-    exit 1
-  fi
-done
+
+def render(values, reject=False):
+    result = subprocess.run(["helm", "template", "check", sys.argv[1], "-f", "-"],
+                            input=json.dumps(values), capture_output=True, text=True, timeout=30)
+    if reject:
+        if result.returncode == 0:
+            sys.exit(f"unexpectedly accepted {values}")
+    elif result.returncode:
+        sys.exit(result.stderr)
+    return result.stdout
+
+def expect(data, counts):
+    for item, count in counts.items():
+        if data.count(item) != count:
+            sys.exit(f"expected {count} occurrences of {item!r}, got {data.count(item)}")
+
+defaults = render({})
+expect(defaults, {
+    "kind: Deployment": 3, "kind: PodDisruptionBudget": 3, "kind: Job": 1, "kind: Service": 1,
+    "automountServiceAccountToken: false": 4, "readOnlyRootFilesystem: true": 4,
+    'name: HARNESS_ACTIONS_ENABLED, value: "false"': 3, 'claimName: "harness-artifacts"': 3,
+    "envFrom:": 0, "HARNESS_CONFIG": 0, "tolerations:": 0, "prometheus.io/scrape": 0, "mountPath: /migration": 0,
+})
+external = render({"migrate": False, "migrationCAKey": "pg-ca.crt", "replicas": {"api": 1}})
+expect(external, {"kind: Job": 0, "pg-ca.crt": 0, "harness-migration": 0, "kind: PodDisruptionBudget": 2})
+config = {"runtimeConfigKey": "harness.yaml"}
+actions = {"enabled": True, "allowlist": ["config.transition"], "scope": ["configmap://ns/sample"]}
+dry = render({**config, "actions": actions, "nodeEvictionSeconds": 0})
+expect(dry, {'name: HARNESS_ACTION_DRY_RUN, value: "true"': 3, "tolerationSeconds: 0": 6})
+live = render({
+    **config, "deploymentTier": "production", "jetstreamReplicas": 3,
+    "runtimeFileKeys": ["ca.crt", "client.key"], "runtimeEnvSecret": "runtime-env", "migrationCAKey": "pg-ca.crt",
+    "serviceAccountName": "runtime-role", "serviceAccountToken": True,
+    "actions": {**actions, "dryRun": False},
+    "metrics": {"enabled": True}, "nodeEvictionSeconds": 60,
+    "artifactBackend": "s3", "artifactClaim": "",
+})
+expect(live, {"kind: Deployment": 3, "persistentVolumeClaim:": 0, "mountPath: /data": 0, "HARNESS_ARTIFACT_DIR": 0,
+                "kind: PodDisruptionBudget": 3, "maxUnavailable: 1": 3, "kind: Job": 1})
+for doc in live.split("\n---\n"):
+    if "kind: Job" in doc:
+        expect(doc, {"harness-migration": 2, "automountServiceAccountToken: false": 1,
+                       "runtime-role": 0, "envFrom:": 0, "harness-runtime": 0, "HARNESS_CONFIG": 0,
+                       "mountPath: /migration, readOnly: true": 1, 'key: "pg-ca.crt", path: ca.crt': 1})
+    if "kind: Deployment" not in doc:
+        continue
+    port = 8080 if "name: check-api" in doc else 9090
+    expect(doc, {
+        "harness-migration": 0, "pg-ca.crt": 0, 'name: "runtime-env"': 1, "envFrom:": 1,
+        'serviceAccountName: "runtime-role"': 1, "automountServiceAccountToken: true": 1,
+        "mountPath: /auth, readOnly: true": 1, 'path: "harness.yaml"': 1,
+        'path: "ca.crt"': 1, 'path: "client.key"': 1,
+        'prometheus.io/scrape: "true"': 1, f'prometheus.io/port: "{port}"': 1,
+        "node.kubernetes.io/not-ready": 1, "node.kubernetes.io/unreachable": 1,
+        "effect: NoExecute": 2, "tolerationSeconds: 60": 2,
+    })
+    for key, value in {
+        "CONFIG": "/auth/harness.yaml", "ARTIFACT_BACKEND": "s3", "JETSTREAM_REPLICAS": "3",
+        "DEPLOYMENT_TIER": "production", "SECURITY_MODE": "enforce", "AUTO_MIGRATE": "false",
+        "ACTIONS_ENABLED": "true", "ACTION_DRY_RUN": "false", "ACTION_REQUIRE_KNOWN_TARGET": "true",
+        "ACTION_ALLOWLIST": "config.transition", "ACTION_SCOPE": "configmap://ns/sample",
+        "ACTION_REVIEWED": "", "ACTION_PREAUTHORIZED": "",
+        "REQUIRE_DISTINCT_APPROVER": "true",
+    }.items():
+        expect(doc, {f'name: HARNESS_{key}, value: "{value}"': 1})
+
+for invalid in [
+    {"jetstreamReplicas": 0}, {"jetstreamReplicas": 6}, {"replicas": {"api": 0}},
+    {"image": {"digest": "invalid"}}, {"runtimeSecret": "harness-migration"},
+    {"migrate": False, "runtimeSecret": "harness-migration"},
+    {"migrationCAKey": "database-url"}, {"migrationCAKey": "../ca.crt"},
+    {"runtimeEnvSecret": "harness-migration"}, {"runtimeEnvSecret": "harness-runtime"},
+    {"runtimeConfigKey": "../config.yaml"}, {"runtimeConfigKey": "tools.json"},
+    {"runtimeFileKeys": ["database-url"]}, {"runtimeFileKeys": ["..data"]},
+    {**config, "runtimeFileKeys": ["harness.yaml"]}, {"runtimeFileKeys": ["x", "x"]},
+    {"serviceAccountToken": True}, {"serviceAccountName": "default", "serviceAccountToken": True},
+    {"deploymentTier": "prod"}, {"nodeEvictionSeconds": -1}, {"nodeEvictionSeconds": 0.5},
+    {"artifactClaim": ""}, {"artifactBackend": "s3", "artifactClaim": ""},
+    {**config, "artifactBackend": "s3"}, {"actions": actions},
+    {**config, "actions": {**actions, "allowlist": []}},
+    {**config, "actions": {**actions, "scope": []}},
+    {**config, "actions": {**actions, "scope": ["configmap://ns/*"]}},
+    {**config, "actions": {**actions, "allowlist": ["config.transition,other"]}},
+    {**config, "actions": {**actions, "reviewed": ["other"]}},
+]:
+    render(invalid, reject=True)
+PY
 if [[ ${1:-} != --kind-local ]]; then exit 0; fi
 
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH KUBERNETES_MASTER HELM_KUBECONTEXT HELM_KUBEAPISERVER HELM_KUBETOKEN

@@ -10,8 +10,32 @@
     "resources",
     "runtimeSecret",
     "migrationSecret",
+    "deploymentTier",
+    "actions",
+    "serviceAccountToken",
+    "metrics",
+    "artifactBackend",
     "artifactClaim"
   ],
+  "definitions": {
+    "objectName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "optionalName": {
+      "oneOf": [{"const": ""}, {"$ref": "#/definitions/objectName"}]
+    },
+    "optionalFileKey": {
+      "oneOf": [{"const": ""}, {"$ref": "#/definitions/fileKey"}]
+    },
+    "fileKey": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$",
+      "not": {"enum": ["tokens.json", "tools.json", "database-url", "nats-url"]}
+    }
+  },
   "properties": {
     "jetstreamReplicas": {
       "type": ["integer", "null"],
@@ -94,20 +118,53 @@
     "resources": {
       "type": "object"
     },
-    "runtimeSecret": {
-      "type": "string",
-      "maxLength": 253,
-      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    "runtimeSecret": {"$ref": "#/definitions/objectName"},
+    "migrationSecret": {"$ref": "#/definitions/objectName"},
+    "migrationCAKey": {"$ref": "#/definitions/optionalFileKey"},
+    "runtimeEnvSecret": {"$ref": "#/definitions/optionalName"},
+    "runtimeConfigKey": {"$ref": "#/definitions/optionalFileKey"},
+    "runtimeFileKeys": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {"$ref": "#/definitions/fileKey"}
     },
-    "migrationSecret": {
-      "type": "string",
-      "maxLength": 253,
-      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+    "deploymentTier": {"enum": ["local", "staging", "production"]},
+    "actions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "dryRun", "allowlist", "scope"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "dryRun": {"type": "boolean"},
+        "allowlist": {
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {"type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"}
+        },
+        "scope": {
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 512,
+            "pattern": "^[a-z0-9+._-]+://[a-zA-Z0-9_:@=+-][a-zA-Z0-9_.:@=+-]*(/[a-zA-Z0-9_:@=+-][a-zA-Z0-9_.:@=+-]*)*$"
+          }
+        }
+      }
     },
-    "artifactClaim": {
-      "type": "string",
-      "maxLength": 253,
-      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
-    }
+    "serviceAccountName": {"$ref": "#/definitions/optionalName"},
+    "serviceAccountToken": {"type": "boolean"},
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {"enabled": {"type": "boolean"}}
+    },
+    "nodeEvictionSeconds": {"type": ["integer", "null"], "minimum": 0, "maximum": 86400},
+    "artifactBackend": {"enum": ["fs", "s3"]},
+    "artifactClaim": {"$ref": "#/definitions/optionalName"}
   }
 }

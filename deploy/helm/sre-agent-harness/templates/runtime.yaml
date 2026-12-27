@@ -1,3 +1,4 @@
+{{- include "harness.validate" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -10,6 +11,7 @@ spec:
     - {name: http, port: 8080, targetPort: http}
 {{- range $role, $count := .Values.replicas }}
 {{- $name := printf "%s-%s" $.Release.Name $role }}
+{{- $port := ternary 8080 9090 (eq $role "api") }}
 {{- $selector := dict "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/component" $role }}
 ---
 apiVersion: apps/v1
@@ -29,9 +31,28 @@ spec:
     metadata:
       labels:
         {{- toYaml $selector | nindent 8 }}
+      {{- if $.Values.metrics.enabled }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: {{ $port | quote }}
+      {{- end }}
     spec:
       {{- include "harness.pod" $ | nindent 6 }}
+      automountServiceAccountToken: {{ $.Values.serviceAccountToken }}
+      {{- with $.Values.serviceAccountName }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
       terminationGracePeriodSeconds: 150
+      {{- if ne $.Values.nodeEvictionSeconds nil }}
+      tolerations:
+        {{- range $condition := list "not-ready" "unreachable" }}
+        - key: node.kubernetes.io/{{ $condition }}
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: {{ $.Values.nodeEvictionSeconds }}
+        {{- end }}
+      {{- end }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -45,13 +66,17 @@ spec:
           args: [{{ $role | quote }}]
           ports:
             - name: http
-              containerPort: {{ ternary 8080 9090 (eq $role "api") }}
+              containerPort: {{ $port }}
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             timeoutSeconds: 3
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             timeoutSeconds: 3
+          {{- with $.Values.runtimeEnvSecret }}
+          envFrom:
+            - secretRef: {name: {{ . | quote }}}
+          {{- end }}
           env:
             - name: HARNESS_DATABASE_URL
               valueFrom:
@@ -63,28 +88,57 @@ spec:
             - {name: HARNESS_JETSTREAM_REPLICAS, value: {{ . | quote }}}
             {{- end }}
             - {name: HARNESS_AUTO_MIGRATE, value: "false"}
-            - {name: HARNESS_ACTIONS_ENABLED, value: "false"}
+            - {name: HARNESS_DEPLOYMENT_TIER, value: {{ $.Values.deploymentTier | quote }}}
+            - {name: HARNESS_SECURITY_MODE, value: "enforce"}
+            - {name: HARNESS_ACTIONS_ENABLED, value: {{ $.Values.actions.enabled | quote }}}
+            - {name: HARNESS_ACTION_DRY_RUN, value: {{ and $.Values.actions.enabled $.Values.actions.dryRun | quote }}}
+            - {name: HARNESS_ACTION_ALLOWLIST, value: {{ join "," $.Values.actions.allowlist | quote }}}
+            - {name: HARNESS_ACTION_SCOPE, value: {{ join "," $.Values.actions.scope | quote }}}
+            - {name: HARNESS_ACTION_REVIEWED, value: ""}
+            - {name: HARNESS_ACTION_PREAUTHORIZED, value: ""}
+            - {name: HARNESS_ACTION_REQUIRE_KNOWN_TARGET, value: "true"}
             - {name: HARNESS_REQUIRE_DISTINCT_APPROVER, value: "true"}
+            - {name: HARNESS_ALLOW_DEV_AUTH, value: "false"}
             - {name: HARNESS_AUTH_MODE, value: token}
             - {name: HARNESS_AUTH_TOKENS_FILE, value: /auth/tokens.json}
             - {name: HARNESS_TOOLS_CONFIG, value: /auth/tools.json}
+            {{- if $.Values.runtimeConfigKey }}
+            - {name: HARNESS_CONFIG, value: {{ printf "/auth/%s" $.Values.runtimeConfigKey | quote }}}
+            {{- else if $.Values.runtimeEnvSecret }}
+            - {name: HARNESS_CONFIG, value: ""}
+            {{- end }}
             - {name: HARNESS_METRICS_ADDR, value: "0.0.0.0:9090"}
             - {name: HARNESS_HTTP_ADDR, value: "0.0.0.0:8080"}
+            {{- if $.Values.artifactClaim }}
             - {name: HARNESS_ARTIFACT_DIR, value: /data/artifacts}
+            {{- else }}
+            - {name: HARNESS_ARTIFACT_BACKEND, value: "s3"}
+            {{- end }}
           volumeMounts:
             - {name: auth, mountPath: /auth, readOnly: true}
+            {{- if $.Values.artifactClaim }}
             - {name: artifacts, mountPath: /data}
+            {{- end }}
             - {name: tmp, mountPath: /tmp}
       volumes:
         - name: auth
           secret:
             secretName: {{ $.Values.runtimeSecret | quote }}
+            defaultMode: 0440
             items:
               - {key: tokens.json, path: tokens.json}
               - {key: tools.json, path: tools.json}
+              {{- with $.Values.runtimeConfigKey }}
+              - {key: {{ . | quote }}, path: {{ . | quote }}}
+              {{- end }}
+              {{- range $.Values.runtimeFileKeys }}
+              - {key: {{ . | quote }}, path: {{ . | quote }}}
+              {{- end }}
+        {{- if $.Values.artifactClaim }}
         - name: artifacts
           persistentVolumeClaim:
             claimName: {{ $.Values.artifactClaim | quote }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
 {{- if gt (int $count) 1 }}
