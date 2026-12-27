@@ -109,7 +109,7 @@ func TestTeamActivationWithSingleConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := work.RunActivation{TenantID: tenant, WorkID: w.ID, RunID: run.ID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver"}
-	runs := workengine.KernelRuns{Server: &api.Server{Store: kernel}, WorkAuthority: control, SharedActivation: teamActivation(kernel, control)}
+	runs := workengine.KernelRuns{Server: &api.Server{Store: kernel}, SharedActivation: teamActivation(kernel, control)}
 	stale := req
 	stale.ExpectedVersion++
 	if err := runs.ActivateRun(ctx, stale); !errors.Is(err, work.ErrVersionConflict) {

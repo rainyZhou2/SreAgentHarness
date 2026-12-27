@@ -265,6 +265,9 @@ func New(o Options) (*Engine, error) {
 	if o.Store == nil || o.Server == nil {
 		return nil, errors.New("workengine: store and server are required")
 	}
+	if o.SharedActivation == nil {
+		return nil, errors.New("workengine: atomic Work activation is required")
+	}
 	if _, ok := o.Server.Store.(workRunStore); !ok {
 		return nil, errors.New("workengine: kernel store must support durable Work reservations")
 	}
@@ -418,7 +421,7 @@ func New(o Options) (*Engine, error) {
 		}
 		o.Store = o.Store.WithIncidentPolicies(policies)
 	}
-	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store, SharedActivation: o.SharedActivation}
+	runs := KernelRuns{Server: o.Server, SharedActivation: o.SharedActivation}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Clock: clock,
 		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws)}
 	svc := &orchestration.Service{Store: o.Store, Runs: runs, Actions: recovery, Catalog: cat, Clock: clock, Log: log,

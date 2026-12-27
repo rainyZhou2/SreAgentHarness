@@ -3,6 +3,8 @@ package pg
 import (
 	"context"
 	"errors"
+	"github.com/jackc/pgx/v5"
+	"go-sre-harness/internal/work"
 	"sync"
 	"testing"
 	"time"
@@ -75,12 +77,12 @@ func TestWorkRunActivationPostgres(t *testing.T) {
 	if _, err := admin.ClaimStep(ctx, r.ID, "worker", time.Minute); !errors.Is(err, domain.ErrNoRunnableStep) {
 		t.Fatalf("reserved claim: %v", err)
 	}
-	if err := app.ActivateWorkRun(tctx, "other", r.ID, owner); !errors.Is(err, domain.ErrNotFound) {
+	if err := app.activateReservationForTest(tctx, "other", r.ID, owner); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("foreign activation: %v", err)
 	}
 	changed := owner
 	changed.Generation++
-	if err := app.ActivateWorkRun(tctx, tenant, r.ID, changed); err == nil {
+	if err := app.activateReservationForTest(tctx, tenant, r.ID, changed); err == nil {
 		t.Fatal("changed owner activated")
 	}
 	req.WorkOwner = &changed
@@ -95,10 +97,10 @@ func TestWorkRunActivationPostgres(t *testing.T) {
 	if got.Status != domain.RunPendingActivation {
 		t.Fatal("pause escaped barrier")
 	}
-	if err := app.ActivateWorkRun(tctx, tenant, r.ID, owner); err != nil {
+	if err := app.activateReservationForTest(tctx, tenant, r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.ActivateWorkRun(tctx, tenant, r.ID, owner); err != nil {
+	if err := app.activateReservationForTest(tctx, tenant, r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = app.GetRun(tctx, tenant, r.ID)
@@ -118,7 +120,7 @@ func TestWorkRunActivationPostgres(t *testing.T) {
 	if _, err := app.ApplyCommand(tctx, tenant, r.ID, domain.CommandRequest{Type: domain.CmdCancel, ActorID: "test", IdempotencyKey: "cancel"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.ActivateWorkRun(tctx, tenant, r.ID, owner); err == nil {
+	if err := app.activateReservationForTest(tctx, tenant, r.ID, owner); err == nil {
 		t.Fatal("canceled activated")
 	}
 	req.IdempotencyKey = "running"
@@ -126,13 +128,13 @@ func TestWorkRunActivationPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := app.ActivateWorkRun(tctx, tenant, r.ID, owner); err != nil {
+	if err := app.activateReservationForTest(tctx, tenant, r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := admin.ClaimStep(ctx, r.ID, "worker", time.Minute); err != nil {
 		t.Fatalf("active claim: %v", err)
 	}
-	if err := app.ActivateWorkRun(tctx, tenant, r.ID, owner); err != nil {
+	if err := app.activateReservationForTest(tctx, tenant, r.ID, owner); err != nil {
 		t.Fatalf("running idempotent activation: %v", err)
 	}
 	// Inventory is internal and crosses tenant boundaries; keyset results exclude terminal runs.
@@ -181,7 +183,7 @@ func TestWorkRunActivationRollbackPostgres(t *testing.T) {
 			if _, err := admin.pool.Exec(ctx, `CREATE TRIGGER `+name+` BEFORE INSERT OR UPDATE ON `+table+` FOR EACH ROW WHEN (NEW.tenant_id='`+tenant+`') EXECUTE FUNCTION `+name+`() `); err != nil {
 				t.Fatal(err)
 			}
-			if err := admin.ActivateWorkRun(ctx, tenant, r.ID, owner); err == nil {
+			if err := admin.activateReservationForTest(ctx, tenant, r.ID, owner); err == nil {
 				t.Fatal("activation failure swallowed")
 			}
 			got, err := admin.GetRun(ctx, tenant, r.ID)
@@ -203,10 +205,10 @@ func TestWorkRunActivationRollbackPostgres(t *testing.T) {
 			}
 		})
 	}
-	if err := admin.ActivateWorkRun(ctx, tenant, r.ID, owner); err != nil {
+	if err := admin.activateReservationForTest(ctx, tenant, r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
-	if err := admin.ActivateWorkRun(ctx, tenant, r.ID, owner); err != nil {
+	if err := admin.activateReservationForTest(ctx, tenant, r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
 	var events, wakes int
@@ -282,4 +284,10 @@ func TestTenantQueueSerializesDistinctReservations(t *testing.T) {
 	if _, _, err := app.CreateRun(scoped, req); !errors.Is(err, domain.ErrQuotaExceeded) {
 		t.Fatalf("second reservation after commit: %v", err)
 	}
+}
+
+func (s *Store) activateReservationForTest(ctx context.Context, tenant, id string, owner domain.WorkRunOwner) error {
+	return s.AuthorizedActivation(func(context.Context, pgx.Tx, work.RunActivation) (time.Time, error) {
+		return time.Now().Add(time.Minute), nil
+	})(ctx, work.RunActivation{TenantID: tenant, RunID: id, WorkID: owner.WorkID, Generation: owner.Generation, StageID: owner.StageID})
 }

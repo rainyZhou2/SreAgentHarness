@@ -48,11 +48,11 @@ func TestAncestorCancelRevokesDescendantAuthorityAfterReopen(t *testing.T) {
 		if _, _, err := s.CreateChild(ctx, work.NewChild{ParentID: leaf.ID, Work: newWork(tn, cpkit.NewID())}); !errors.Is(err, work.ErrInvalid) {
 			t.Errorf("revoked leaf created a child: %v", err)
 		}
-		activated := false
+
 		req := work.RunActivation{TenantID: tn, WorkID: leaf.ID, RunID: runID, Generation: leaf.Generation,
 			StageID: stage.ID, LeaseOwner: "test-worker", ExpectedVersion: leaf.Version}
-		if err := s.WithRunActivation(ctx, req, func(context.Context) error { activated = true; return nil }); err == nil || activated {
-			t.Errorf("revoked leaf authorized activation: callback=%v, err=%v", activated, err)
+		if err := s.CheckRunActivation(ctx, req); err == nil {
+			t.Error("revoked leaf authorized activation")
 		}
 		if _, err := dispatchAction(s, pending); !errors.Is(err, action.ErrPrecondition) {
 			t.Errorf("revoked leaf dispatched action: %v", err)

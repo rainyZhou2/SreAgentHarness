@@ -2,7 +2,10 @@ package kernel_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"github.com/jackc/pgx/v5"
+	"go-sre-harness/internal/work"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -26,7 +29,7 @@ type workEffectStore interface {
 	kernel.StateStore
 	CreateRun(context.Context, domain.CreateRunRequest) (domain.Run, bool, error)
 	RegisterProfile(context.Context, string, string, int64, json.RawMessage) (bool, error)
-	ActivateWorkRun(context.Context, string, string, domain.WorkRunOwner) error
+
 	LoadFlow(context.Context, string, string) (domain.FlowSnapshot, error)
 }
 
@@ -97,7 +100,20 @@ func TestWorkOwnedDirectEffects(t *testing.T) {
 								t.Fatal(err)
 							}
 							if req.WorkOwner != nil {
-								if err := store.ActivateWorkRun(ctx, tenant, run.ID, *req.WorkOwner); err != nil {
+								owner := req.WorkOwner
+								activation := work.RunActivation{TenantID: tenant, RunID: run.ID, WorkID: owner.WorkID, Generation: owner.Generation, StageID: owner.StageID}
+								var activate func(context.Context, work.RunActivation) error
+								switch s := store.(type) {
+								case *localstore.Store:
+									activate = s.AuthorizedActivation(func(context.Context, *sql.Tx, work.RunActivation) error { return nil })
+								case *pg.Store:
+									activate = s.AuthorizedActivation(func(context.Context, pgx.Tx, work.RunActivation) (time.Time, error) {
+										return time.Now().Add(time.Minute), nil
+									})
+								default:
+									t.Fatalf("unsupported kernel store %T", s)
+								}
+								if err := activate(ctx, activation); err != nil {
 									t.Fatal(err)
 								}
 							}

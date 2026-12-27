@@ -19,15 +19,11 @@ var _ orchestration.Runs = KernelRuns{}
 type KernelRuns struct {
 	SharedActivation func(context.Context, work.RunActivation) error
 	Server           *api.Server
-	WorkAuthority    interface {
-		WithRunActivation(context.Context, work.RunActivation, func(context.Context) error) error
-	}
 	// MaxResultBytes bounds the result read from the artifact store.
 	MaxResultBytes int
 }
 
 type workRunStore interface {
-	ActivateWorkRun(context.Context, string, string, domain.WorkRunOwner) error
 	ListWorkRuns(context.Context, string, int) ([]domain.Run, error)
 }
 
@@ -53,19 +49,10 @@ func (k KernelRuns) ReserveRun(ctx context.Context, req orchestration.RunRequest
 func (k KernelRuns) ActivateRun(ctx context.Context, req work.RunActivation) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	store, ok := k.Server.Store.(workRunStore)
-	if !ok || k.WorkAuthority == nil {
-		return errors.New("work run activation is unsupported")
+	if k.SharedActivation == nil {
+		return errors.New("work run requires atomic activation")
 	}
-	if k.SharedActivation != nil {
-		return k.SharedActivation(ctx, req)
-	}
-	if err := k.WorkAuthority.WithRunActivation(ctx, req, func(activationCtx context.Context) error {
-		return store.ActivateWorkRun(activationCtx, req.TenantID, req.RunID, domain.WorkRunOwner{WorkID: req.WorkID, Generation: req.Generation, StageID: req.StageID})
-	}); err != nil {
-		return fmt.Errorf("activate authorized run: %w", err)
-	}
-	return nil
+	return k.SharedActivation(ctx, req)
 }
 
 func (k KernelRuns) ListWorkRuns(ctx context.Context, after string, limit int) ([]orchestration.WorkRun, error) {
@@ -93,7 +80,7 @@ func (k KernelRuns) ListWorkRuns(ctx context.Context, after string, limit int) (
 func (k KernelRuns) RunState(ctx context.Context, tenantID, runID string) (orchestration.RunState, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	run, err := k.Server.GetRun(ctx, tenantID, runID)
+	run, err := k.Server.Store.GetRun(ctx, tenantID, runID)
 	if err != nil {
 		return orchestration.RunState{}, err
 	}
@@ -140,7 +127,7 @@ func (k KernelRuns) CancelRun(ctx context.Context, tenantID, runID, actorID, rea
 		IdempotencyKey: key, ActorID: actorID, Reason: reason})
 	var rej *domain.RejectedError
 	if errors.As(err, &rej) {
-		run, readErr := k.Server.GetRun(ctx, tenantID, runID)
+		run, readErr := k.Server.Store.GetRun(ctx, tenantID, runID)
 		if readErr != nil {
 			return fmt.Errorf("verify rejected cancellation: %w", readErr)
 		}

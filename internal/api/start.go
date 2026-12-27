@@ -80,17 +80,3 @@ func (s *Server) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 		InitiatorID: req.ActorID, RolloutID: rollout, WorkOwner: req.WorkOwner, PendingActivation: req.WorkOwner != nil,
 	})
 }
-
-// GetRun reads a run (used by triggers to follow up on deduplicated events).
-func (s *Server) GetRun(ctx context.Context, tenantID, runID string) (domain.Run, error) {
-	return s.Store.GetRun(ctx, tenantID, runID)
-}
-
-// InjectEvidence attaches operator or trigger data to a run. The command is
-// idempotent per key, so a redelivered event does not duplicate evidence.
-func (s *Server) InjectEvidence(ctx context.Context, tenantID, runID, actorID, source, content, key string) error {
-	payload, _ := json.Marshal(map[string]string{"content": content, "source": source})
-	_, err := s.Store.ApplyCommand(ctx, tenantID, runID, domain.CommandRequest{Type: domain.CmdInjectEvidence,
-		IdempotencyKey: key, ActorID: actorID, Payload: payload})
-	return err
-}

@@ -2,8 +2,10 @@ package workengine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,24 +26,31 @@ import (
 	"go-sre-harness/migrations"
 )
 
-type pausedActivationStore struct {
-	api.Store
-	workRunStore
-	entered     chan struct{}
-	release     chan struct{}
-	afterCommit error
+func testedActivation(ks api.Store, cp *cpsql.Store, checked func(context.Context) error) func(context.Context, work.RunActivation) error {
+	switch kernel := ks.(type) {
+	case *localstore.Store:
+		return kernel.AuthorizedActivation(func(ctx context.Context, tx *sql.Tx, r work.RunActivation) error {
+			if err := cp.CheckSharedActivation(ctx, tx, r); err != nil {
+				return err
+			}
+			return checked(ctx)
+		})
+	case *pg.Store:
+		return kernel.AuthorizedActivation(func(ctx context.Context, tx pgx.Tx, r work.RunActivation) (time.Time, error) {
+			until, err := cpsql.CheckActivationTx(ctx, cp, tx.QueryRow, r)
+			if err != nil {
+				return time.Time{}, err
+			}
+			return until, checked(ctx)
+		})
+	default:
+		panic("unknown kernel store")
+	}
 }
 
-func (s *pausedActivationStore) ActivateWorkRun(ctx context.Context, tenant, run string, owner domain.WorkRunOwner) error {
-	close(s.entered)
-	select {
-	case <-s.release:
-		if err := s.workRunStore.ActivateWorkRun(ctx, tenant, run, owner); err != nil {
-			return err
-		}
-		return s.afterCommit
-	case <-ctx.Done():
-		return ctx.Err()
+func TestActivationFailsClosedWithoutAtomicStore(t *testing.T) {
+	if (KernelRuns{}).ActivateRun(t.Context(), work.RunActivation{}) == nil {
+		t.Fatal("activation without authority")
 	}
 }
 
@@ -58,16 +67,16 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 				var ks api.Store
 				if backend == "local" {
 					var err error
-					cp, err = cpsql.OpenSQLite(filepath.Join(t.TempDir(), "work.db"))
-					if err != nil {
-						t.Fatal(err)
-					}
 					local, err := localstore.Open(filepath.Join(t.TempDir(), "kernel.db"))
 					if err != nil {
 						t.Fatal(err)
 					}
 					t.Cleanup(func() { _ = local.Close() })
 					ks = local
+					cp, err = cpsql.OpenSharedSQLite(ctx, local.SQLite())
+					if err != nil {
+						t.Fatal(err)
+					}
 				} else {
 					url := os.Getenv("HARNESS_PG_TEST_URL")
 					if url == "" {
@@ -100,7 +109,7 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 				}).RegisterProfile(ctx, tenant, "p", 1, []byte(`{"strategy":"llm"}`)); err != nil {
 					t.Fatal(err)
 				}
-				k := KernelRuns{Server: &api.Server{Store: ks, Artifacts: artifact.NewMemory()}, WorkAuthority: cp}
+				k := KernelRuns{Server: &api.Server{Store: ks, Artifacts: artifact.NewMemory()}}
 				stage, _ := w.CurrentStage()
 				runID, err := k.ReserveRun(ctx, orchestration.RunRequest{TenantID: tenant, WorkID: w.ID, Generation: w.Generation, StageID: stage.ID, Goal: "diagnose", ProfileID: "p", ProfileVersion: 1, IdempotencyKey: "run"})
 				if err != nil {
@@ -123,8 +132,23 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 					_, err := cp.ApplyWork(c, work.Mutation{TenantID: tenant, WorkID: w.ID, ExpectedVersion: w.Version, ActorType: "system", ActorID: "operator", Status: &cancelled})
 					return err
 				}
-				paused := &pausedActivationStore{Store: ks, workRunStore: ks.(workRunStore), entered: make(chan struct{}), release: make(chan struct{})}
-				k.Server.Store = paused
+				entered, release := make(chan struct{}), make(chan struct{})
+				activate := testedActivation(ks, cp, func(ctx context.Context) error {
+					close(entered)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+				committedError := errors.New("activation committed; result lost")
+				k.SharedActivation = func(ctx context.Context, r work.RunActivation) error {
+					if err := activate(ctx, r); err != nil {
+						return err
+					}
+					return committedError
+				}
 				if cancelFirst {
 					if err := cancelWork(ctx); err != nil {
 						t.Fatal(err)
@@ -133,19 +157,15 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 						t.Fatal("cancelled Work activated")
 					}
 					select {
-					case <-paused.entered:
+					case <-entered:
 						t.Fatal("unauthorized activation callback entered")
 					default:
 					}
 				} else {
-					// The Kernel commit can survive a callback error. It must not
-					// be replayed, and cancellation must still order after it.
-					committedError := errors.New("activation committed; result lost")
-					paused.afterCommit = committedError
 					done := make(chan error, 1)
 					go func() { done <- k.ActivateRun(ctx, req) }()
 					select {
-					case <-paused.entered:
+					case <-entered:
 					case err := <-done:
 						t.Fatalf("activation never entered: %v", err)
 					case <-time.After(5 * time.Second):
@@ -155,7 +175,7 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 					cancelErr := cancelWork(cancelCtx)
 					timedOut := errors.Is(cancelCtx.Err(), context.DeadlineExceeded)
 					stop()
-					close(paused.release)
+					close(release)
 					if err := <-done; !errors.Is(err, committedError) {
 						t.Fatalf("lost commit result: %v", err)
 					}
@@ -190,12 +210,12 @@ func TestKernelRunDurableHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ks.Close() })
-	cp, err := cpsql.OpenSQLite(filepath.Join(root, "work.db"))
+	cp, err := cpsql.OpenSharedSQLite(ctx, ks.SQLite())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cp.Close()
-	k := KernelRuns{Server: &api.Server{Store: ks, Artifacts: &artifact.FS{Root: filepath.Join(root, "artifacts")}}, WorkAuthority: cp}
+	k := KernelRuns{Server: &api.Server{Store: ks, Artifacts: &artifact.FS{Root: filepath.Join(root, "artifacts")}}, SharedActivation: ks.AuthorizedActivation(cp.CheckSharedActivation)}
 	tpl := work.Builtin()[0]
 	w, _, err := cp.CreateWork(ctx, work.NewWork{TenantID: "t", Kind: tpl.Kind, Title: "handoff", Goal: work.GoalSpec{Intent: "diagnose"}, Template: tpl, IdempotencyKey: "w"})
 	if err != nil {
@@ -236,6 +256,12 @@ func TestKernelRunDurableHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cp, err = cpsql.OpenSharedSQLite(ctx, ks.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cp.Close()
+	k.SharedActivation = ks.AuthorizedActivation(cp.CheckSharedActivation)
 	k.Server.Store = ks
 	if retry, err := k.ReserveRun(ctx, req); err != nil || retry != id {
 		t.Fatalf("reservation retry: %q %v", retry, err)

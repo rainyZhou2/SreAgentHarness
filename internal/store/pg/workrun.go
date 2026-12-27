@@ -10,12 +10,6 @@ import (
 	"go-sre-harness/internal/work"
 )
 
-func (s *Store) ActivateWorkRun(ctx context.Context, tenantID, runID string, owner domain.WorkRunOwner) error {
-	return s.inKernelTx(ctx, func(tx pgx.Tx) error {
-		return s.activateWorkRunTx(ctx, tx, tenantID, runID, owner, time.Time{})
-	})
-}
-
 func (s *Store) AuthorizedActivation(check func(context.Context, pgx.Tx, work.RunActivation) (time.Time, error)) func(context.Context, work.RunActivation) error {
 	return func(ctx context.Context, req work.RunActivation) error {
 		if check == nil {

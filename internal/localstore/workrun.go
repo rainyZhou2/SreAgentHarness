@@ -21,10 +21,6 @@ func copyWorkRun(run domain.Run) domain.Run {
 	return run
 }
 
-func (s *Store) ActivateWorkRun(ctx context.Context, tenantID, runID string, owner domain.WorkRunOwner) error {
-	return s.activateWorkRun(ctx, tenantID, runID, owner, nil)
-}
-
 func (s *Store) SQLite() *sql.DB { return s.db }
 
 func (s *Store) AuthorizedActivation(check func(context.Context, *sql.Tx, work.RunActivation) error) func(context.Context, work.RunActivation) error {

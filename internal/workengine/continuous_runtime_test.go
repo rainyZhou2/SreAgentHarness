@@ -172,15 +172,15 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 			var ks continuousKernelStore
 			if strings.HasPrefix(backend, "local") {
 				var err error
-				cp, err = cpsql.OpenSQLite(filepath.Join(root, "work.db"))
-				if err != nil {
-					t.Fatal(err)
-				}
 				local, err := localstore.Open(filepath.Join(root, "kernel.db"))
 				if err != nil {
 					t.Fatal(err)
 				}
 				ks = local
+				cp, err = cpsql.OpenSharedSQLite(ctx, local.SQLite())
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Cleanup(func() { _ = local.Close() })
 			} else {
 				raw := os.Getenv("HARNESS_PG_TEST_URL")
@@ -231,7 +231,7 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 			}
 			arts := &artifact.FS{Root: filepath.Join(root, "artifacts")}
 			server := &api.Server{Store: ks, Artifacts: arts, DefaultProfile: "p", DefaultVersion: 1}
-			runs := KernelRuns{Server: server, WorkAuthority: cp}
+			runs := KernelRuns{Server: server, SharedActivation: testedActivation(ks, cp, func(context.Context) error { return nil })}
 			ws := &world.Service{Store: cp, Clock: clock}
 			exec := &unknownScale{world: ws}
 			if process {

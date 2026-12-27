@@ -2,8 +2,10 @@ package localstore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"go-sre-harness/internal/work"
 	"path/filepath"
 	"testing"
 	"time"
@@ -53,10 +55,10 @@ func TestWorkRunReservationActivation(t *testing.T) {
 	if _, err := s.ClaimStep(ctx, r.ID, "worker", time.Minute); !errors.Is(err, domain.ErrNoRunnableStep) {
 		t.Fatalf("reserved run claim: %v", err)
 	}
-	if err := s.ActivateWorkRun(ctx, "foreign", r.ID, owner); !errors.Is(err, domain.ErrNotFound) {
+	if err := s.activateReservationForTest(ctx, "foreign", r.ID, owner); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("foreign tenant: %v", err)
 	}
-	if err := s.ActivateWorkRun(ctx, "t", r.ID, changed); err == nil {
+	if err := s.activateReservationForTest(ctx, "t", r.ID, changed); err == nil {
 		t.Fatal("accepted changed owner")
 	}
 	if err := s.Close(); err != nil {
@@ -66,10 +68,10 @@ func TestWorkRunReservationActivation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ActivateWorkRun(ctx, "t", r.ID, owner); err != nil {
+	if err := s.activateReservationForTest(ctx, "t", r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ActivateWorkRun(ctx, "t", r.ID, owner); err != nil {
+	if err := s.activateReservationForTest(ctx, "t", r.ID, owner); err != nil {
 		t.Fatal(err)
 	}
 	events, err := s.ListEvents(ctx, "t", r.ID, 0, 100)
@@ -92,7 +94,7 @@ func TestWorkRunReservationActivation(t *testing.T) {
 	if err := s.CommitSuccess(ctx, lease, domain.StepSuccess{Complete: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ActivateWorkRun(ctx, "t", r.ID, owner); err == nil {
+	if err := s.activateReservationForTest(ctx, "t", r.ID, owner); err == nil {
 		t.Fatal("reactivated terminal run")
 	}
 }
@@ -139,12 +141,12 @@ func TestWorkRunValidationAndPause(t *testing.T) {
 			if _, err := s.ApplyCommand(ctx, "t", r.ID, domain.CommandRequest{Type: domain.CmdCancel}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.ActivateWorkRun(ctx, "t", r.ID, *req.WorkOwner); err == nil {
+			if err := s.activateReservationForTest(ctx, "t", r.ID, *req.WorkOwner); err == nil {
 				t.Fatal("canceled reservation activated")
 			}
 			continue
 		}
-		if err := s.ActivateWorkRun(ctx, "t", r.ID, *req.WorkOwner); err != nil {
+		if err := s.activateReservationForTest(ctx, "t", r.ID, *req.WorkOwner); err != nil {
 			t.Fatal(err)
 		}
 		r, _ = s.GetRun(ctx, "t", r.ID)
@@ -164,7 +166,7 @@ func TestWorkRunValidationAndPause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ActivateWorkRun(ctx, "t", r.ID, owner); err == nil {
+	if err := s.activateReservationForTest(ctx, "t", r.ID, owner); err == nil {
 		t.Fatal("conversation activated")
 	}
 }
@@ -185,7 +187,7 @@ func TestWorkRunActivationRollbackAndInventory(t *testing.T) {
 	if _, err := s.db.Exec(`CREATE TRIGGER fail_activation BEFORE INSERT ON objects WHEN NEW.kind='run' BEGIN SELECT RAISE(ABORT, 'injected activation failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ActivateWorkRun(ctx, "t", r.ID, *req.WorkOwner); err == nil {
+	if err := s.activateReservationForTest(ctx, "t", r.ID, *req.WorkOwner); err == nil {
 		t.Fatal("write failure swallowed")
 	}
 	got, _ := s.GetRun(ctx, "t", r.ID)
@@ -275,4 +277,8 @@ func TestWorkRunInventoryCapAndTerminalExclusion(t *testing.T) {
 			}
 		}
 	}
+}
+
+func (s *Store) activateReservationForTest(ctx context.Context, tenant, id string, owner domain.WorkRunOwner) error {
+	return s.AuthorizedActivation(func(context.Context, *sql.Tx, work.RunActivation) error { return nil })(ctx, work.RunActivation{TenantID: tenant, RunID: id, WorkID: owner.WorkID, Generation: owner.Generation, StageID: owner.StageID})
 }
