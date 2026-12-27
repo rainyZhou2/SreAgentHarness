@@ -16,6 +16,8 @@ import (
 	"go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/outcome"
+	"go-sre-harness/internal/security"
+	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/work"
 )
 
@@ -144,7 +146,9 @@ func (e *Engine) review(ctx context.Context, r ModelReviewer, tenant, id string,
 	}
 	ctx, stop := context.WithTimeout(ctx, 55*time.Second)
 	defer stop()
-	obs, err := observe(ctx, w, a)
+	ctx = security.WithCaller(ctx, security.Caller{TenantID: tenant, Subject: r.Actor, WorkID: w.ID, RunID: a.ID, Environment: w.Goal.Labels["environment"]})
+	observationCtx := tools.WithCallInfo(ctx, tools.CallInfo{TenantID: tenant, Subject: r.Actor, WorkID: w.ID, RunID: a.ID, StepID: "review-" + a.IntentHash, AttemptID: cpkit.NewID(), Environment: w.Goal.Labels["environment"]})
+	obs, err := observe(observationCtx, w, a)
 	if err != nil {
 		return zero, fmt.Errorf("collect review evidence: %w", err)
 	}
@@ -163,7 +167,7 @@ func (e *Engine) review(ctx context.Context, r ModelReviewer, tenant, id string,
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	req := gateway.Request{ModelAlias: r.Alias, System: []gateway.SystemBlock{{Text: reviewInstruction}}, Messages: []gateway.Message{{Role: gateway.RoleUser, Parts: []gateway.Part{{Type: gateway.PartText, Text: string(payload)}}}}, MaxOutputTokens: 1000, NeedStreaming: true}
-	scope := gateway.Scope{TenantID: tenant, WorkID: w.ID, RunID: a.ID, Subject: a.TargetRef, DataClass: w.Goal.Constraints.DataClass, Environment: w.Goal.Labels["environment"], StepID: "review-" + a.IntentHash}
+	scope := gateway.Scope{TenantID: tenant, WorkID: w.ID, RunID: a.ID, Subject: r.Actor, DataClass: w.Goal.Constraints.DataClass, Environment: w.Goal.Labels["environment"], StepID: "review-" + a.IntentHash}
 	response, err := r.Gateway.Generate(ctx, scope, req, nil)
 	if err != nil {
 		return zero, fmt.Errorf("independent review: %w", err)
@@ -193,4 +197,13 @@ func (e *Engine) review(ctx context.Context, r ModelReviewer, tenant, id string,
 		return zero, err
 	}
 	return e.Actions.DecideReviewed(ctx, tenant, a.ID, action.ReviewedDecision{ActionVersion: a.Version, WorkVersion: current.Version, Approver: r.Actor, Decision: v.Decision, IntentHash: v.Hash, Comment: v.Reason, WorkOwner: current.OwnerActor, ReviewDigest: digest})
+}
+
+func ReadReviewTool(ctx context.Context, tool tools.Tool, args json.RawMessage) (json.RawMessage, error) {
+	info, ok := tools.CallInfoFrom(ctx)
+	if !ok || tool == nil || tool.Descriptor().Risk != domain.RiskR0 || info.Subject == "" || info.WorkID == "" || info.TenantID == "" || info.RunID == "" {
+		return nil, ErrReviewScope
+	}
+	info.AttemptID = cpkit.NewID()
+	return tool.Invoke(security.WithDecisionSlot(tools.WithCallInfo(ctx, info)), "", args)
 }
