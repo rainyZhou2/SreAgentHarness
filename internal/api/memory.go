@@ -150,9 +150,28 @@ func (m *MemoryAPI) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	list, err := m.Store.ListMemories(r.Context(), id.tenant, contracts.MemoryFilter{Status: q.Get("status"), Scope: q.Get("scope"),
-		ScopeID: q.Get("scope_id"), Query: q.Get("q"), Limit: limit})
+	limit, ok := pageLimit(w, r, 100, 500)
+	if !ok {
+		return
+	}
+	if len(q.Get("q")) > 1024 {
+		writeErr(w, http.StatusBadRequest, "invalid_query", "query is too long")
+		return
+	}
+	f := contracts.MemoryFilter{Status: q.Get("status"), Scope: q.Get("scope"), ScopeID: q.Get("scope_id"), Query: q.Get("q"), Limit: limit}
+	cursor := q.Get("cursor")
+	var list []memory.Memory
+	var next string
+	var err error
+	if pager, ok := m.Store.(interface {
+		ListMemoriesPage(context.Context, string, contracts.MemoryFilter, string) ([]memory.Memory, string, error)
+	}); ok {
+		list, next, err = pager.ListMemoriesPage(r.Context(), id.tenant, f, cursor)
+	} else if cursor != "" {
+		err = contracts.ErrPageCursor
+	} else {
+		list, err = m.Store.ListMemories(r.Context(), id.tenant, f)
+	}
 	if err != nil {
 		m.Server.domainErr(w, err)
 		return
@@ -163,7 +182,7 @@ func (m *MemoryAPI) list(w http.ResponseWriter, r *http.Request) {
 			visible = append(visible, mem)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"memories": visible})
+	writePage(w, "memories", visible, next)
 }
 
 func (m *MemoryAPI) get(w http.ResponseWriter, r *http.Request) {
@@ -442,12 +461,28 @@ func (m *MemoryAPI) experiences(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	list, err := m.Store.ListExperiences(r.Context(), id.tenant, r.URL.Query().Get("run_id"))
+	limit, ok := pageLimit(w, r, 200, 200)
+	if !ok {
+		return
+	}
+	run, cursor := r.URL.Query().Get("run_id"), r.URL.Query().Get("cursor")
+	var list []contracts.ExperienceView
+	var next string
+	var err error
+	if pager, ok := m.Store.(interface {
+		ListExperiencesPage(context.Context, string, string, int, string) ([]contracts.ExperienceView, string, error)
+	}); ok {
+		list, next, err = pager.ListExperiencesPage(r.Context(), id.tenant, run, limit, cursor)
+	} else if cursor != "" {
+		err = contracts.ErrPageCursor
+	} else {
+		list, err = m.Store.ListExperiences(r.Context(), id.tenant, run)
+	}
 	if err != nil {
 		m.Server.domainErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"experiences": list})
+	writePage(w, "experiences", list, next)
 }
 
 func (m *MemoryAPI) createIncident(w http.ResponseWriter, r *http.Request) {
@@ -515,11 +550,34 @@ func (m *MemoryAPI) listIncident(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	upTo, _ := strconv.ParseInt(r.URL.Query().Get("up_to"), 10, 64)
-	list, err := m.Store.ListIncidentEvents(r.Context(), id.tenant, r.PathValue("incident_id"), upTo)
+	limit, ok := pageLimit(w, r, 1000, 1000)
+	if !ok {
+		return
+	}
+	var upTo int64
+	var err error
+	if v := r.URL.Query().Get("up_to"); v != "" {
+		upTo, err = strconv.ParseInt(v, 10, 64)
+		if err != nil || upTo < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_version", "invalid incident version")
+			return
+		}
+	}
+	var list []contracts.IncidentEvent
+	var next string
+	incident, cursor := r.PathValue("incident_id"), r.URL.Query().Get("cursor")
+	if pager, ok := m.Store.(interface {
+		ListIncidentEventsPage(context.Context, string, string, int64, int, string) ([]contracts.IncidentEvent, string, error)
+	}); ok {
+		list, next, err = pager.ListIncidentEventsPage(r.Context(), id.tenant, incident, upTo, limit, cursor)
+	} else if cursor != "" {
+		err = contracts.ErrPageCursor
+	} else {
+		list, err = m.Store.ListIncidentEvents(r.Context(), id.tenant, incident, upTo)
+	}
 	if err != nil {
 		m.Server.domainErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": list})
+	writePage(w, "events", list, next)
 }

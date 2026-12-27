@@ -250,6 +250,8 @@ func writeErr(w http.ResponseWriter, code int, kind, msg string) {
 
 func (s *Server) storeErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, contracts.ErrPageCursor):
+		writeErr(w, http.StatusBadRequest, "invalid_cursor", "invalid or unsupported page cursor")
 	case errors.Is(err, domain.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "run or resource not found")
 	default:
@@ -374,20 +376,27 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 200 {
-			writeErr(w, http.StatusBadRequest, "invalid_limit", "limit must be 1..200")
-			return
-		}
-		limit = n
+	limit, ok := pageLimit(w, r, 50, 200)
+	if !ok {
+		return
 	}
 	status := domain.RunStatus(r.URL.Query().Get("status"))
 	p, _ := auth.FromContext(r.Context())
 	var runs []domain.Run
 	var err error
-	if lister, ok := s.Store.(interface {
+	var next string
+	cursor := r.URL.Query().Get("cursor")
+	if pager, ok := s.Store.(interface {
+		ListRunsPage(context.Context, string, domain.RunStatus, int, *string, string) ([]domain.Run, string, error)
+	}); ok {
+		var owner *string
+		if !isAdmin(p) {
+			owner = &id.actor
+		}
+		runs, next, err = pager.ListRunsPage(r.Context(), id.tenant, status, limit, owner, cursor)
+	} else if cursor != "" {
+		err = contracts.ErrPageCursor
+	} else if lister, ok := s.Store.(interface {
 		ListRunsFor(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID string) ([]domain.Run, error)
 	}); ok && !isAdmin(p) {
 		runs, err = lister.ListRunsFor(r.Context(), id.tenant, status, limit, id.actor)
@@ -416,7 +425,7 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	for _, run := range runs {
 		out = append(out, item{Run: run, DisplayStatus: run.DisplayStatus(), Goal: s.goalText(r.Context(), id.tenant, run)})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"runs": out})
+	writePage(w, "runs", out, next)
 }
 
 // maxInlineArtifact bounds artifacts inlined into step listings.

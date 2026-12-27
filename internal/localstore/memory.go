@@ -292,37 +292,8 @@ func (s *Store) GetMemory(ctx context.Context, tenantID, id string) (memory.Memo
 }
 
 func (s *Store) ListMemories(ctx context.Context, tenantID string, f contracts.MemoryFilter) ([]memory.Memory, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if f.Limit <= 0 || f.Limit > 500 {
-		f.Limit = 100
-	}
-	q := strings.ToLower(strings.TrimSpace(f.Query))
-	var out []memory.Memory
-	for _, rec := range s.memories {
-		m := rec.Mem
-		if m.TenantID != tenantID || !s.memoryReadableLocked(ctx, rec) {
-			continue
-		}
-		if f.Status != "" && m.Status != f.Status {
-			continue
-		}
-		if f.Scope != "" && m.Scope != f.Scope {
-			continue
-		}
-		if f.ScopeID != "" && m.ScopeID != f.ScopeID {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(m.Title+"\n"+m.Content+"\n"+m.Subject), q) {
-			continue
-		}
-		out = append(out, m)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
-	if len(out) > f.Limit {
-		out = out[:f.Limit]
-	}
-	return out, nil
+	items, _, err := s.ListMemoriesPage(ctx, tenantID, f, "")
+	return items, err
 }
 
 func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) ([]memory.Candidate, error) {
@@ -574,23 +545,8 @@ func (s *Store) InsertExperience(ctx context.Context, e memory.Experience) (bool
 }
 
 func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]contracts.ExperienceView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []contracts.ExperienceView
-	query := `SELECT data FROM objects WHERE kind='experience' AND parent=?`
-	args := []any{tenantID}
-	if runID != "" {
-		query += " AND id=?"
-		args = append(args, tenantID+"/"+runID)
-	}
-	query += ` ORDER BY rtrim(json_extract(data,'$.view.created_at'),'Z') DESC,id LIMIT 200`
-	err := visitObjects(ctx, s.db, query, func(rec struct {
-		View contracts.ExperienceView `json:"view"`
-	}) bool {
-		out = append(out, rec.View)
-		return true
-	}, args...)
-	return out, err
+	list, _, err := s.ListExperiencesPage(ctx, tenantID, runID, 200, "")
+	return list, err
 }
 
 func (s *Store) CreateIncident(ctx context.Context, tenantID, serviceID, environment string) (string, error) {
@@ -621,27 +577,15 @@ func (s *Store) AppendIncidentEvent(ctx context.Context, tenantID, incidentID st
 		}
 		e.Version, e.CreatedAt = inc.MemoryVersion, now()
 		s.saveIncident(inc)
-		storeEntry(s.buf, s.incidentEvents, incidentID, append(s.incidentEvents[incidentID], e))
+
 		s.put("incidentevent", fmt.Sprintf("%s/%d", incidentID, e.Version), incidentID, e.Version, e)
 		return e.Version, nil
 	})
 }
 
 func (s *Store) ListIncidentEvents(ctx context.Context, tenantID, incidentID string, upTo int64) ([]contracts.IncidentEvent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	inc, ok := s.incidents[incidentID]
-	if !ok || inc.TenantID != tenantID {
-		return nil, domain.ErrNotFound
-	}
-	var out []contracts.IncidentEvent
-	for _, e := range s.incidentEvents[incidentID] {
-		if upTo == 0 || e.Version <= upTo {
-			out = append(out, e)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Version < out[j].Version })
-	return out, nil
+	list, _, err := s.ListIncidentEventsPage(ctx, tenantID, incidentID, upTo, 1000, "")
+	return list, err
 }
 
 func containsString(xs []string, want string) bool {

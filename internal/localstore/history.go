@@ -16,11 +16,10 @@ const sqliteTimestamp = "2006-01-02T15:04:05.999999999"
 const terminalCacheSize = 32
 const activeRuns = "kind='run' AND json_extract(data,'$.status') NOT IN ('COMPLETED','FAILED','CANCELLED')"
 const historyKinds = "'step','checkpoint','flow','flowinput','compact'"
-const runOrder = "rtrim(json_extract(data,'$.created_at'),'Z') DESC,id DESC"
+const runSortKey = "rtrim(json_extract(data,'$.created_at'),'Z')||char(1)||id"
 
 func migrateHistory(ctx context.Context, tx *sql.Tx, _ string) error {
-	_, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS runs_by_tenant ON objects(json_extract(data,'$.tenant_id'),`+runOrder+`) WHERE kind='run';
- CREATE INDEX IF NOT EXISTS scores_by_age ON objects(rtrim(json_extract(data,'$.score.scored_at'),'Z'),id) WHERE kind='reasoningscore';
+	_, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS scores_by_age ON objects(rtrim(json_extract(data,'$.score.scored_at'),'Z'),id) WHERE kind='reasoningscore';
  CREATE INDEX IF NOT EXISTS model_by_tenant ON objects(json_extract(data,'$.tenant_id'),rtrim(json_extract(data,'$.created_at'),'Z')) WHERE kind='modelreq';
  INSERT INTO objects(kind,id,parent,seq,data)
  SELECT 'modelattempt',json_extract(a.value,'$.id'),m.id,0,json_object('request_id',m.id)

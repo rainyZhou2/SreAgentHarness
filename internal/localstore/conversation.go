@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-	"strings"
 	"time"
 
 	"go-sre-harness/internal/domain"
@@ -47,57 +46,8 @@ func (s *Store) GetSession(ctx context.Context, tenantID, sessionID string) (dom
 }
 
 func (s *Store) ListSessions(ctx context.Context, tenantID string, f contracts.SessionFilter) ([]contracts.SessionSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if f.Status == "" {
-		f.Status = "ACTIVE"
-	}
-	if f.Limit <= 0 {
-		f.Limit = 50
-	}
-	var out []contracts.SessionSummary
-	indices := make(map[string]int)
-	for _, sess := range s.sessions {
-		if sess.TenantID != tenantID || sess.Status != f.Status || (f.CreatedBy != "" && sess.CreatedBy != f.CreatedBy) {
-			continue
-		}
-		if f.Query != "" && (sess.Title == nil || !strings.Contains(strings.ToLower(*sess.Title), strings.ToLower(f.Query))) {
-			continue
-		}
-		indices[sess.ID] = len(out)
-		out = append(out, contracts.SessionSummary{Session: sess, LastActivityAt: sess.CreatedAt})
-	}
-	err := visitObjects(ctx, s.db, `SELECT t.data FROM objects t JOIN objects sess ON sess.kind='session' AND sess.id=json_extract(t.data,'$.session_id') WHERE t.kind='turn' AND json_extract(sess.data,'$.tenant_id')=? ORDER BY t.seq,t.id`, func(t domain.Turn) bool {
-		i, ok := indices[t.SessionID]
-		if !ok {
-			return true
-		}
-		summary := &out[i]
-		summary.Turns++
-		if t.CreatedAt.After(summary.LastActivityAt) {
-			summary.LastActivityAt = t.CreatedAt
-		}
-		if t.Status == domain.TurnQueued || t.Status == domain.TurnRunning {
-			summary.ActiveTurns++
-		}
-		if t.RunID != nil {
-			summary.LatestRunID = *t.RunID
-		}
-		return true
-	}, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].LastActivityAt.Equal(out[j].LastActivityAt) {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].LastActivityAt.After(out[j].LastActivityAt)
-	})
-	if len(out) > f.Limit {
-		out = out[:f.Limit]
-	}
-	return out, nil
+	items, _, err := s.ListSessionsPage(ctx, tenantID, f, "")
+	return items, err
 }
 
 func (s *Store) UpdateSession(ctx context.Context, tenantID, id string, title, status *string) (domain.Session, error) {
@@ -334,22 +284,8 @@ func (s *Store) finalizeTurnLocked(r domain.Run) {
 }
 
 func (s *Store) ListTurns(ctx context.Context, tenantID, sessionID, branchID string) ([]domain.Turn, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sess, ok := s.sessions[sessionID]; !ok || sess.TenantID != tenantID {
-		return nil, domain.ErrNotFound
-	}
-	var out []domain.Turn
-	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='turn' AND json_extract(data,'$.session_id')=? ORDER BY seq,id`, func(t domain.Turn) bool {
-		if branchID == "" || t.BranchID == branchID {
-			out = append(out, t)
-		}
-		return true
-	}, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	turns, _, err := s.ListTurnsPage(ctx, tenantID, sessionID, branchID, 1000, "")
+	return turns, err
 }
 
 func (s *Store) GetTurn(ctx context.Context, tenantID, turnID string) (domain.Turn, error) {

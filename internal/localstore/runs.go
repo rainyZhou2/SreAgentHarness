@@ -155,29 +155,8 @@ func (s *Store) GetRun(ctx context.Context, tenantID, runID string) (domain.Run,
 }
 
 func (s *Store) ListRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int) ([]domain.Run, error) {
-	return s.listRuns(ctx, tenantID, status, limit, nil)
-}
-func (s *Store) listRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID *string) ([]domain.Run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var out []domain.Run
-	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='run' AND json_extract(data,'$.tenant_id')=? ORDER BY `+runOrder, func(r domain.Run) bool {
-		if status != "" && r.Status != status {
-			return true
-		}
-		if userID != nil && !domain.SharedInitiator(r.InitiatorType) && (r.InitiatorID == nil || *r.InitiatorID != *userID) {
-			return true
-		}
-		out = append(out, r)
-		return len(out) != limit
-	}, tenantID)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	items, _, err := s.ListRunsPage(ctx, tenantID, status, limit, nil, "")
+	return items, err
 }
 
 func (s *Store) ListSteps(ctx context.Context, tenantID, runID string) ([]domain.Step, error) {
@@ -200,9 +179,6 @@ func (s *Store) ListEvents(ctx context.Context, tenantID, runID string, afterSeq
 	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return nil, domain.ErrNotFound
-	}
-	if limit <= 0 || limit > 1000 {
-		limit = 1000
 	}
 	return s.listEventsLocked(ctx, runID, afterSeq, limit)
 }
@@ -887,5 +863,6 @@ func (s *Store) EventSinkStatuses(ctx context.Context) ([]contracts.EventSinkSta
 // ListRunsFor is ListRuns limited to what userID may see: runs no user
 // started and the runs that user started.
 func (s *Store) ListRunsFor(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID string) ([]domain.Run, error) {
-	return s.listRuns(ctx, tenantID, status, limit, &userID)
+	items, _, err := s.ListRunsPage(ctx, tenantID, status, limit, &userID, "")
+	return items, err
 }

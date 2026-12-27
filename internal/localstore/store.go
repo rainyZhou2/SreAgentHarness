@@ -80,18 +80,18 @@ type workingSet struct {
 	compactions map[string]compactRec
 	shards      map[string][]domain.MemoryShard
 
-	incidents      map[string]incidentRec
-	incidentEvents map[string][]contracts.IncidentEvent
-	serviceDeps    map[string]map[string]string
-	capNodes       map[string]capNodeRec
-	capRels        map[string]capRelRec
-	datasets       map[string]evalDatasetRec
-	evalCases      map[string]evalCaseRec
-	evalRuns       map[string]evalRunRec
-	candidates     map[string]evalCandidateRec
-	rollouts       map[string]evalRolloutRec
-	snapshots      map[string]string // context snapshot id -> run id
-	triggerClaims  map[string]triggerClaimRec
+	incidents map[string]incidentRec
+
+	serviceDeps   map[string]map[string]string
+	capNodes      map[string]capNodeRec
+	capRels       map[string]capRelRec
+	datasets      map[string]evalDatasetRec
+	evalCases     map[string]evalCaseRec
+	evalRuns      map[string]evalRunRec
+	candidates    map[string]evalCandidateRec
+	rollouts      map[string]evalRolloutRec
+	snapshots     map[string]string // context snapshot id -> run id
+	triggerClaims map[string]triggerClaimRec
 }
 
 type attempt struct {
@@ -252,11 +252,11 @@ func (s *Store) reload() error {
 		toolOff:    map[string]map[string]bool{}, outputRevs: map[string][]contracts.OutputRevision{},
 		checkpoints: map[string]checkpointRec{},
 		memories:    map[string]memoryRec{}, memHits: map[string][]memoryHitRec{}, curations: map[string]curate.Proposal{},
-		compactions:    map[string]compactRec{},
-		shards:         map[string][]domain.MemoryShard{},
-		incidents:      map[string]incidentRec{},
-		incidentEvents: map[string][]contracts.IncidentEvent{}, serviceDeps: map[string]map[string]string{},
-		capNodes: map[string]capNodeRec{}, capRels: map[string]capRelRec{},
+		compactions: map[string]compactRec{},
+		shards:      map[string][]domain.MemoryShard{},
+		incidents:   map[string]incidentRec{},
+		serviceDeps: map[string]map[string]string{},
+		capNodes:    map[string]capNodeRec{}, capRels: map[string]capRelRec{},
 		datasets: map[string]evalDatasetRec{}, evalCases: map[string]evalCaseRec{},
 		evalRuns: map[string]evalRunRec{}, candidates: map[string]evalCandidateRec{},
 		rollouts:  map[string]evalRolloutRec{},
@@ -293,7 +293,7 @@ func (s *Store) stop(err error) {
 }
 
 func (s *Store) load() error {
-	rows, err := s.db.Query(`SELECT kind, id, data FROM objects WHERE kind NOT IN ('event','kvver','message','thought','capability','command','cmdkey','attempt','run','runkey','feedback','experience','turn','memhit','outputrev','modelattempt','modelreq','reasoningscore','consolidation',` + historyKinds + `)
+	rows, err := s.db.Query(`SELECT kind, id, data FROM objects WHERE kind NOT IN ('event','incidentevent','kvver','message','thought','capability','command','cmdkey','attempt','run','runkey','feedback','experience','turn','memhit','outputrev','modelattempt','modelreq','reasoningscore','consolidation',` + historyKinds + `)
  OR (` + activeRuns + `)
  OR (kind IN (` + historyKinds + `) AND parent IN (SELECT id FROM objects WHERE ` + activeRuns + `))
  OR (kind='turn' AND json_extract(data,'$.status') NOT IN ('COMPLETED','FAILED','CANCELLED'))
@@ -520,16 +520,6 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.incidents[v.ID] = v
-	case "incidentevent":
-		var v contracts.IncidentEvent
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		incidentID := id
-		if i := strings.LastIndexByte(id, '/'); i > 0 {
-			incidentID = id[:i]
-		}
-		s.incidentEvents[incidentID] = append(s.incidentEvents[incidentID], v)
 	case "servicedep":
 		var v struct {
 			TenantID  string `json:"tenant_id"`

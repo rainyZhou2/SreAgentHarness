@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,15 +72,11 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	f := contracts.SessionFilter{Limit: 50, Query: strings.TrimSpace(q.Get("q"))}
-	if v := q.Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 200 {
-			writeErr(w, http.StatusBadRequest, "invalid_limit", "limit must be 1..200")
-			return
-		}
-		f.Limit = n
+	limit, ok := pageLimit(w, r, 50, 200)
+	if !ok {
+		return
 	}
+	f := contracts.SessionFilter{Limit: limit, Query: strings.TrimSpace(q.Get("q"))}
 	switch strings.ToUpper(q.Get("status")) {
 	case "", "ACTIVE":
 	case "ARCHIVED":
@@ -95,7 +92,19 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	if p, _ := auth.FromContext(r.Context()); !isAdmin(p) {
 		f.CreatedBy = id.actor // a user lists their own chats
 	}
-	list, err := s.Store.ListSessions(r.Context(), id.tenant, f)
+	var list []contracts.SessionSummary
+	var next string
+	var err error
+	cursor := q.Get("cursor")
+	if pager, ok := s.Store.(interface {
+		ListSessionsPage(context.Context, string, contracts.SessionFilter, string) ([]contracts.SessionSummary, string, error)
+	}); ok {
+		list, next, err = pager.ListSessionsPage(r.Context(), id.tenant, f, cursor)
+	} else if cursor != "" {
+		err = contracts.ErrPageCursor
+	} else {
+		list, err = s.Store.ListSessions(r.Context(), id.tenant, f)
+	}
 	if err != nil {
 		s.domainErr(w, err)
 		return
@@ -103,7 +112,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []contracts.SessionSummary{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+	writePage(w, "sessions", list, next)
 }
 
 // updateSession renames a session or archives, restores or deletes it.
@@ -306,12 +315,28 @@ func (s *Server) listTurns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	turns, err := s.Store.ListTurns(r.Context(), id.tenant, r.PathValue("session_id"), r.URL.Query().Get("branch_id"))
+	limit, ok := pageLimit(w, r, 1000, 1000)
+	if !ok {
+		return
+	}
+	session, branch, cursor := r.PathValue("session_id"), r.URL.Query().Get("branch_id"), r.URL.Query().Get("cursor")
+	var turns []domain.Turn
+	var next string
+	var err error
+	if pager, ok := s.Store.(interface {
+		ListTurnsPage(context.Context, string, string, string, int, string) ([]domain.Turn, string, error)
+	}); ok {
+		turns, next, err = pager.ListTurnsPage(r.Context(), id.tenant, session, branch, limit, cursor)
+	} else if cursor != "" {
+		err = contracts.ErrPageCursor
+	} else {
+		turns, err = s.Store.ListTurns(r.Context(), id.tenant, session, branch)
+	}
 	if err != nil {
 		s.domainErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"turns": turns})
+	writePage(w, "turns", turns, next)
 }
 
 func (s *Server) getTurn(w http.ResponseWriter, r *http.Request) {

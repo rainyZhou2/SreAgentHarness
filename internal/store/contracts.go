@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/domain"
 )
+
+var ErrPageCursor = errors.New("invalid or incompatible page cursor")
 
 type tenantKey struct{}
 
