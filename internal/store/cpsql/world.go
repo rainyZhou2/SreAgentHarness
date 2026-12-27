@@ -182,11 +182,18 @@ func (s *Store) AssertFact(ctx context.Context, f world.Fact) (world.Fact, bool,
 		// Same value: a re-observation that refreshes freshness only. A
 		// later observation of one side of a conflict resolves it instead
 		// (below), so the stale side does not stay open.
-		if match != nil && (!conflict || match.ValidFrom.Equal(f.ValidFrom)) {
+		// A fresh sample after expiry starts a new interval. Renewing the
+		// previous one would erase the gap from historical snapshots.
+		expired := match != nil && match.ExpiresAt != nil && f.ExpiresAt != nil &&
+			!match.ExpiresAt.After(f.ValidFrom) && f.ValidFrom.After(match.ValidFrom)
+		if match != nil && !expired && (!conflict || match.ValidFrom.Equal(f.ValidFrom)) {
 			prev := *match
-			if f.ObservedAt.After(prev.SeenBy(f.ObservedAt)) {
-				if _, err := tx.ExecContext(ctx, s.q(`UPDATE world_facts SET confirmed_at=? WHERE id=?`),
-					s.t(f.ObservedAt), prev.ID); err != nil {
+			if f.ObservedAt.After(prev.ObservedAt) && (prev.ConfirmedAt == nil || f.ObservedAt.After(*prev.ConfirmedAt)) {
+				if f.ExpiresAt != nil && f.ExpiresAt.After(f.ObservedAt) && prev.ValidTo == nil {
+					prev.ExpiresAt = f.ExpiresAt
+				}
+				if _, err := tx.ExecContext(ctx, s.q(`UPDATE world_facts SET confirmed_at=?, expires_at=? WHERE id=?`),
+					s.t(f.ObservedAt), s.tp(prev.ExpiresAt), prev.ID); err != nil {
 					return err
 				}
 				c := f.ObservedAt
@@ -255,10 +262,32 @@ func (s *Store) AssertRelation(ctx context.Context, r world.Relation) (world.Rel
 				return err
 			}
 		}
-		cur, err := scanRel(tx.QueryRowContext(ctx, s.q(`SELECT `+relCols+` FROM world_relations WHERE tenant_id=? AND from_ref=?
-			AND relation_type=? AND to_ref=? AND source=? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
-			ORDER BY valid_from DESC LIMIT 1`), r.TenantID, r.FromRef, r.Type, r.ToRef, r.Source, s.t(r.ValidFrom), s.t(r.ValidFrom)))
+		// Live samples with expiry describe the latest state. A slow poll
+		// must not insert an overlapping edge in a historical gap.
+		live := r.ValidTo != nil && r.ValidFrom.Equal(r.ObservedAt) && r.ValidTo.After(r.ValidFrom)
+		query := `SELECT ` + relCols + ` FROM world_relations WHERE tenant_id=? AND from_ref=?
+			AND relation_type=? AND to_ref=? AND source=?`
+		args := []any{r.TenantID, r.FromRef, r.Type, r.ToRef, r.Source}
+		if !live {
+			query += ` AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)`
+			args = append(args, s.t(r.ValidFrom), s.t(r.ValidFrom))
+		}
+		cur, err := scanRel(tx.QueryRowContext(ctx, s.q(query+` ORDER BY valid_from DESC LIMIT 1`+s.forUpdate()), args...))
+		if err == nil && live && cur.ValidTo != nil && !cur.ValidTo.After(r.ValidFrom) &&
+			(cur.ClosedObservedAt == nil || r.ObservedAt.After(*cur.ClosedObservedAt)) {
+			err = sql.ErrNoRows
+		}
 		if err == nil {
+			// A live, bounded observation can renew its deadline. An explicit
+			// retraction is final, even if a delayed refresh overlaps it.
+			if live && cur.ClosedObservedAt == nil && r.ValidFrom.After(cur.ValidFrom) &&
+				(cur.ValidTo == nil || r.ValidTo.After(*cur.ValidTo)) {
+				if _, err := tx.ExecContext(ctx, s.q(`UPDATE world_relations SET valid_to=? WHERE id=?`),
+					s.t(*r.ValidTo), cur.ID); err != nil {
+					return err
+				}
+				cur.ValidTo = r.ValidTo
+			}
 			out = cur
 			return nil
 		}
@@ -279,8 +308,9 @@ func (s *Store) AssertRelation(ctx context.Context, r world.Relation) (world.Rel
 // RetractRelation closes the open interval of an edge.
 func (s *Store) RetractRelation(ctx context.Context, tenantID, from, typ, to, source string, validTo, observedAt time.Time) error {
 	_, err := s.db.ExecContext(ctx, s.q(`UPDATE world_relations SET valid_to=?, closed_observed_at=? WHERE tenant_id=?
-		AND from_ref=? AND relation_type=? AND to_ref=? AND source=? AND valid_to IS NULL AND valid_from < ?`),
-		s.t(validTo), s.t(observedAt), tenantID, from, typ, to, source, s.t(validTo))
+		AND from_ref=? AND relation_type=? AND to_ref=? AND source=? AND closed_observed_at IS NULL
+		AND (valid_to IS NULL OR valid_to > ?) AND valid_from < ?`),
+		s.t(validTo), s.t(observedAt), tenantID, from, typ, to, source, s.t(validTo), s.t(validTo))
 	return err
 }
 

@@ -37,8 +37,10 @@ type KubernetesConfig struct {
 	DryRun            *bool              `json:"dry_run,omitempty"`
 	// ServiceLabel names the pod/deployment label that identifies the
 	// service (default app.kubernetes.io/name, then app).
-	ServiceLabel string              `json:"service_label,omitempty"`
-	CollectEvery capability.Duration `json:"collect_every,omitempty"`
+	ServiceLabel string `json:"service_label,omitempty"`
+	// DiscoverServices reads Services and EndpointSlices in place of label guesses.
+	DiscoverServices bool                `json:"discover_services,omitempty"`
+	CollectEvery     capability.Duration `json:"collect_every,omitempty"`
 	// MaxReplicas bounds deployment.scale (default 50); MaxScaleFactor the
 	// change per action (default 2: at most double or halve).
 	MaxReplicas    int     `json:"max_replicas,omitempty"`
@@ -284,26 +286,55 @@ func (n k8sNode) readyCondition() (string, time.Time) {
 type list[T any] struct {
 	Items    []T `json:"items"`
 	Metadata struct {
-		Continue string `json:"continue"`
+		Continue        string `json:"continue"`
+		ResourceVersion string `json:"resourceVersion"`
 	} `json:"metadata"`
 }
 
 // listAll pages through a list endpoint up to max items.
 func listAll[T any](ctx context.Context, k *kube, path string, q url.Values, max int) ([]T, error) {
+	return readKubeList[T](ctx, k, path, q, max, false)
+}
+
+func readKubeList[T any](ctx context.Context, k *kube, path string, q url.Values, max int, requireComplete bool) ([]T, error) {
 	var out []T
 	if q == nil {
 		q = url.Values{}
 	}
 	q.Set("limit", "500")
-	for {
+	seen := make(map[string]bool)
+	var version string
+	for page := 0; ; page++ {
+		if page >= 100 {
+			return nil, errors.New("Kubernetes list exceeded 100 pages")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var l list[T]
 		if err := k.c.Get(ctx, path, q, &l); err != nil {
+			if requireComplete {
+				return nil, topologyReadError(err)
+			}
 			return nil, err
+		}
+		if requireComplete {
+			if l.Items == nil || page > 0 && l.Metadata.ResourceVersion != version {
+				return nil, errors.New("incomplete or inconsistent Kubernetes list")
+			}
+			version = l.Metadata.ResourceVersion
+			if n := len(out) + len(l.Items); n > max || n == max && l.Metadata.Continue != "" {
+				return nil, fmt.Errorf("Kubernetes list exceeds %d items", max)
+			}
 		}
 		out = append(out, l.Items...)
 		if l.Metadata.Continue == "" || len(out) >= max {
 			break
 		}
+		if seen[l.Metadata.Continue] || len(l.Metadata.Continue) > 8192 {
+			return nil, errors.New("invalid Kubernetes list continuation")
+		}
+		seen[l.Metadata.Continue] = true
 		q.Set("continue", l.Metadata.Continue)
 	}
 	if len(out) > max {
@@ -374,6 +405,9 @@ func newKubernetes(cfg KubernetesConfig) (*kubernetes, error) {
 	}
 	if cfg.MaxPods <= 0 {
 		cfg.MaxPods = 2000
+	}
+	if cfg.DiscoverServices && cfg.CollectEvery.D() > time.Duration(1<<63-1)/3 {
+		return nil, errors.New("kubernetes: collect_every exceeds topology lifetime range")
 	}
 	cfg.ConfigTransitions = append([]ConfigTransition(nil), cfg.ConfigTransitions...)
 	c := &kubernetes{cfg: cfg, k: k}
@@ -482,8 +516,11 @@ func observeKubeIdentity(o *capability.Observation, ref, kind string, m objMeta)
 // service -> deployment -> pod -> node.
 func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Observation, error) {
 	var o capability.Observation
+	if d, ok := capability.DelegationFrom(ctx); c.cfg.DiscoverServices && ok && (c.cfg.BoundTenant == "" || d.TenantID != c.cfg.BoundTenant) {
+		return o, fmt.Errorf("%w: topology delegation must match the configured tenant", capability.ErrInvalid)
+	}
 	t2 := world.TrustFirstParty
-	nodes, err := listAll[k8sNode](ctx, c.k, "/api/v1/nodes", nil, 5000)
+	nodes, nodeIDs, err := topologyList(ctx, c, "", "/api/v1/nodes", 5000, func(n *k8sNode) objMeta { return n.Metadata })
 	if err != nil {
 		return o, fmt.Errorf("list nodes: %w", err)
 	}
@@ -505,20 +542,18 @@ func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Obs
 		}
 	}
 	for _, ns := range c.k.namespaces() {
-		deps, err := listAll[k8sDeployment](ctx, c.k, "/apis/apps/v1/namespaces/"+ns+"/deployments", nil, 2000)
+		deps, deployIDs, err := topologyList(ctx, c, ns, "/apis/apps/v1/namespaces/"+ns+"/deployments", 2000, func(d *k8sDeployment) objMeta { return d.Metadata })
 		if err != nil {
 			return o, fmt.Errorf("list deployments in %s: %w", ns, err)
 		}
 		rsOwner := map[string]string{} // replicaset -> deployment
-		rss, err := listAll[k8sReplicaSet](ctx, c.k, "/apis/apps/v1/namespaces/"+ns+"/replicasets", nil, 10000)
+		rss, rsIDs, err := topologyList(ctx, c, ns, "/apis/apps/v1/namespaces/"+ns+"/replicasets", 10000, func(rs *kubeMetadata) objMeta { return rs.Metadata })
 		if err != nil {
 			return o, fmt.Errorf("list replicasets in %s: %w", ns, err)
 		}
 		for _, rs := range rss {
-			for _, ow := range rs.Metadata.OwnerReferences {
-				if ow.Controller && ow.Kind == "Deployment" {
-					rsOwner[rs.Metadata.Name] = ow.Name
-				}
+			if owner := topologyOwner(rs.Metadata, "Deployment", deployIDs); owner != "" {
+				rsOwner[rs.Metadata.Name] = owner
 			}
 		}
 		for _, d := range deps {
@@ -539,17 +574,21 @@ func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Obs
 				fact(ref, "available", available, t2),
 				fact(ref, "revision", d.Metadata.Annotations[revisionAnno], t2),
 				fact(ref, "paused", strconv.FormatBool(d.Spec.Paused), t2))
-			if svc := c.serviceOf(d.Spec.Template.Metadata.Labels, ns); svc != "" {
+			if svc := c.serviceOf(d.Spec.Template.Metadata.Labels, ns); !c.cfg.DiscoverServices && svc != "" {
 				o.Relations = append(o.Relations, world.Relation{FromRef: svc, Type: "deployed_as", ToRef: ref})
 				o.Facts = append(o.Facts, fact(svc, "deployment", ref, t2))
 			}
 		}
-		pods, err := listAll[k8sPod](ctx, c.k, "/api/v1/namespaces/"+ns+"/pods", nil, c.cfg.MaxPods)
+		pods, podIDs, err := topologyList(ctx, c, ns, "/api/v1/namespaces/"+ns+"/pods", c.cfg.MaxPods, func(p *k8sPod) objMeta { return p.Metadata })
 		if err != nil {
 			return o, fmt.Errorf("list pods in %s: %w", ns, err)
 		}
+		podDeployments := make(map[string]string)
 		for _, p := range pods {
 			ref := "pod://" + ns + "/" + p.Metadata.Name
+			if c.cfg.DiscoverServices {
+				observeKubeIdentity(&o, ref, "pod", p.Metadata)
+			}
 			ready, restarts, waiting := p.ready()
 			phase := p.Status.Phase
 			if waiting != "" {
@@ -560,13 +599,26 @@ func (c *kubernetes) collect(ctx context.Context, now time.Time) (capability.Obs
 			if len(p.Spec.Containers) > 0 {
 				o.Facts = append(o.Facts, fact(ref, "image", p.Spec.Containers[0].Image, t2))
 			}
-			if kind, name := p.owner(); kind == "ReplicaSet" && rsOwner[name] != "" {
-				o.Relations = append(o.Relations, world.Relation{FromRef: "deployment://" + ns + "/" + rsOwner[name],
+			if dep := rsOwner[topologyOwner(p.Metadata, "ReplicaSet", rsIDs)]; dep != "" {
+				depRef := "deployment://" + ns + "/" + dep
+				podDeployments[p.Metadata.Name] = depRef
+				o.Relations = append(o.Relations, world.Relation{FromRef: depRef,
 					Type: "owns", ToRef: ref})
 			}
-			if p.Spec.NodeName != "" {
+			if p.Spec.NodeName != "" && (nodeIDs == nil || nodeIDs[p.Spec.NodeName] != "") {
 				o.Relations = append(o.Relations, world.Relation{FromRef: ref, Type: "runs_on", ToRef: "node://" + p.Spec.NodeName})
 			}
+		}
+		if c.cfg.DiscoverServices {
+			if err := c.observeServiceTopology(ctx, &o, ns, podIDs, podDeployments, now); err != nil {
+				return capability.Observation{}, fmt.Errorf("service topology in %s: %w", ns, err)
+			}
+		}
+	}
+	if c.cfg.DiscoverServices {
+		until := now.Add(3 * c.cfg.CollectEvery.D())
+		for i := range o.Relations {
+			o.Relations[i].ValidTo = &until
 		}
 	}
 	return o, nil
