@@ -5,6 +5,7 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/quota"
 )
 
@@ -125,4 +126,24 @@ func BuildApprovalCard(rec Record, desc *Descriptor, verifyWindow, stableFor cpk
 		}
 	}
 	return card
+}
+
+func (rt *Runtime) ApprovalCard(rec Record, success *outcome.Spec) ApprovalCard {
+	var desc *Descriptor
+	if rt != nil && rt.Registry != nil {
+		if ex, ok := rt.Registry.Lookup(rec.ActionName); ok && matchesExecutor(rec, ex) {
+			d := ex.Descriptor()
+			desc = &d
+		}
+	}
+	var verifyWindow, stableFor cpkit.Duration
+	if success != nil {
+		stableFor = success.StableFor
+		for _, o := range success.AllOf {
+			if o.Window > verifyWindow {
+				verifyWindow = o.Window
+			}
+		}
+	}
+	return BuildApprovalCard(rec, desc, verifyWindow, stableFor)
 }

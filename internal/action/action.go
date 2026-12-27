@@ -368,7 +368,15 @@ type Recommendation struct {
 	Revisions map[string]int64 `json:"revisions"`
 }
 
+type TrialFailure struct {
+	Field             string `json:"field"`
+	Samples           int    `json:"samples"`
+	ControlFailures   int    `json:"control_failures"`
+	CandidateFailures int    `json:"candidate_failures"`
+}
+
 type Approval struct {
+	TrialFailure   *TrialFailure   `json:"trial_failure,omitempty"`
 	ReviewDigest   string          `json:"review_digest,omitempty"`
 	Recommendation *Recommendation `json:"recommendation,omitempty"`
 	ApproverID     string          `json:"approver_id"`

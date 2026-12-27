@@ -21,6 +21,9 @@ func TestControlledReproduction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if rec.Summary != "Historical incident reproduction on release. Original setting b failed 12/40 and 12/40 requests. Mitigation a failed 0/40 in each control." {
+		t.Fatalf("ambiguous trial populations: %s", rec.Summary)
+	}
 	for _, tc := range []struct {
 		statement string
 		gen       int

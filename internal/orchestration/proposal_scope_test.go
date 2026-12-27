@@ -69,3 +69,16 @@ func TestReassessmentRequiresUnexecutedInvalidProposal(t *testing.T) {
 		t.Fatal("unexpected implicit retry")
 	}
 }
+
+func TestPriorTrialFailureIsScoped(t *testing.T) {
+	r := action.Record{Plan: action.Plan{Generation: 1, ActionName: "switch", TargetRef: "service://prod/api", IntentHash: "intent"}, State: action.StateRejected}
+	r.ApprovalLog = []action.Approval{{Decision: "reject", IntentHash: "intent", ReviewDigest: "proof", Comment: "private", TrialFailure: &action.TrialFailure{Field: "path", Samples: 48, ControlFailures: 24, CandidateFailures: 24}}}
+	prior := func() string { return priorMitigations(2, []action.Record{r}, []string{r.TargetRef}) }
+	if got := prior(); !strings.Contains(got, "candidate_failures") || !strings.Contains(got, "path") || strings.Contains(got, "private") {
+		t.Fatalf("feedback %s", got)
+	}
+	r.ApprovalLog[0].IntentHash = "other"
+	if strings.Contains(prior(), "candidate_failures") {
+		t.Fatal("foreign trial disclosed")
+	}
+}

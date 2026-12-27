@@ -1081,7 +1081,7 @@ func (a *API) listWorkActions(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("include") == "approval_cards" {
 		cards := make(map[string]action.ApprovalCard, len(records))
 		for _, rec := range records {
-			cards[rec.ID] = a.approvalCard(rec, wk)
+			cards[rec.ID] = a.Actions.ApprovalCard(rec, wk.Goal.Success)
 		}
 		response["approval_cards"] = cards
 	}
@@ -1127,27 +1127,7 @@ func (a *API) getApprovalCard(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, a.approvalCard(rec, wk))
-}
-
-func (a *API) approvalCard(rec action.Record, wk work.Work) action.ApprovalCard {
-	var desc *action.Descriptor
-	if a.Actions != nil && a.Actions.Registry != nil {
-		if ex, ok := a.Actions.Registry.Lookup(rec.ActionName); ok {
-			d := ex.Descriptor()
-			desc = &d
-		}
-	}
-	var verifyWindow, stableFor cpkit.Duration
-	if wk.Goal.Success != nil {
-		stableFor = wk.Goal.Success.StableFor
-		for _, o := range wk.Goal.Success.AllOf {
-			if o.Window > verifyWindow {
-				verifyWindow = o.Window
-			}
-		}
-	}
-	return action.BuildApprovalCard(rec, desc, verifyWindow, stableFor)
+	writeJSON(w, http.StatusOK, a.Actions.ApprovalCard(rec, wk.Goal.Success))
 }
 
 // actionEffects lists the kernel tool effects on the action's target: the

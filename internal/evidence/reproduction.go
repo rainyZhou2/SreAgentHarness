@@ -32,13 +32,25 @@ func (t MatchedTrial) CleanCandidate(before, after string, exposures int) bool {
 	return t.CleanComparison(before, after) && exposures > 0 && exposures <= t.Candidate.Samples
 }
 func (t MatchedTrial) CleanComparison(before, after string) bool {
+	return t.matched(before, after) && t.Candidate.Failures == 0 && t.Control.Failures == 0
+}
+
+func (t MatchedTrial) MitigationComparison(before, after string, exposures int) bool {
+	return t.MitigationMeasured(before, after, exposures) && t.Candidate.Failures == 0
+}
+
+func (t MatchedTrial) MitigationMeasured(before, after string, exposures int) bool {
+	return t.matched(before, after) && t.Candidate.Failures >= 0 && t.Candidate.Failures <= t.Candidate.Samples && exposures == t.Control.Failures &&
+		exposures >= minTrialFailures && exposures <= t.Control.Samples && exposures*100 >= t.Control.Samples*minTrialFailurePercent
+}
+
+func (t MatchedTrial) matched(before, after string) bool {
 	a, b := t.Candidate, t.Control
 	return t.Start.Before(t.End) && before != after && a.Value == after && b.Value == before &&
 		experimentLabel.MatchString(a.Unit) && experimentLabel.MatchString(b.Unit) && a.Unit != b.Unit &&
 		experimentHash.MatchString(a.Input) && a.Input == b.Input &&
 		experimentHash.MatchString(a.Digest) && experimentHash.MatchString(b.Digest) && a.Digest != b.Digest &&
-		a.Samples == b.Samples && a.Samples >= minTrialSamples && a.Samples <= maxTrialSamples &&
-		a.Failures == 0 && b.Failures == 0
+		a.Samples == b.Samples && a.Samples >= minTrialSamples && a.Samples <= maxTrialSamples
 }
 
 // Reproduction is supplied by a trusted experiment adapter. Context identifies
@@ -105,7 +117,7 @@ func (r Reproduction) Evidence(c Intervention, now time.Time) (Record, error) {
 	}{c, r})
 	rec := Record{TenantID: c.Scope.TenantID, WorkID: c.Scope.WorkID, SourceType: SourceExperiment,
 		SourceRef: fmt.Sprintf("experiment:%d:%s", c.Scope.Generation, c.ActionID), ContentHash: hash,
-		Summary: fmt.Sprintf("matched trials: candidate %d/%d and %d/%d failures, controls 0/%d each", first.Candidate.Failures, first.Candidate.Samples, last.Candidate.Failures, last.Candidate.Samples, first.Control.Samples),
+		Summary: fmt.Sprintf("Historical incident reproduction on %s. Original setting %s failed %d/%d and %d/%d requests. Mitigation %s failed 0/%d in each control.", c.Field, c.Before, first.Candidate.Failures, first.Candidate.Samples, last.Candidate.Failures, last.Candidate.Samples, c.After, first.Control.Samples),
 		Claims:  []string{claim}, OccurredFrom: &first.Start, OccurredTo: &last.End, CapturedAt: last.End,
 		TrustTier: "T1", Kind: KindObservation, Relation: RelCausedBy, Quality: QualityValid, IndependenceGroup: hash}
 	if err := rec.Normalize(now); err != nil {

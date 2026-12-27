@@ -524,6 +524,7 @@ type ReviewStore interface {
 }
 
 type ReviewedDecision struct {
+	TrialFailure                                                     *TrialFailure
 	ActionVersion, WorkVersion                                       int64
 	Approver, Decision, IntentHash, Comment, WorkOwner, ReviewDigest string
 }
@@ -537,12 +538,20 @@ func (rt *Runtime) DecideReviewed(ctx context.Context, tenant, id string, vote R
 	if err != nil {
 		return Record{}, err
 	}
+	if vote.TrialFailure != nil && vote.Decision != "reject" {
+		return Record{}, ErrInvalidState
+	}
 	if rec.Version != vote.ActionVersion || vote.WorkVersion < 1 || vote.ReviewDigest == "" {
 		return Record{}, ErrVersionConflict
 	}
 	return rt.decide(ctx, rec, vote.Approver, vote.Decision, vote.IntentHash, vote.Comment, vote.WorkOwner, func(ctx context.Context, r Record, v int64) (Record, error) {
 		if len(r.ApprovalLog) > len(rec.ApprovalLog) {
-			r.ApprovalLog[len(r.ApprovalLog)-1].ReviewDigest = vote.ReviewDigest
+			last := &r.ApprovalLog[len(r.ApprovalLog)-1]
+			last.ReviewDigest = vote.ReviewDigest
+			if vote.TrialFailure != nil {
+				failure := *vote.TrialFailure
+				last.TrialFailure = &failure
+			}
 		}
 		return store.UpdateReviewedAction(ctx, r, v, vote.WorkVersion)
 	})

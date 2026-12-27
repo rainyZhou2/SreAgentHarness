@@ -22,6 +22,35 @@ func TestReviewCandidateEvidence(t *testing.T) {
 	if !v.valid(a, now) {
 		t.Fatal("matched trial rejected")
 	}
+	impaired := v
+	impaired.Trial.Control.Failures = 10
+	if !impaired.validMitigation(a, now) || impaired.valid(a, now) {
+		t.Fatal("mitigation and prevention trial conditions must be distinct")
+	}
+	negative := impaired
+	negative.Trial.Candidate.Failures = negative.Trial.Control.Failures
+	if !negative.failedMitigation(a, now) || negative.validMitigation(a, now) {
+		t.Fatal("matched failure must allow rejection only")
+	}
+	negative.Trial.Control.Unit = negative.Trial.Candidate.Unit
+	if negative.failedMitigation(a, now) {
+		t.Fatal("unmatched failure must not influence a vote")
+	}
+	for _, bad := range []func(*ReviewTrial){
+		func(r *ReviewTrial) { r.Trial.Candidate.Failures++ },
+		func(r *ReviewTrial) { r.Trial.Control.Failures = 0 },
+		func(r *ReviewTrial) { r.Exposures = 9 },
+		func(r *ReviewTrial) { r.TargetVersion = "stale" },
+		func(r *ReviewTrial) { r.Trial.Control.Input = "other" },
+		func(r *ReviewTrial) { r.Trial.Control.Unit = r.Trial.Candidate.Unit },
+		func(r *ReviewTrial) { r.Failback = &FailbackTrial{} },
+	} {
+		x := impaired
+		bad(&x)
+		if x.validMitigation(a, now) {
+			t.Fatalf("accepted %+v", x)
+		}
+	}
 	for _, bad := range []func(*ReviewTrial){
 		func(r *ReviewTrial) { r.ActionID = "other" }, func(r *ReviewTrial) { r.IntentHash = "" }, func(r *ReviewTrial) { r.TargetUID = "" }, func(r *ReviewTrial) { r.TargetVersion = "previous" },
 		func(r *ReviewTrial) { r.Exposures = 0 }, func(r *ReviewTrial) { r.Exposures = 21 }, func(r *ReviewTrial) { r.Diff.Field = "other" },

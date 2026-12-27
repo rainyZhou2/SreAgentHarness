@@ -27,14 +27,20 @@ func (v ReviewTrial) valid(a action.Record, at time.Time) bool {
 	return v.validFor(a, at, false)
 }
 
-func (v ReviewTrial) validFor(a action.Record, at time.Time, requireFailback bool) bool {
+func (v ReviewTrial) boundTo(a action.Record, at time.Time) bool {
 	if a.Preflight == nil || a.Preflight.Preview == nil || len(a.Preflight.Preview.Diffs) != 1 {
 		return false
 	}
-	bound := v.ActionID == a.ID && v.IntentHash == a.IntentHash && v.TargetUID == a.TargetUID &&
+	return v.ActionID == a.ID && v.IntentHash == a.IntentHash && v.TargetUID == a.TargetUID &&
 		v.TargetVersion == a.TargetVersion && v.Diff == a.Preflight.Preview.Diffs[0] &&
 		!a.CreatedAt.IsZero() && !v.Trial.Start.Before(a.CreatedAt) && !v.Trial.End.After(at) && at.Sub(v.Trial.End) <= 45*time.Second
-	if !bound {
+}
+func (v ReviewTrial) validMitigation(a action.Record, at time.Time) bool {
+	return v.Failback == nil && v.boundTo(a, at) && v.Trial.MitigationComparison(v.Diff.Before, v.Diff.After, v.Exposures)
+}
+
+func (v ReviewTrial) validFor(a action.Record, at time.Time, requireFailback bool) bool {
+	if !v.boundTo(a, at) {
 		return false
 	}
 	if !requireFailback {
@@ -62,6 +68,9 @@ func (r ModelReviewer) permits(w work.Work, a action.Record, obs ReviewEvidence)
 	if !r.authorized(w, a) || !obs.valid(time.Now()) {
 		return false
 	}
+	if w.Kind == work.KindIncident && r.RequireMitigationTrial {
+		return !w.Template.RequireFailback && obs.Trial != nil && obs.Trial.validMitigation(a, obs.ObservedAt)
+	}
 	if obs.Trial == nil {
 		return !w.Template.RequireFailback && (w.Kind == work.KindIncident || !r.RequireCorrectionTrial)
 	}
@@ -69,4 +78,16 @@ func (r ModelReviewer) permits(w work.Work, a action.Record, obs ReviewEvidence)
 		return obs.Trial.validFor(a, obs.ObservedAt, true)
 	}
 	return obs.Trial.valid(a, obs.ObservedAt)
+}
+
+func (v ReviewTrial) failedMitigation(a action.Record, at time.Time) bool {
+	return v.Failback == nil && v.boundTo(a, at) && v.Trial.Candidate.Failures > 0 && v.Trial.MitigationMeasured(v.Diff.Before, v.Diff.After, v.Exposures)
+}
+
+func (r ModelReviewer) rejectionEvidence(w work.Work, a action.Record, obs ReviewEvidence) *action.TrialFailure {
+	if !r.RequireMitigationTrial || w.Kind != work.KindIncident || w.Template.RequireFailback || !r.authorized(w, a) || !obs.valid(time.Now()) || obs.Trial == nil || !obs.Trial.failedMitigation(a, obs.ObservedAt) {
+		return nil
+	}
+	trial := obs.Trial.Trial
+	return &action.TrialFailure{Field: obs.Trial.Diff.Field, Samples: trial.Candidate.Samples, ControlFailures: trial.Control.Failures, CandidateFailures: trial.Candidate.Failures}
 }

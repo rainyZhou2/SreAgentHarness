@@ -37,9 +37,10 @@ func proposalScope(tpl work.Template, source string, scope []string) string {
 
 func priorMitigations(generation int, records []action.Record, scope []string) string {
 	type mitigation struct {
-		Action string       `json:"action"`
-		Target string       `json:"target"`
-		State  action.State `json:"state"`
+		TrialFailure *action.TrialFailure `json:"trial_failure,omitempty"`
+		Action       string               `json:"action"`
+		Target       string               `json:"target"`
+		State        action.State         `json:"state"`
 	}
 	var prior []mitigation
 	var invalid bool
@@ -48,7 +49,16 @@ func priorMitigations(generation int, records []action.Record, scope []string) s
 			if r.State == action.StateRejected && r.Preflight != nil && r.Preflight.InvalidArguments {
 				invalid = true
 			}
-			prior = append(prior, mitigation{r.ActionName, r.TargetRef, r.State})
+			item := mitigation{Action: r.ActionName, Target: r.TargetRef, State: r.State}
+			if r.State == action.StateRejected {
+				for _, vote := range r.ApprovalLog {
+					if vote.Decision == "reject" && vote.IntentHash == r.IntentHash && vote.ReviewDigest != "" && vote.TrialFailure != nil {
+						item.TrialFailure = vote.TrialFailure
+						break
+					}
+				}
+			}
+			prior = append(prior, item)
 		}
 	}
 	if len(prior) == 0 {
