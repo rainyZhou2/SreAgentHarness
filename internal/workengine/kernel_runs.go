@@ -35,7 +35,8 @@ type workRunStore interface {
 func (k KernelRuns) ReserveRun(ctx context.Context, req orchestration.RunRequest) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	gc := domain.GoalContext{ReceivedAt: time.Now().UTC(), Services: req.Services, Labels: req.Labels,
+	gc := domain.GoalContext{ReceivedAt: req.ReceivedAt, Window: req.Window, Incident: req.Incident,
+		Services: req.Services, Labels: req.Labels,
 		Source: req.Source, Mode: req.Mode, DataClass: req.DataClass, ReadOnly: req.ReadOnly, AllowedTools: req.AllowedTools,
 		ToolsRestricted: req.ToolsRestricted}
 	owner := &domain.WorkRunOwner{WorkID: req.WorkID, Generation: req.Generation, StageID: req.StageID}

@@ -77,6 +77,9 @@ type Config struct {
 
 // Run starts the local harness and blocks until ctx is cancelled.
 func Run(ctx context.Context, cfg Config) error {
+	if err := workengine.ValidateEventMode(os.Getenv); err != nil {
+		return err
+	}
 	if cfg.HTTPAddr == "" {
 		cfg.HTTPAddr = "127.0.0.1:0"
 	}
@@ -247,21 +250,16 @@ func Run(ctx context.Context, cfg Config) error {
 	if router, err = router.WithClassifier(os.Getenv("HARNESS_PLANNER_ROUTER_EXAMPLES")); err != nil {
 		return err
 	}
-	var gatherer kernel.ContextGatherer
-	var envGatherer *envctx.Gatherer
-	if len(local.ContextProviders) > 0 || workengine.FlagsFromEnv(os.Getenv).Engine {
-		deps := envctx.Deps{Registry: reg, Dependencies: store, Network: extensions.NetPolicy{Allow: networks}, Timeout: 5 * time.Second}
-		var providers []envctx.Provider
-		for i, pc := range local.ContextProviders {
-			p, err := envctx.Build(pc, deps)
-			if err != nil {
-				return fmt.Errorf("local config context_providers[%d]: %w", i, err)
-			}
-			providers = append(providers, p)
+	deps := envctx.Deps{Registry: reg, Dependencies: store, Network: extensions.NetPolicy{Allow: networks}, Timeout: 5 * time.Second}
+	var contextProviders []envctx.Provider
+	for i, pc := range local.ContextProviders {
+		p, err := envctx.Build(pc, deps)
+		if err != nil {
+			return fmt.Errorf("local config context_providers[%d]: %w", i, err)
 		}
-		envGatherer = &envctx.Gatherer{Providers: providers, Log: cfg.Log.With("component", "envctx")}
-		gatherer = envGatherer
+		contextProviders = append(contextProviders, p)
 	}
+	envGatherer := &envctx.Gatherer{Providers: contextProviders, Log: cfg.Log.With("component", "envctx")}
 	offload := local.OutputOffloadBytes
 	if offload == 0 {
 		offload = kernel.DefaultOffloadBytes
@@ -278,7 +276,7 @@ func Run(ctx context.Context, cfg Config) error {
 		StepTimeout: 2 * time.Minute, Checkpoints: true, Rules: rules, Planner: plannerSvc,
 		Memory: retriever, PlanMemory: retriever, CapabilityMap: graphSvc,
 		Skills: extRT, ToolToggles: store, PlanApprovers: 1, PlanApprovalMode: "auto", Observer: metrics,
-		Context: gatherer, OutputOffloadBytes: offload, Strategies: strategies,
+		Context: envGatherer, OutputOffloadBytes: offload, Strategies: strategies,
 		Verifier: &verify.Verifier{}, Calibration: &reasoning.CalibrationService{Store: store}},
 		store, arts, strategy, reg, pol, cfg.Log)
 	pool := kernel.NewPool(worker, cfg.MaxRuns)
@@ -325,13 +323,6 @@ func Run(ctx context.Context, cfg Config) error {
 		}, Interval: 5 * time.Second, Log: cfg.Log.With("component", "consolidator"),
 		Hooks:   []memory.RunHook{reasoning.NewRecorder(store, arts, memWriter, cfg.Log.With("component", "reasoning"))},
 		Indexer: &memory.Indexer{Store: store, Embedder: embedder, Log: cfg.Log.With("component", "memory_indexer")}}
-	var triggers *trigger.Service
-	if len(local.Triggers) > 0 {
-		if triggers, err = trigger.New(local.Triggers, server, store, cfg.Log.With("component", "trigger")); err != nil {
-			return fmt.Errorf("local config triggers: %w", err)
-		}
-		server.Extend(&trigger.API{Service: triggers})
-	}
 	if err := extRT.Sync(ctx); err != nil {
 		cfg.Log.Warn("initial extensions sync", "err", err)
 	}
@@ -342,12 +333,15 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if work != nil {
-		memoryAPI.Governance = &memory.GovernanceService{Store: securedMemory, Authority: work.store}
-		work.engine.MirrorTriggers(triggers, workengine.FlagsFromEnv(os.Getenv))
-		work.engine.AttachContext(envGatherer)
-		retriever.Env = work.engine.MemoryEnv
-
+	memoryAPI.Governance = &memory.GovernanceService{Store: securedMemory, Authority: work.store}
+	work.engine.AttachContext(envGatherer)
+	retriever.Env = work.engine.MemoryEnv
+	var triggers *trigger.Service
+	if len(local.Triggers) > 0 {
+		if triggers, err = trigger.New(local.Triggers, work.engine.Ingestor, store, cfg.Log.With("component", "trigger")); err != nil {
+			return fmt.Errorf("local config triggers: %w", err)
+		}
+		server.Extend(&trigger.API{Service: triggers})
 	}
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
@@ -364,9 +358,7 @@ func Run(ctx context.Context, cfg Config) error {
 		})
 	}
 	start(extRT.Run)
-	if work != nil {
-		start(work.run)
-	}
+	start(work.run)
 	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	workers.Go(func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

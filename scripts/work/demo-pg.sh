@@ -44,7 +44,7 @@ start() {
   HARNESS_DATABASE_URL="$DB_URL" HARNESS_HTTP_ADDR="127.0.0.1:$PORT" HARNESS_CONFIG="$PWD/scripts/work/harness.pg.json" \
     HARNESS_AUTH_MODE=token HARNESS_AUTH_TOKENS_FILE="$DATA/tokens.json" HARNESS_DEFAULT_TENANT=local \
     HARNESS_ARTIFACT_DIR="$DATA/artifacts" HARNESS_STRATEGY=rule \
-    HARNESS_WORK_ENGINE_ENABLED=1 HARNESS_EVENT_SHADOW_MODE=0 HARNESS_ACTIONS_ENABLED=1 \
+    HARNESS_ACTIONS_ENABLED=1 \
     "$DATA/harness" all >>"$DATA/server.log" 2>&1 &
   SERVER=$!
   for _ in $(seq 1 150); do curl -sf -o /dev/null "$BASE_URL/healthz" && return 0; sleep 0.2; done

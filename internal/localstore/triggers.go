@@ -34,7 +34,7 @@ func (s *Store) ClaimTrigger(ctx context.Context, tenantID, key string, window t
 		} else {
 			rec.Hits++
 			rec.LastSeen = t
-			if extend {
+			if extend && rec.RunID == "" {
 				rec.ExpiresAt = t.Add(window)
 			}
 		}
@@ -44,24 +44,7 @@ func (s *Store) ClaimTrigger(ctx context.Context, tenantID, key string, window t
 	})
 }
 
-// BindTrigger records the run that handles a claim.
-func (s *Store) BindTrigger(ctx context.Context, tenantID, key, claimID, runID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.withStateTxLocked(ctx, func() error {
-		id := triggerKey(tenantID, key)
-		rec, ok := s.triggerClaims[id]
-		if !ok || rec.ClaimID != claimID {
-			return nil
-		}
-		rec.RunID = runID
-		storeEntry(s.buf, s.triggerClaims, id, rec)
-		s.put("triggerclaim", id, tenantID, 0, rec)
-		return nil
-	})
-}
-
-// ReleaseTrigger drops a claim so the next event starts a new run.
+// ReleaseTrigger releases only the specified occurrence.
 func (s *Store) ReleaseTrigger(ctx context.Context, tenantID, key, claimID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

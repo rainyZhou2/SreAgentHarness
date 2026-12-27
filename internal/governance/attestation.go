@@ -1,7 +1,7 @@
 // Package governance decides what a deployment is allowed to turn on
 // (design §4). The rollout switches of the work engine stay what they are;
 // this package validates them against the deployment tier before the
-// engine starts, derives the rollout stage (G0..G5) they amount to, and
+// engine starts, derives the rollout stage (G2..G5) they amount to, and
 // produces a machine-readable launch attestation.
 //
 // The gate never widens anything. When a production deployment asks for
@@ -45,8 +45,7 @@ func ParseTier(s string) (Tier, error) {
 type Stage string
 
 const (
-	G0 Stage = "G0" // engine disabled
-	G1 Stage = "G1" // shadow: events mirrored and compared, no Works from events
+	G0 Stage = "G0" // deployment refused
 	G2 Stage = "G2" // read-only: Works, watches, RCA, drafts; no actions
 	G3 Stage = "G3" // dry-run: preflight and approval, dispatch simulated
 	G4 Stage = "G4" // bounded production: allow-listed actions with human approval
@@ -56,8 +55,6 @@ const (
 // Flags are the rollout switches the gate looks at (a copy of the work
 // engine's, so this package does not depend on it).
 type Flags struct {
-	Engine bool `json:"engine"`
-	Shadow bool `json:"shadow"`
 	// Actions enables the action runtime and action stages.
 	Actions                 bool `json:"actions"`
 	ActionDryRun            bool `json:"action_dry_run"`
@@ -177,10 +174,6 @@ func (a Attestation) OK() bool { return a.Mode != ModeRefused }
 // StageOf derives the rollout stage from the flags.
 func StageOf(f Flags) Stage {
 	switch {
-	case !f.Engine:
-		return G0
-	case f.Shadow:
-		return G1
 	case !f.Actions:
 		return G2
 	case f.ActionDryRun:
@@ -244,7 +237,7 @@ func Evaluate(in Input) Attestation {
 	}
 
 	// ---- observability (G2+) ----
-	if f.Engine && !f.Shadow {
+	{
 		missing, unhealthy := []string{}, []string{}
 		for _, s := range in.DataSources {
 			if !s.Required {
@@ -266,8 +259,6 @@ func Evaluate(in Input) Attestation {
 		check("sources.required", len(missing) == 0 && len(unhealthy) == 0, block,
 			fmt.Sprintf("required sources disabled %v, unhealthy %v", missing, unhealthy),
 			"run: harness doctor --checks sources; fix or re-enable the listed sources")
-	} else {
-		add(Check{ID: "sources.required", Status: Skip})
 	}
 
 	// ---- actions (G3+) ----

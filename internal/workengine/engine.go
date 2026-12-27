@@ -1,14 +1,5 @@
 // Package workengine assembles the control plane (Works, events, watches,
 // world state, actions, outcomes) for the team server and the local app.
-// Complete capabilities are enabled by default; these switches remain as
-// explicit rollout and rollback controls:
-//
-//	HARNESS_WORK_ENGINE_ENABLED  Work API, orchestrator, watches (default on)
-//	HARNESS_EVENT_SHADOW_MODE    record routing decisions without creating Works
-//	                             (default off)
-//	HARNESS_ACTIONS_ENABLED      action runtime and action stages (default on)
-//
-// With the engine off nothing here runs and the run API is unchanged.
 package workengine
 
 import (
@@ -45,7 +36,6 @@ import (
 	"go-sre-harness/internal/provenance"
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/trigger"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workapi"
 	"go-sre-harness/internal/workeval"
@@ -84,8 +74,6 @@ type Config struct {
 
 // Flags are the rollout switches.
 type Flags struct {
-	Engine  bool
-	Shadow  bool
 	Actions bool
 	// RequireDistinctApprover forbids a Work owner to approve its actions.
 	RequireDistinctApprover bool
@@ -97,9 +85,6 @@ type Flags struct {
 	// ModelMaxDataClass is the most sensitive data class sent to the model
 	// provider (HARNESS_MODEL_MAX_DATA_CLASS, default confidential).
 	ModelMaxDataClass string
-	// TriggerMirror copies v1 webhook events into the event inbox for the
-	// shadow comparison (HARNESS_TRIGGER_MIRROR, default: on in shadow mode).
-	TriggerMirror bool
 	// InboxPayloadRetention / InboxRecordRetention bound event_inbox
 	// (HARNESS_EVENT_PAYLOAD_RETENTION default 336h, HARNESS_EVENT_RETENTION
 	// default 2160h; "0" keeps forever).
@@ -145,6 +130,28 @@ func actionEnabled(getenv func(string) string) bool {
 	return true
 }
 
+// ValidateEventMode prevents a formerly passive deployment from starting live work.
+func ValidateEventMode(getenv func(string) string) error {
+	for _, retired := range []struct {
+		name string
+		live bool
+	}{
+		{"HARNESS_WORK_ENGINE_ENABLED", true},
+		{"HARNESS_EVENT_SHADOW_MODE", false},
+		{"HARNESS_TRIGGER_MIRROR", false},
+	} {
+		raw := strings.TrimSpace(getenv(retired.name))
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseBool(raw)
+		if err != nil || v != retired.live {
+			return fmt.Errorf("%s is retired: review live event ingestion and remove the setting before startup", retired.name)
+		}
+	}
+	return nil
+}
+
 // FlagsFromEnv reads the flags.
 func FlagsFromEnv(getenv func(string) string) Flags {
 	b := func(k string, def bool) bool {
@@ -153,8 +160,7 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 		}
 		return def
 	}
-	f := Flags{Engine: b("HARNESS_WORK_ENGINE_ENABLED", true), Shadow: b("HARNESS_EVENT_SHADOW_MODE", false),
-		Actions: actionEnabled(getenv), RequireDistinctApprover: b("HARNESS_REQUIRE_DISTINCT_APPROVER", true),
+	f := Flags{Actions: actionEnabled(getenv), RequireDistinctApprover: b("HARNESS_REQUIRE_DISTINCT_APPROVER", true),
 		RequireKnownTarget: b("HARNESS_ACTION_REQUIRE_KNOWN_TARGET", true),
 		ApprovalTTL:        30 * time.Minute, EvidencePlanning: b("HARNESS_EVIDENCE_PLANNING", true)}
 	if d, err := time.ParseDuration(getenv("HARNESS_ACTION_APPROVAL_TTL")); err == nil && d > 0 {
@@ -175,7 +181,6 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 	f.ActionAllowlist, f.ActionScope = csv(getenv("HARNESS_ACTION_ALLOWLIST")), csv(getenv("HARNESS_ACTION_SCOPE"))
 	f.ReviewedActions = csv(getenv("HARNESS_ACTION_REVIEWED"))
 	f.Preauthorized = append(csv(getenv("HARNESS_ACTION_PREAUTHORIZED")), f.ReviewedActions...)
-	f.TriggerMirror = b("HARNESS_TRIGGER_MIRROR", f.Shadow)
 	f.InboxPayloadRetention, f.InboxRecordRetention = 14*24*time.Hour, 90*24*time.Hour
 	if v := strings.TrimSpace(getenv("HARNESS_EVENT_PAYLOAD_RETENTION")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
@@ -405,7 +410,7 @@ func New(o Options) (*Engine, error) {
 		return nil, err
 	}
 	if len(policies) > 0 {
-		if !o.Flags.Actions || o.Flags.ActionDryRun || o.Flags.Shadow {
+		if !o.Flags.Actions || o.Flags.ActionDryRun {
 			for key, p := range policies {
 				p.RelayURL = ""
 				policies[key] = p
@@ -414,7 +419,7 @@ func New(o Options) (*Engine, error) {
 		o.Store = o.Store.WithIncidentPolicies(policies)
 	}
 	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store, SharedActivation: o.SharedActivation}
-	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Shadow: o.Flags.Shadow, Clock: clock,
+	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Clock: clock,
 		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws)}
 	svc := &orchestration.Service{Store: o.Store, Runs: runs, Actions: recovery, Catalog: cat, Clock: clock, Log: log,
 		AllowInlineTemplates: o.Flags.InlineTemplates, Queues: queues}
@@ -477,7 +482,7 @@ func New(o Options) (*Engine, error) {
 			recovery.Observer = m
 		}
 	}
-	log.Info("work engine assembled", "shadow_events", o.Flags.Shadow, "actions", o.Flags.Actions,
+	log.Info("work engine assembled", "actions_enabled", o.Flags.Actions,
 		"templates", len(cat.List()), "correlation_rules", len(o.Config.CorrelationRules),
 		"actions", len(reg.Descriptors()), "metric_sources", len(metricSources))
 	return e, nil
@@ -543,16 +548,6 @@ func (e *Engine) Run(ctx context.Context) error {
 		})
 	}
 	return g.Wait()
-}
-
-// MirrorTriggers attaches the v1 trigger service to the event inbox when
-// the TriggerMirror flag is on (v1 behaviour is unchanged).
-func (e *Engine) MirrorTriggers(t *trigger.Service, flags Flags) {
-	if t == nil || !flags.TriggerMirror {
-		return
-	}
-	t.Mirror = orchestration.TriggerMirror{Ingestor: e.Ingestor}
-	e.log.Info("v1 trigger events are mirrored into the event inbox", "shadow", flags.Shadow)
 }
 
 // AttachContext serves World facts to runs through the kernel's context

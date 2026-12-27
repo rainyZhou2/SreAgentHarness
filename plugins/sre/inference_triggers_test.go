@@ -133,24 +133,23 @@ func TestTPOTOnlyAndStreamBreakTriggersAndParallelIncidentOption(t *testing.T) {
 	// 3. ParallelIncident=true routes TPOT/stream events into "inference-incident" and spawns
 	// parallel mitigation (with bound pool target) + read-only RCA children.
 	dir := t.TempDir()
-	cpStore, err := cpsql.OpenSQLite(filepath.Join(dir, "cp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cpStore.Close()
 	ks, err := localstore.Open(filepath.Join(dir, "kernel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ks.Close()
+	cpStore, err := cpsql.OpenSharedSQLite(t.Context(), ks.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpStore.Close()
 
 	engine, err := workengine.New(workengine.Options{
-		Store:      cpStore,
+		Store: cpStore, SharedActivation: ks.AuthorizedActivation(cpStore.CheckSharedActivation),
 		Server:     &api.Server{Store: ks},
 		Extensions: []plugin.WorkExtension{set},
 		Owner:      "worker-1",
 		Flags: workengine.Flags{
-			Engine:       true,
 			Actions:      true,
 			ActionDryRun: true,
 		},

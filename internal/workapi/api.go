@@ -18,7 +18,6 @@
 //	GET  /api/events/{id}                   inbox record
 //	GET  /api/actions/{id}/effects          kernel tool effects on the action's target
 //	POST /api/sources/{source}/events       source-native webhook via a domain capability (service)
-//	GET  /api/events/shadow-report          legacy trigger vs current routing agreement (?since=&until=)
 //	GET  /api/world/entities                ?ref= or ?attr=&value=
 //	GET  /api/world/facts                   ?subject=&predicate=&as_of=&known_at=
 //	POST /api/world/facts                   assert a fact (operator; untrusted tier unless admin)
@@ -1458,41 +1457,6 @@ func (a *API) addEvidence(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, code, out)
-}
-
-// shadowReport compares legacy trigger outcomes with current routing decisions for
-// mirrored events (default: the last 24 hours).
-func (a *API) shadowReport(w http.ResponseWriter, r *http.Request) {
-	p, ok := principal(w, r)
-	if !ok {
-		return
-	}
-	if a.Ingestor == nil {
-		writeErr(w, http.StatusServiceUnavailable, "disabled", "event ingestion is disabled")
-		return
-	}
-	until := a.Clock.Now()
-	since := until.Add(-24 * time.Hour)
-	for name, dst := range map[string]*time.Time{"since": &since, "until": &until} {
-		if v := r.URL.Query().Get(name); v != "" {
-			t, err := time.Parse(time.RFC3339, v)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, "invalid_request", name+" must be RFC 3339")
-				return
-			}
-			*dst = t
-		}
-	}
-	if !until.After(since) || until.Sub(since) > 31*24*time.Hour {
-		writeErr(w, http.StatusBadRequest, "invalid_request", "since must be before until, at most 31 days apart")
-		return
-	}
-	rep, err := a.Ingestor.ShadowReport(r.Context(), p.Tenant, since, until, 5000)
-	if err != nil {
-		a.fail(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, rep)
 }
 
 // postmortemFor loads a Work the caller may fully see and builds its report.

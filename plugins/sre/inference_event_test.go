@@ -115,7 +115,7 @@ func runInferenceBreach(t *testing.T, scenario string) {
 	options := workengine.Options{
 		Policy: policy.Default(), ActionSecurity: runtime.Service,
 		Store: s, SharedActivation: ks.AuthorizedActivation(s.CheckSharedActivation), Server: &api.Server{Store: ks}, Extensions: []plugin.WorkExtension{set}, Owner: "worker-a",
-		Flags: workengine.Flags{Engine: true, Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true,
+		Flags: workengine.Flags{Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true,
 			ActionAllowlist: []string{"serving.scale_prefill"}, ActionScope: []string{svc.Prefill.Ref}},
 	}
 	if ingress {

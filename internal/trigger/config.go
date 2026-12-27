@@ -1,7 +1,7 @@
 // Package trigger turns inbound events (webhooks from alerting, ticketing or
-// any other system) and schedules into runs. Nothing vendor-specific lives
+// any other system) and schedules into inbox events. Nothing vendor-specific lives
 // here: a trigger maps an arbitrary JSON payload with ${...} expressions
-// (the flow DSL expression language) onto a goal and run context.
+// (the flow DSL expression language) onto a Work goal and run context.
 package trigger
 
 import (
@@ -29,7 +29,7 @@ type Config struct {
 	Items string `json:"items,omitempty"`
 	// Filter drops events for which it is false.
 	Filter string `json:"filter,omitempty"`
-	// Resolve marks events that may only update an existing run (attached
+	// Resolve marks events that may only update an existing Work (attached
 	// as evidence) and never start one, e.g. "item.status == 'resolved'".
 	Resolve string `json:"resolve,omitempty"`
 
@@ -77,13 +77,13 @@ type DedupConfig struct {
 	ExtendOnHit bool `json:"extend_on_hit,omitempty"`
 }
 
-// RateConfig bounds new runs per tenant and trigger on this replica.
+// RateConfig bounds new Works per tenant and trigger on this replica.
 type RateConfig struct {
 	PerMinute float64 `json:"per_minute,omitempty"` // 0 = unlimited
 	Burst     int     `json:"burst,omitempty"`
 }
 
-// ScheduleConfig creates one run per interval (patrols, reviews).
+// ScheduleConfig creates one Work per interval (patrols, reviews).
 type ScheduleConfig struct {
 	Interval tools.Duration `json:"interval"`
 }

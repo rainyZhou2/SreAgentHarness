@@ -160,7 +160,7 @@ tool_overlays: {}
 
 # ---- production control plane (Work Engine and Actions enabled by default) ----
 # Rollout is governed by HARNESS_DEPLOYMENT_TIER (local|staging|production)
-# and the flags HARNESS_EVENT_SHADOW_MODE, HARNESS_ACTION_DRY_RUN,
+# and the flags HARNESS_ACTION_DRY_RUN,
 # HARNESS_ACTIONS_ENABLED, HARNESS_ACTION_ALLOWLIST / _SCOPE and
 # HARNESS_ACTION_PREAUTHORIZED. `harness validate-config --tier production`
 # judges them without connecting to anything; a production deployment that

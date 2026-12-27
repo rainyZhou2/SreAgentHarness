@@ -17,22 +17,36 @@ import (
 	"sync"
 	"time"
 
-	"go-sre-harness/internal/api"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/flow"
 )
 
-// Runs creates runs and follows up on them (implemented by api.Server).
-type Runs interface {
-	StartRun(ctx context.Context, req api.StartRunRequest) (domain.Run, bool, error)
-	GetRun(ctx context.Context, tenantID, runID string) (domain.Run, error)
-	InjectEvidence(ctx context.Context, tenantID, runID, actorID, source, content, key string) error
+// Event carries the operator-selected profile and rendered input across inbox retries.
+type Event struct {
+	ID        string             `json:"event_id"`
+	DedupKey  string             `json:"dedup_key,omitempty"`
+	Name      string             `json:"name"`
+	TenantID  string             `json:"tenant_id"`
+	ActorID   string             `json:"actor_id"`
+	Profile   ProfileRef         `json:"profile"`
+	Goal      string             `json:"goal"`
+	Context   domain.GoalContext `json:"context"`
+	Content   string             `json:"content,omitempty"`
+	Scheduled bool               `json:"scheduled,omitempty"`
+	Resolved  bool               `json:"resolved,omitempty"`
+	AttachTo  string             `json:"attach_to,omitempty"`
+}
+
+type Inbox interface {
+	IngestTrigger(context.Context, Event) (eventing.Record, bool, error)
+	TriggerWork(ctx context.Context, tenantID, eventID string) (workID string, terminal bool, err error)
 }
 
 // Dedup is the shared deduplication window (PostgreSQL or SQLite).
 type Dedup interface {
 	ClaimTrigger(ctx context.Context, tenantID, key string, window time.Duration, extend bool) (domain.TriggerClaim, error)
-	BindTrigger(ctx context.Context, tenantID, key, claimID, runID string) error
 	ReleaseTrigger(ctx context.Context, tenantID, key, claimID string) error
 }
 
@@ -47,6 +61,7 @@ var (
 // Item outcomes.
 const (
 	ActionCreated     = "created"
+	ActionQueued      = "queued"
 	ActionDuplicate   = "deduplicated"
 	ActionFiltered    = "filtered"
 	ActionResolved    = "resolved"
@@ -67,45 +82,19 @@ type Result struct {
 type ItemResult struct {
 	Index    int    `json:"index"`
 	Action   string `json:"action"`
+	InboxID  string `json:"inbox_id,omitempty"`
+	WorkID   string `json:"work_id,omitempty"`
 	RunID    string `json:"run_id,omitempty"`
 	DedupKey string `json:"dedup_key,omitempty"`
 	Hits     int    `json:"hits,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
 
-// MirrorEvent is one webhook event as v1 handled it, offered to the current Work
-// event engine in shadow mode so both behaviours can be compared before
-// the switch (RFC P0-3). It carries data only; v1 does not depend on it.
-type MirrorEvent struct {
-	Trigger     string
-	TenantID    string
-	ActorID     string
-	Fingerprint string
-	Goal        string
-	Services    []string
-	Incident    string
-	Labels      map[string]string
-	Item        any
-	ReceivedAt  time.Time
-	// LegacyAction and LegacyRunID are what the legacy trigger did with the event.
-	LegacyAction string
-	LegacyRunID  string
-}
-
-// Mirror receives legacy webhook events (e.g. the current Work event inbox). It must not
-// block or fail the legacy path; errors are logged by the caller.
-type Mirror interface {
-	MirrorTriggerEvent(ctx context.Context, e MirrorEvent) error
-}
-
 // Service evaluates triggers.
 type Service struct {
-	Runs  Runs
+	Inbox Inbox
 	Dedup Dedup
 	Log   *slog.Logger
-	// Mirror, when set, receives every rendered webhook event after v1
-	// handled it.
-	Mirror Mirror
 	// Now is the clock (tests); default time.Now.
 	Now func() time.Time
 
@@ -116,11 +105,11 @@ type Service struct {
 }
 
 // New validates the trigger configuration.
-func New(cfgs []Config, runs Runs, dedup Dedup, log *slog.Logger) (*Service, error) {
+func New(cfgs []Config, inbox Inbox, dedup Dedup, log *slog.Logger) (*Service, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Service{Runs: runs, Dedup: dedup, Log: log, triggers: map[string]*compiled{}, buckets: map[string]*bucket{}}
+	s := &Service{Inbox: inbox, Dedup: dedup, Log: log, triggers: map[string]*compiled{}, buckets: map[string]*bucket{}}
 	for _, c := range cfgs {
 		t, err := compile(c)
 		if err != nil {
@@ -223,170 +212,138 @@ func (s *Service) Handle(ctx context.Context, tenantID, actorID, name string, bo
 			ictx[k] = v
 		}
 		ictx["item"] = item
-		r, ev := s.handleItem(ctx, t, tenantID, actorID, ictx, item, now)
+		r := s.handleItem(ctx, t, tenantID, actorID, ictx, item, now)
 		r.Index = i
 		res.Items = append(res.Items, r)
-		if ev != nil {
-			s.mirror(ctx, t, tenantID, actorID, *ev, item, now, r)
-		}
 	}
 	return res, nil
 }
 
-// mirror offers a handled event to the current Work engine; it never affects v1.
-func (s *Service) mirror(ctx context.Context, t *compiled, tenantID, actorID string, ev event, item any, now time.Time, r ItemResult) {
-	if s.Mirror == nil {
-		return
-	}
-	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer cancel()
-	if err := s.Mirror.MirrorTriggerEvent(mctx, MirrorEvent{Trigger: t.Name, TenantID: tenantID, ActorID: actorID,
-		Fingerprint: ev.fingerprint, Goal: ev.goal, Services: ev.ctx.Services, Incident: ev.ctx.Incident,
-		Labels: ev.ctx.Labels, Item: item, ReceivedAt: now, LegacyAction: r.Action, LegacyRunID: r.RunID}); err != nil {
-		s.Log.Warn("trigger mirror", "trigger", t.Name, "tenant", tenantID, "err", err)
-	}
-}
-
-func (s *Service) handleItem(ctx context.Context, t *compiled, tenantID, actorID string, ictx map[string]any, item any, now time.Time) (ItemResult, *event) {
+func (s *Service) handleItem(ctx context.Context, t *compiled, tenantID, actorID string, ictx map[string]any, item any, now time.Time) ItemResult {
 	if t.filter != nil {
 		v, err := t.filter.Eval(ictx)
 		if err != nil {
-			return ItemResult{Action: ActionError, Error: "filter: " + err.Error()}, nil
+			return ItemResult{Action: ActionError, Error: "filter: " + err.Error()}
 		}
 		if !flow.Truthy(v) {
-			return ItemResult{Action: ActionFiltered}, nil
+			return ItemResult{Action: ActionFiltered}
 		}
 	}
-	resolveOnly := false
+	var resolved bool
 	if t.resolve != nil {
 		v, err := t.resolve.Eval(ictx)
 		if err != nil {
-			return ItemResult{Action: ActionError, Error: "resolve: " + err.Error()}, nil
+			return ItemResult{Action: ActionError, Error: "resolve: " + err.Error()}
 		}
-		resolveOnly = flow.Truthy(v)
+		resolved = flow.Truthy(v)
 	}
 	ev, err := render(t, ictx, now)
 	if err != nil {
-		return ItemResult{Action: ActionError, Error: err.Error()}, nil
+		return ItemResult{Action: ActionError, Error: err.Error()}
 	}
-	ev.content = evidenceText(item)
+	in := Event{Name: t.Name, TenantID: tenantID, ActorID: actorID, Goal: ev.goal, Profile: t.Profile,
+		Context: ev.ctx, Content: evidenceText(item), Resolved: resolved}
 	if t.Dedup.Disabled {
-		if resolveOnly {
-			return ItemResult{Action: ActionIgnored}, &ev
+		if resolved {
+			return ItemResult{Action: ActionIgnored}
 		}
 		if !s.allow(tenantID, t, now) {
-			return ItemResult{Action: ActionRateLimited}, &ev
+			return ItemResult{Action: ActionRateLimited}
 		}
-		key := "trigger:" + t.Name + ":" + shortHash(ev.content+"|"+now.Format(time.RFC3339Nano))
-		run, _, err := s.start(ctx, t, tenantID, actorID, ev, key)
+		in.ID = "trigger:" + cpkit.NewID()
+		return s.submit(ctx, in, ItemResult{})
+	}
+	return s.dedupItem(ctx, t, in, t.Name+":"+ev.fingerprint, now)
+}
+
+func (s *Service) dedupItem(ctx context.Context, t *compiled, in Event, key string, now time.Time) ItemResult {
+	out := ItemResult{DedupKey: key}
+	for attempt := 0; attempt < 2; attempt++ {
+		claim, err := s.Dedup.ClaimTrigger(ctx, in.TenantID, key, t.dedupWindow, t.Dedup.ExtendOnHit)
 		if err != nil {
-			return ItemResult{Action: ActionError, Error: err.Error()}, &ev
+			return s.failed(in, out, "dedup", err)
 		}
-		return ItemResult{Action: ActionCreated, RunID: run.ID}, &ev
-	}
-	return s.dedupItem(ctx, t, tenantID, actorID, ev, resolveOnly, now, 0), &ev
-}
-
-func (s *Service) dedupItem(ctx context.Context, t *compiled, tenantID, actorID string, ev event, resolveOnly bool, now time.Time, depth int) ItemResult {
-	key := t.Name + ":" + ev.fingerprint
-	claim, err := s.Dedup.ClaimTrigger(ctx, tenantID, key, t.dedupWindow, t.Dedup.ExtendOnHit)
-	if err != nil {
-		return ItemResult{Action: ActionError, DedupKey: key, Error: "dedup: " + err.Error()}
-	}
-	out := ItemResult{DedupKey: key, Hits: claim.Hits}
-	if claim.Fresh {
-		if resolveOnly {
-			// Nothing to resolve: do not keep a claim without a run.
-			_ = s.Dedup.ReleaseTrigger(ctx, tenantID, key, claim.ID)
-			out.Action = ActionIgnored
+		out.Hits = claim.Hits
+		if claim.RunID != "" {
+			// A pre-upgrade occurrence remains reserved until its original expiry.
+			out.Action, out.RunID = ActionDuplicate, claim.RunID
+			if in.Resolved {
+				out.Action = ActionIgnored
+			}
 			return out
 		}
-		if !s.allow(tenantID, t, now) {
-			_ = s.Dedup.ReleaseTrigger(ctx, tenantID, key, claim.ID)
+		in.ID = "trigger:" + claim.ID
+		if !claim.Fresh {
+			workID, closed, err := s.Inbox.TriggerWork(ctx, in.TenantID, in.ID)
+			if err != nil {
+				return s.failed(in, out, "lookup", err)
+			}
+			if closed {
+				if err := s.Dedup.ReleaseTrigger(ctx, in.TenantID, key, claim.ID); err != nil {
+					return s.failed(in, out, "release", err)
+				}
+				if in.Resolved {
+					out.Action, out.WorkID = ActionIgnored, workID
+					return out
+				}
+				continue
+			}
+			if workID != "" {
+				in.AttachTo = workID
+				in.ID += ":" + shortHash(strconv.FormatBool(in.Resolved)+"|"+in.Content)
+				return s.submit(ctx, in, out)
+			}
+		}
+		if in.Resolved || !s.allow(in.TenantID, t, now) {
+			if claim.Fresh {
+				if err := s.Dedup.ReleaseTrigger(ctx, in.TenantID, key, claim.ID); err != nil {
+					return s.failed(in, out, "release", err)
+				}
+			}
 			out.Action = ActionRateLimited
+			if in.Resolved {
+				out.Action = ActionIgnored
+			}
 			return out
 		}
-		return s.createForClaim(ctx, t, tenantID, actorID, ev, key, claim, out)
+		// Keep the claim across an ambiguous insert failure. A retry reuses
+		// the same inbox and Work keys even if the first insert committed.
+		return s.submit(ctx, in, out)
 	}
-	if claim.RunID == "" {
-		if resolveOnly {
-			out.Action = ActionIgnored
-			return out
-		}
-		// The claim exists but its run is not bound yet (another delivery is
-		// creating it, or that attempt failed). Creating with the claim's
-		// idempotency key converges on the same run either way.
-		return s.createForClaim(ctx, t, tenantID, actorID, ev, key, claim, out)
-	}
-	run, err := s.Runs.GetRun(ctx, tenantID, claim.RunID)
-	if err == nil && run.Status.Terminal() && depth == 0 {
-		// The run that handled this problem is over: a new event is a new
-		// occurrence, not a duplicate.
-		_ = s.Dedup.ReleaseTrigger(ctx, tenantID, key, claim.ID)
-		if resolveOnly {
-			out.Action, out.RunID = ActionIgnored, claim.RunID
-			return out
-		}
-		return s.dedupItem(ctx, t, tenantID, actorID, ev, resolveOnly, now, depth+1)
-	}
-	out.RunID = claim.RunID
-	source := "trigger:" + t.Name
-	if resolveOnly {
-		source += ":resolved"
-	}
-	evKey := "trigger-evidence:" + shortHash(claim.ID+"|"+ev.content)
-	if err := s.Runs.InjectEvidence(ctx, tenantID, claim.RunID, actorID, source, ev.content, evKey); err != nil {
-		var rj *domain.RejectedError
-		if errors.As(err, &rj) {
-			// e.g. the run finished between the check and the command.
-			s.Log.Info("trigger evidence rejected", "trigger", t.Name, "run_id", claim.RunID, "reason", rj.Reason)
-		} else {
-			out.Action, out.Error = ActionError, "inject evidence: "+err.Error()
-			return out
-		}
-	}
-	out.Action = ActionDuplicate
-	if resolveOnly {
-		out.Action = ActionResolved
-	}
+	return s.failed(in, out, "dedup", errors.New("concurrent occurrence rollover"))
+}
+
+func (s *Service) failed(in Event, out ItemResult, op string, err error) ItemResult {
+	s.Log.Warn("trigger delivery failed", "trigger", in.Name, "tenant", in.TenantID, "operation", op, "err", err)
+	out.Action, out.Error = ActionError, op+" failed"
 	return out
 }
 
-func (s *Service) createForClaim(ctx context.Context, t *compiled, tenantID, actorID string, ev event, key string,
-	claim domain.TriggerClaim, out ItemResult) ItemResult {
-	run, created, err := s.start(ctx, t, tenantID, actorID, ev, "trigger:"+claim.ID)
+func (s *Service) submit(ctx context.Context, in Event, out ItemResult) ItemResult {
+	in.DedupKey = out.DedupKey
+	rec, created, err := s.Inbox.IngestTrigger(ctx, in)
 	if err != nil {
-		if claim.Fresh {
-			// Let the next delivery try again instead of deduplicating into
-			// a run that does not exist.
-			_ = s.Dedup.ReleaseTrigger(ctx, tenantID, key, claim.ID)
+		return s.failed(in, out, "ingest", err)
+	}
+	out.InboxID, out.WorkID = rec.InboxID, rec.WorkID
+	switch rec.State {
+	case eventing.StateNew, eventing.StateFailed:
+		out.Action = ActionQueued
+	case eventing.StateIgnored:
+		out.Action = ActionIgnored
+	case eventing.StateProcessed:
+		switch {
+		case in.Resolved:
+			out.Action = ActionResolved
+		case in.AttachTo != "" || !created:
+			out.Action = ActionDuplicate
+		default:
+			out.Action = ActionCreated
 		}
-		out.Action, out.Error = ActionError, err.Error()
-		return out
-	}
-	if err := s.Dedup.BindTrigger(ctx, tenantID, key, claim.ID, run.ID); err != nil {
-		s.Log.Warn("trigger bind", "trigger", t.Name, "run_id", run.ID, "err", err)
-	}
-	out.RunID = run.ID
-	out.Action = ActionCreated
-	if !created {
-		out.Action = ActionDuplicate
+	default:
+		return s.failed(in, out, "process", errors.New("inbox event requires repair"))
 	}
 	return out
-}
-
-func (s *Service) start(ctx context.Context, t *compiled, tenantID, actorID string, ev event, idemKey string) (domain.Run, bool, error) {
-	initiator := "trigger"
-	if t.Schedule != nil {
-		initiator = "schedule"
-	}
-	run, created, err := s.Runs.StartRun(ctx, api.StartRunRequest{TenantID: tenantID, ActorID: actorID,
-		InitiatorType: initiator, Goal: ev.goal, Context: ev.ctx, ProfileID: t.Profile.ID,
-		ProfileVersion: t.Profile.Version, IdempotencyKey: idemKey})
-	if err == nil && created {
-		s.Log.Info("trigger started run", "trigger", t.Name, "tenant", tenantID, "run_id", run.ID)
-	}
-	return run, created, err
 }
 
 // event is a rendered trigger event.
@@ -394,7 +351,6 @@ type event struct {
 	goal        string
 	fingerprint string
 	ctx         domain.GoalContext
-	content     string
 }
 
 func render(t *compiled, ictx map[string]any, now time.Time) (event, error) {
@@ -417,7 +373,7 @@ func render(t *compiled, ictx map[string]any, now time.Time) (event, error) {
 		return ev, fmt.Errorf("goal rendered empty")
 	}
 	if len(ev.goal) > 8000 {
-		ev.goal = ev.goal[:8000]
+		ev.goal = cpkit.Truncate(ev.goal, 8000)
 	}
 	fp := ev.goal
 	if t.Fingerprint != "" {
@@ -505,7 +461,7 @@ func parseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// evidenceText renders an event for inject_evidence (bounded).
+// evidenceText bounds the untrusted event summary.
 func evidenceText(item any) string {
 	b, err := json.Marshal(item)
 	if err != nil {
@@ -513,7 +469,7 @@ func evidenceText(item any) string {
 	}
 	const max = 4000
 	if len(b) > max {
-		return string(b[:max]) + "…"
+		return cpkit.Truncate(string(b), max)
 	}
 	return string(b)
 }

@@ -90,7 +90,7 @@ func newTest(t *testing.T) *testenv {
 		Broker: &observability.Broker{Catalog: s, Audit: s, Endpoints: map[string]observability.Endpoint{"prom-prod": {URL: "http://127.0.0.1:1"}},
 			Credentials: observability.Credentials{}, Local: map[string]observability.Factory{"ledger": impact.Ledger(s)}},
 		Attestation: func() governance.Attestation {
-			return governance.Evaluate(governance.Input{Tier: governance.TierLocal, Flags: governance.Flags{Engine: true}})
+			return governance.Evaluate(governance.Input{Tier: governance.TierLocal, Flags: governance.Flags{}})
 		}}
 	mux := http.NewServeMux()
 	a.Register(mux)

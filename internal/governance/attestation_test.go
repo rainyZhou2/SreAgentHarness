@@ -13,7 +13,7 @@ func prodInput() Input {
 		Actions: []ActionInfo{{Name: "deployment.rollback", Risk: "R2", IdempotencyMode: "QUERY_BEFORE_RETRY", HasVersionFact: true},
 			{Name: "ticket.comment", Risk: "R1", IdempotencyMode: "NATIVE"}, {Name: "legacy.script", Risk: "R2", IdempotencyMode: "NONE"}},
 		DataSources: []SourceStatus{{ID: "prom", Kind: "metrics", State: "ACTIVE", Healthy: true, Probed: true, Required: true}},
-		Flags: Flags{Engine: true, Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true,
+		Flags: Flags{Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true,
 			ActionAllowlist: []string{"deployment.rollback"}, ActionScope: []string{"deployment://prod/search-api"}}}
 }
 
@@ -39,9 +39,9 @@ func TestStages(t *testing.T) {
 		f    Flags
 		want Stage
 	}{
-		{Flags{}, G0}, {Flags{Engine: true, Shadow: true}, G1}, {Flags{Engine: true}, G2},
-		{Flags{Engine: true, Actions: true, ActionDryRun: true}, G3}, {Flags{Engine: true, Actions: true}, G4},
-		{Flags{Engine: true, Actions: true, Preauthorized: []string{"x"}}, G5},
+		{Flags{}, G2},
+		{Flags{Actions: true, ActionDryRun: true}, G3}, {Flags{Actions: true}, G4},
+		{Flags{Actions: true, Preauthorized: []string{"x"}}, G5},
 	} {
 		if got := StageOf(tc.f); got != tc.want {
 			t.Errorf("%+v: %s, want %s", tc.f, got, tc.want)
@@ -103,7 +103,7 @@ func TestProductionRefusals(t *testing.T) {
 // Local and staging keep the existing behaviour: the gate only reports.
 func TestLocalIsPermissive(t *testing.T) {
 	a := Evaluate(Input{Tier: TierLocal, Store: "sqlite", AuthMode: "dev", ArtifactStore: "memory",
-		Flags: Flags{Engine: true, Actions: true}})
+		Flags: Flags{Actions: true}})
 	if a.Mode != ModeNormal || !a.Effective.Actions {
 		t.Fatalf("local: %s %v", a.Mode, a.Reasons)
 	}

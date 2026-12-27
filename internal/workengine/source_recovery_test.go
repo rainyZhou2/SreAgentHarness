@@ -20,18 +20,18 @@ import (
 
 func TestEngineRefusesUnreadableAppliedSchema(t *testing.T) {
 	dir := t.TempDir()
-	store, err := cpsql.OpenSQLite(filepath.Join(dir, "cp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
 	kernelStore, err := localstore.Open(filepath.Join(dir, "kernel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer kernelStore.Close()
+	store, err := cpsql.OpenSharedSQLite(t.Context(), kernelStore.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
 	unavailable := errors.New("schema query failed")
-	_, err = New(Options{Store: store, Server: &api.Server{Store: kernelStore}, Flags: Flags{Engine: true},
+	_, err = New(Options{Store: store, SharedActivation: kernelStore.AuthorizedActivation(store.CheckSharedActivation), Server: &api.Server{Store: kernelStore}, Flags: Flags{},
 		Schema: func(context.Context) (string, error) { return "", unavailable }})
 	if !errors.Is(err, unavailable) {
 		t.Fatalf("expected startup to fail closed on schema read errors, got %v", err)
@@ -55,23 +55,23 @@ func (sourceReconcilerStub) Reconcile(context.Context, eventing.SourceReconcileR
 }
 
 func TestSourceRecoveryAssembly(t *testing.T) {
-	store, err := cpsql.OpenSQLite(filepath.Join(t.TempDir(), "cp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
 	kernelStore, err := localstore.Open(filepath.Join(t.TempDir(), "kernel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer kernelStore.Close()
+	store, err := cpsql.OpenSharedSQLite(t.Context(), kernelStore.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
 	newEngine := func(extensions ...recoveryExtension) (*Engine, error) {
 		values := make([]plugin.WorkExtension, len(extensions))
 		for i := range extensions {
 			values[i] = extensions[i]
 		}
-		return New(Options{Store: store, Server: &api.Server{Store: kernelStore}, Extensions: values,
-			Flags: Flags{Engine: true, Actions: false}, Config: Config{RequireSourcePolicy: true, EventSources: map[string]eventing.SourcePolicy{
+		return New(Options{Store: store, SharedActivation: kernelStore.AuthorizedActivation(store.CheckSharedActivation), Server: &api.Server{Store: kernelStore}, Extensions: values,
+			Flags: Flags{Actions: false}, Config: Config{RequireSourcePolicy: true, EventSources: map[string]eventing.SourcePolicy{
 				"alerts":       {Tenants: []string{"t2", "t1"}},
 				"disabled":     {Tenants: []string{"t1"}, Disabled: true},
 				"webhook-only": {Tenants: []string{"t1"}},

@@ -11,12 +11,11 @@ import (
 	"go-sre-harness/internal/security"
 )
 
-// StartRunRequest creates a run on behalf of an API caller or an inbound
-// trigger. The goal artifact pins the run context (time, window, services).
+// StartRunRequest creates a run on behalf of an API caller or a Work. The goal artifact pins the run context (time, window, services).
 type StartRunRequest struct {
 	TenantID       string
 	ActorID        string
-	InitiatorType  string // user | trigger | schedule
+	InitiatorType  string // user | work
 	Goal           string
 	Context        domain.GoalContext
 	ProfileID      string

@@ -34,6 +34,9 @@ type RunRequest struct {
 	ProfileVersion  int64
 	Mode            string
 	DataClass       string
+	ReceivedAt      time.Time
+	Window          *domain.TimeWindow
+	Incident        string
 	Services        []string
 	ReadOnly        bool
 	AllowedTools    []string

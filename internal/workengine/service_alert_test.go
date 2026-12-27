@@ -20,16 +20,16 @@ import (
 
 func TestServiceAlertBindsReleaseAndEvidence(t *testing.T) {
 	const tenant, ref, deploy = "shop", "service://prod/cart", "deployment://prod/cart"
-	st, err := cpsql.OpenSQLite(filepath.Join(t.TempDir(), "cp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
 	ks, err := localstore.Open(filepath.Join(t.TempDir(), "kernel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ks.Close()
+	st, err := cpsql.OpenSharedSQLite(t.Context(), ks.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 	h := capability.HTTPConfig{URL: "https://telemetry.invalid"}
 	pack, err := sre.Build(sre.Config{Tenant: tenant, Alertmanager: &sre.AlertmanagerConfig{}, Prometheus: &sre.PrometheusConfig{HTTPConfig: h, Queries: map[string]string{"traffic": `sum(up{service="${service}"})`}}, OTel: &sre.OTelConfig{HTTPConfig: h}}, capability.Options{})
 	if err != nil {
@@ -43,7 +43,7 @@ func TestServiceAlertBindsReleaseAndEvidence(t *testing.T) {
 		if extra {
 			goal.Targets["unlisted.action"] = deploy
 		}
-		return workengine.New(workengine.Options{Store: st, Server: &api.Server{Store: ks}, Flags: workengine.Flags{Engine: true}, Extensions: []plugin.WorkExtension{pack}, Config: workengine.Config{Templates: []work.Template{tpl}, CorrelationRules: []eventing.Rule{rule}, EventGoals: []work.EventGoal{goal}}})
+		return workengine.New(workengine.Options{Store: st, SharedActivation: ks.AuthorizedActivation(st.CheckSharedActivation), Server: &api.Server{Store: ks}, Flags: workengine.Flags{}, Extensions: []plugin.WorkExtension{pack}, Config: workengine.Config{Templates: []work.Template{tpl}, CorrelationRules: []eventing.Rule{rule}, EventGoals: []work.EventGoal{goal}}})
 	}
 	for _, source := range []string{"prometheus", "otel"} {
 		if _, err := build(source, "unknown", false); err == nil {

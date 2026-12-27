@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,13 +86,10 @@ func (c *Catalog) List() []work.Template {
 // Ingestor accepts events into the durable inbox, fires matching watches
 // and routes them to Works through correlation rules.
 type Ingestor struct {
-	Store      *cpsql.Store
-	Router     *eventing.Router
-	Catalog    *Catalog
-	EventGoals map[work.EventGoalKey]work.EventGoal
-	// Shadow records routing decisions without creating Works
-	// (HARNESS_EVENT_SHADOW_MODE). Watches of existing Works still fire.
-	Shadow      bool
+	Store       *cpsql.Store
+	Router      *eventing.Router
+	Catalog     *Catalog
+	EventGoals  map[work.EventGoalKey]work.EventGoal
 	Clock       cpkit.Clock
 	Log         *slog.Logger
 	Metrics     *Metrics
@@ -120,6 +118,13 @@ func (in *Ingestor) log() *slog.Logger {
 // event (same tenant, source and event id) returns the stored record with
 // created=false and is not processed again.
 func (in *Ingestor) Ingest(ctx context.Context, env eventing.Envelope) (eventing.Record, bool, error) {
+	if env.Trigger || strings.HasPrefix(env.Source, triggerSource) {
+		return eventing.Record{}, false, fmt.Errorf("%w: reserved trigger source", eventing.ErrInvalid)
+	}
+	return in.ingest(ctx, env)
+}
+
+func (in *Ingestor) ingest(ctx context.Context, env eventing.Envelope) (eventing.Record, bool, error) {
 	now := in.Clock.Now()
 	if err := env.Normalize(now); err != nil {
 		return eventing.Record{}, false, err
@@ -153,7 +158,7 @@ func (in *Ingestor) Process(ctx context.Context, rec eventing.Record) error {
 	start := time.Now()
 	ctx, sp := obs.Tracer().Start(ctx, "event.correlate", trace.WithAttributes(attribute.String("event.inbox_id", rec.InboxID),
 		attribute.String("event.type", rec.Envelope.Type), attribute.String("event.source", rec.Envelope.Source)))
-	dec := eventing.Decision{TenantID: rec.Envelope.TenantID, InboxID: rec.InboxID, Basis: "none", Shadow: in.Shadow}
+	dec := eventing.Decision{TenantID: rec.Envelope.TenantID, InboxID: rec.InboxID, Basis: "none"}
 	workID, decision, state, err := in.route(ctx, rec, &dec)
 	in.Metrics.correlated(metricDecision(decision), time.Since(start))
 	if err == nil {
@@ -187,8 +192,6 @@ func metricDecision(d string) string {
 	case d == cpsql.CorrCreated, d == cpsql.CorrAttached, d == cpsql.CorrThrottled, d == cpsql.CorrSuppressedRetry,
 		d == "watch", d == "no_rule", d == "ignored", d == "expired", d == "related", d == "type_not_allowed":
 		return d
-	case len(d) >= 6 && d[:6] == "shadow":
-		return "shadow"
 	}
 	return "other"
 }
@@ -206,6 +209,13 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		// source cannot act outside the types the operator gave it.
 		dec.Reason = "source " + env.Source + " is not allowed to send " + env.Type
 		return "", "type_not_allowed", eventing.StateIgnored, nil
+	}
+	if env.Trigger {
+		return in.routeTrigger(ctx, rec, dec)
+	}
+	if strings.HasPrefix(env.Source, triggerSource) {
+		dec.Reason = "historical trigger record has no trusted routing metadata"
+		return "", "ignored", eventing.StateIgnored, nil
 	}
 	// A change is a fact about the environment whatever happens to the
 	// event's routing: record it for the timeline and for correlation.
@@ -276,10 +286,6 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		window = eventing.DefaultWindow
 	}
 	dec.GroupKey, dec.Basis = group, "deterministic"
-	if in.Shadow {
-		dec.Reason = "shadow mode: the decision is recorded, no Work is created"
-		return firedWork, "shadow:" + rule.Action + ":" + rule.Name, eventing.StateProcessed, nil
-	}
 	payload := map[string]any{"inbox_id": rec.InboxID, "type": env.Type, "source": env.Source,
 		"subject_ref": env.SubjectRef, "rule": rule.Name}
 	if alertProjection != nil {
@@ -346,7 +352,7 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 // wake the Work, change its state or count as grounds for any action. The
 // best candidate's id is returned ("" when there is none).
 func (in *Ingestor) relate(ctx context.Context, rec eventing.Record, dec *eventing.Decision) string {
-	if in.Neighbors == nil || in.Shadow {
+	if in.Neighbors == nil {
 		return ""
 	}
 	env := rec.Envelope

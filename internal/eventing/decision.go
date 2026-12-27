@@ -39,7 +39,6 @@ type Decision struct {
 	Candidates []Candidate `json:"candidates,omitempty"`
 	Reason     string      `json:"reason,omitempty"`
 	Late       bool        `json:"late,omitempty"`
-	Shadow     bool        `json:"shadow,omitempty"`
 	At         time.Time   `json:"at"`
 }
 

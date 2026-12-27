@@ -4,11 +4,11 @@ import "testing"
 
 func TestFlagsEnableCurrentCapabilitiesByDefault(t *testing.T) {
 	f := FlagsFromEnv(func(string) string { return "" })
-	if !f.Engine || !f.Actions || f.Shadow || !f.InlineTemplates ||
+	if !f.Actions || !f.InlineTemplates ||
 		!f.RequireKnownTarget || !f.RequireDistinctApprover || !f.EvidencePlanning {
 		t.Fatalf("unexpected defaults: %+v", f)
 	}
-	if f.ActionDryRun || len(f.Preauthorized) != 0 || f.TriggerMirror {
+	if f.ActionDryRun || len(f.Preauthorized) != 0 {
 		t.Fatalf("unsafe defaults: %+v", f)
 	}
 }
@@ -53,12 +53,32 @@ func TestRemovedLegacyActionVariableIsIgnored(t *testing.T) {
 
 func TestFlagsKeepExplicitRollbackControls(t *testing.T) {
 	env := map[string]string{
-		"HARNESS_WORK_ENGINE_ENABLED": "false",
-		"HARNESS_EVENT_SHADOW_MODE":   "true",
-		"HARNESS_ACTIONS_ENABLED":     "false",
+		"HARNESS_ACTIONS_ENABLED": "false",
 	}
 	f := FlagsFromEnv(func(key string) string { return env[key] })
-	if f.Engine || f.Actions || !f.Shadow || !f.TriggerMirror {
+	if f.Actions {
 		t.Fatalf("rollback controls were ignored: %+v", f)
+	}
+}
+
+func TestPassiveEventConfigurationFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, live, passive string
+	}{
+		{"HARNESS_WORK_ENGINE_ENABLED", "1", "0"},
+		{"HARNESS_EVENT_SHADOW_MODE", "false", "true"},
+		{"HARNESS_TRIGGER_MIRROR", "0", "1"},
+	} {
+		for _, value := range []string{"", tc.live, tc.passive, "invalid"} {
+			err := ValidateEventMode(func(key string) string {
+				if key == tc.name {
+					return value
+				}
+				return ""
+			})
+			if (err == nil) != (value == "" || value == tc.live) {
+				t.Errorf("%s=%q: %v", tc.name, value, err)
+			}
+		}
 	}
 }

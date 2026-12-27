@@ -22,7 +22,7 @@ func TestProductionActionVersionGates(t *testing.T) {
 	sources := []governance.SourceStatus{{ID: "prom", Kind: "metrics", State: "ACTIVE", Healthy: true, Probed: true, Required: true}}
 	for _, ex := range []action.Executor{&servingScale{pool: "prefill"}, &servingScale{pool: "decode"}, &nodeCordon{}, &trafficShift{}} {
 		d := ex.Descriptor()
-		flags := workengine.Flags{Engine: true, Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true, ActionAllowlist: []string{d.Name}, ActionScope: []string{d.ResourceKinds[0] + "://prod/app"}}
+		flags := workengine.Flags{Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true, ActionAllowlist: []string{d.Name}, ActionScope: []string{d.ResourceKinds[0] + "://prod/app"}}
 		input := workengine.GateInput(dep, flags, workengine.ExpectedSchema(), nil, []action.Descriptor{d}, nil, sources, time.Now())
 		if a := governance.Evaluate(input); a.Stage != governance.G4 || d.Risk != "R2" {
 			t.Errorf("%s: %s %v", d.Name, a.Stage, a.Reasons)

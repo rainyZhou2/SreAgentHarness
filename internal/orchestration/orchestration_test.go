@@ -509,15 +509,13 @@ func TestEventsCreateAndWake(t *testing.T) {
 	if w.Status != work.StatusSucceeded {
 		t.Fatalf("status %s (%s)", w.Status, w.Reason)
 	}
-	// Shadow mode records decisions only.
-	h.ing.Shadow = true
 	d := send("e4", "alert.firing", "fp-new")
-	if d.WorkID != "" || d.State != eventing.StateProcessed {
-		t.Fatalf("shadow: %+v", d)
+	if d.WorkID == "" || d.WorkID == a.WorkID || d.State != eventing.StateProcessed {
+		t.Fatalf("new occurrence: %+v", d)
 	}
 	ws, _ := h.store.ListWorks(h.ctx, work.Filter{TenantID: "t1"})
-	if len(ws) != 1 {
-		t.Fatalf("shadow mode created works: %d", len(ws))
+	if len(ws) != 2 {
+		t.Fatalf("new occurrence: %d works", len(ws))
 	}
 }
 

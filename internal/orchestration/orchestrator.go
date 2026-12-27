@@ -859,10 +859,20 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			if snapID != "" {
 				labels[SnapshotLabel] = snapID
 			}
-			runID, err := d.o.Runs.ReserveRun(ctx, RunRequest{TenantID: w.TenantID, WorkID: w.ID, Generation: w.Generation, StageID: stage.ID, ActorID: "work:" + w.ID, Goal: goal,
+			req := RunRequest{TenantID: w.TenantID, WorkID: w.ID, Generation: w.Generation, StageID: stage.ID, ActorID: "work:" + w.ID, Goal: goal,
 				ProfileID: a.ProfileID, ProfileVersion: a.ProfileVersion, Mode: a.Mode, DataClass: w.Goal.Constraints.DataClass, Services: scope,
 				ReadOnly: readOnly, AllowedTools: allowedTools, ToolsRestricted: toolsRestricted,
-				Labels: labels, Source: "work:" + string(w.Kind), IdempotencyKey: key})
+				Labels: labels, Source: "work:" + string(w.Kind), IdempotencyKey: key}
+			if input := a.Trigger; input != nil && w.SourceEvent != "" && w.Template.ID == triggerTemplate {
+				req.ReceivedAt, req.Window, req.Incident = input.ReceivedAt, input.Window, input.Incident
+				req.Source, req.Services = input.Source, input.Services
+				for k, v := range input.Labels {
+					if k != SnapshotLabel && !strings.HasPrefix(k, "work_") {
+						req.Labels[k] = v
+					}
+				}
+			}
+			runID, err := d.o.Runs.ReserveRun(ctx, req)
 			if err != nil {
 				var rej *domain.RejectedError
 				if errors.As(err, &rej) {

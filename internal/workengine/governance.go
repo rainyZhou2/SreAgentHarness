@@ -31,7 +31,7 @@ type Deployment struct {
 
 // govFlags converts the rollout switches for the gate.
 func govFlags(f Flags) governance.Flags {
-	return governance.Flags{Engine: f.Engine, Shadow: f.Shadow, Actions: f.Actions, ActionDryRun: f.ActionDryRun,
+	return governance.Flags{Actions: f.Actions, ActionDryRun: f.ActionDryRun,
 		RequireKnownTarget: f.RequireKnownTarget, RequireDistinctApprover: f.RequireDistinctApprover,
 		InlineTemplates: f.InlineTemplates, ActionAllowlist: f.ActionAllowlist, ActionScope: f.ActionScope,
 		Preauthorized: f.Preauthorized, ModelMaxDataClass: f.ModelMaxDataClass}

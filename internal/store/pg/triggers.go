@@ -22,7 +22,7 @@ func (s *Store) ClaimTrigger(ctx context.Context, tenantID, key string, window t
 		  hits       = CASE WHEN trigger_dedup.expires_at <= now() THEN 1 ELSE trigger_dedup.hits + 1 END,
 		  first_seen = CASE WHEN trigger_dedup.expires_at <= now() THEN now() ELSE trigger_dedup.first_seen END,
 		  last_seen  = now(),
-		  expires_at = CASE WHEN trigger_dedup.expires_at <= now() OR $5 THEN EXCLUDED.expires_at
+		  expires_at = CASE WHEN trigger_dedup.expires_at <= now() OR ($5 AND trigger_dedup.run_id IS NULL) THEN EXCLUDED.expires_at
 		                    ELSE trigger_dedup.expires_at END
 		RETURNING claim_id::text, run_id::text, hits, expires_at`,
 		tenantID, key, claim, window.Seconds(), extend).Scan(&out.ID, &runID, &out.Hits, &out.ExpiresAt)
@@ -36,15 +36,7 @@ func (s *Store) ClaimTrigger(ctx context.Context, tenantID, key string, window t
 	return out, nil
 }
 
-// BindTrigger records the run that handles a claim.
-func (s *Store) BindTrigger(ctx context.Context, tenantID, key, claimID, runID string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE trigger_dedup SET run_id=$4
-		WHERE tenant_id=$1 AND dedup_key=$2 AND claim_id=$3`, tenantID, key, claimID, runID)
-	return err
-}
-
-// ReleaseTrigger drops a claim (its run ended), so the next event for the
-// key starts a new run.
+// ReleaseTrigger releases only the specified occurrence.
 func (s *Store) ReleaseTrigger(ctx context.Context, tenantID, key, claimID string) error {
 	_, err := s.pool.Exec(ctx, `DELETE FROM trigger_dedup WHERE tenant_id=$1 AND dedup_key=$2 AND claim_id=$3`,
 		tenantID, key, claimID)

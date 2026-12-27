@@ -47,6 +47,8 @@ type Envelope struct {
 	PayloadRef  string          `json:"payload_ref,omitempty"`
 	PayloadHash string          `json:"payload_hash,omitempty"`
 	TraceID     string          `json:"trace_id,omitempty"`
+	// Trigger is server-owned routing metadata. External ingress cannot set it.
+	Trigger bool `json:"trigger,omitempty"`
 }
 
 // Limits.
@@ -190,7 +192,7 @@ type Record struct {
 	Attempts   int       `json:"attempts"`
 	LastError  string    `json:"last_error,omitempty"`
 	WorkID     string    `json:"work_id,omitempty"`
-	Decision   string    `json:"decision,omitempty"` // created | attached | ignored | matched | shadow
+	Decision   string    `json:"decision,omitempty"` // created | attached | ignored | matched
 	ReceivedAt time.Time `json:"received_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }

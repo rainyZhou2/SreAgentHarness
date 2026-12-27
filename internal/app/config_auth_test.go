@@ -52,7 +52,7 @@ func TestProductionAuthUsesEffectiveChain(t *testing.T) {
 			if err := os.WriteFile(path, []byte(`{"plugins":{"authenticator":[`+tc.chain+`]}}`), 0600); err != nil {
 				t.Fatal(err)
 			}
-			env := map[string]string{"HARNESS_ENV": "prod", "HARNESS_AUTH_MODE": tc.mode, "HARNESS_WORK_ENGINE_ENABLED": "false"}
+			env := map[string]string{"HARNESS_ENV": "prod", "HARNESS_AUTH_MODE": tc.mode}
 			_, err := loadConfig(func(k string) string { return env[k] }, path)
 			if (err != nil) != tc.reject || err != nil && !strings.Contains(err.Error(), "dev auth mode is forbidden") {
 				t.Fatalf("unexpected auth validation: %v", err)

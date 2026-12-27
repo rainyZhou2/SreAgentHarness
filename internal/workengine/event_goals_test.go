@@ -19,16 +19,16 @@ const cartGoal = `{"key":{"tenant_id":"shop","template_id":"incident","subject":
 "success":{"all_of":[{"id":"ready","kind":"state","state":{"predicate":"ready","equals":"yes"},"freshness":"30s"}]}}`
 
 func TestConfiguredServiceGoalRouting(t *testing.T) {
-	store, err := cpsql.OpenSQLite(filepath.Join(t.TempDir(), "cp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
 	kernel, err := localstore.Open(filepath.Join(t.TempDir(), "kernel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer kernel.Close()
+	store, err := cpsql.OpenSharedSQLite(t.Context(), kernel.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
 	build := func(goals ...work.EventGoal) (*Engine, error) {
 		blob, err := json.Marshal(map[string]any{"event_goals": goals})
 		if err != nil {
@@ -39,7 +39,7 @@ func TestConfiguredServiceGoalRouting(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.CorrelationRules = []eventing.Rule{{Name: "shop", Match: eventing.Predicate{Sources: []string{"gateway"}, EventTypes: []string{"alert.firing"}}, Template: "incident", Key: "subject"}}
-		return New(Options{Store: store, Server: &api.Server{Store: kernel}, Flags: Flags{Engine: true}, Config: cfg})
+		return New(Options{Store: store, SharedActivation: kernel.AuthorizedActivation(store.CheckSharedActivation), Server: &api.Server{Store: kernel}, Flags: Flags{}, Config: cfg})
 	}
 	newGoal := func() work.EventGoal {
 		var goal work.EventGoal

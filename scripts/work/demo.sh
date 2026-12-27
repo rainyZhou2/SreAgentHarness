@@ -10,7 +10,6 @@
 #
 # Usage: scripts/work/demo.sh            (builds and starts harness-local)
 #        BASE_URL=... TOKEN=... scripts/work/demo.sh   (use a running server with
-#        HARNESS_WORK_ENGINE_ENABLED=1 HARNESS_EVENT_SHADOW_MODE=0
 #        HARNESS_ACTIONS_ENABLED=1 and the sre-sim work_extension)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -26,7 +25,7 @@ if [[ -z "${BASE_URL:-}" ]]; then
   go build -o "$DATA/harness-local" ./cmd/harness-local
   HARNESS_LOCAL_DATA="$DATA" HARNESS_AUTH_TOKENS_FILE="$DATA/tokens.json" HARNESS_HTTP_ADDR="127.0.0.1:$PORT" \
     HARNESS_LOCAL_CONFIG="$PWD/scripts/work/harness.local.json" \
-    HARNESS_WORK_ENGINE_ENABLED=1 HARNESS_EVENT_SHADOW_MODE=0 HARNESS_ACTIONS_ENABLED=1 \
+    HARNESS_ACTIONS_ENABLED=1 \
     "$DATA/harness-local" >"$DATA/server.log" 2>&1 &
   SERVER=$!
   trap 'kill $SERVER 2>/dev/null || true; echo "logs and data: $DATA"' EXIT

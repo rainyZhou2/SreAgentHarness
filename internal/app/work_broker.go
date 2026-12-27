@@ -7,8 +7,8 @@ import (
 	"go-sre-harness/internal/plugin"
 )
 
-func workSubscriberFor(mode string, broker plugin.MessageBroker, enabled bool) (notify.WorkSubscriber, error) {
-	if !enabled || (mode != "all" && mode != "scheduler") {
+func workSubscriberFor(mode string, broker plugin.MessageBroker) (notify.WorkSubscriber, error) {
+	if mode != "all" && mode != "scheduler" {
 		return nil, nil
 	}
 	subscriber, ok := broker.(notify.WorkSubscriber)

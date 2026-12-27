@@ -25,12 +25,12 @@ func TestIncidentRelayActivation(t *testing.T) {
 	defer store.Close()
 	p := duty.Policy{Tenant: "t", Subject: "service://prod/checkout", AckSeconds: 10, HandoffSeconds: 60, UpdateSeconds: 600, EscalateTo: "pager", Levels: []duty.Level{{Name: "minor"}}, RelayURL: "https://relay.example/messages"}
 	cfg := Config{IncidentPolicies: []duty.Policy{p}}
-	for _, flags := range []Flags{{Engine: true}, {Engine: true, Actions: true, Shadow: true}, {Actions: true, ActionDryRun: true}, {Actions: true}} {
+	for _, flags := range []Flags{{}, {Actions: true, ActionDryRun: true}, {Actions: true}} {
 		engine, err := New(Options{Store: store, SharedActivation: kernel.AuthorizedActivation(store.CheckSharedActivation), ActionSecurity: &security.Service{Mode: security.ModeEnforce}, Server: &api.Server{Store: kernel}, Config: cfg, Flags: flags})
 		if err != nil {
 			t.Fatal(err)
 		}
-		enabled := flags.Actions && !flags.ActionDryRun && !flags.Shadow
+		enabled := flags.Actions && !flags.ActionDryRun
 		policy, ok := engine.API.Store.IncidentPolicies.Match(p.Tenant, []string{p.Subject})
 		if !ok || (policy.RelayURL != "") != enabled || engine.Service.Store != engine.store || engine.Ingestor.Store != engine.store || len(store.IncidentPolicies) != 0 {
 			t.Fatalf("policy leaked or misbound for %+v", flags)

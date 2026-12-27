@@ -242,11 +242,9 @@ type App struct {
 	metrics          *obs.Metrics
 	securityListener plugin.Task
 
-	triggerCfgs []trigger.Config
 	triggers    *trigger.Service
 	envGatherer *envctx.Gatherer
-	// work is the control plane (nil unless HARNESS_WORK_ENGINE_ENABLED).
-	work *workengine.Engine
+	work        *workengine.Engine
 }
 
 // Build assembles the core and all enabled plugins without starting anything.
@@ -523,16 +521,10 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	if err != nil {
 		return nil, err
 	}
-	var gatherer kernel.ContextGatherer
-	// With the work engine, the World joins the gatherer (buildWork), so it
-	// exists even without configured providers.
-	if len(ctxProviders) > 0 || workengine.FlagsFromEnv(e).Engine {
-		a.envGatherer = &envctx.Gatherer{Providers: ctxProviders,
-			Timeout:  e.dur("HARNESS_CONTEXT_PROVIDER_TIMEOUT", 5*time.Second),
-			MaxFacts: e.int("HARNESS_CONTEXT_MAX_FACTS", 30),
-			Log:      log.With("component", "envctx")}
-		gatherer = a.envGatherer
-	}
+	a.envGatherer = &envctx.Gatherer{Providers: ctxProviders,
+		Timeout:  e.dur("HARNESS_CONTEXT_PROVIDER_TIMEOUT", 5*time.Second),
+		MaxFacts: e.int("HARNESS_CONTEXT_MAX_FACTS", 30),
+		Log:      log.With("component", "envctx")}
 	// strategies
 	strategies := map[string]plugin.StrategyBuilder{}
 	for _, s := range specs["strategy"].Enabled() {
@@ -697,14 +689,9 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			PlanMaxReplans:      e.int("HARNESS_PLAN_MAX_REPLANS", kernel.DefaultPlanMaxReplans),
 			Strategies:          &profile.Resolver{Loader: store, Factory: sel.liveFactory()},
 			Observer:            observers,
-			Context:             gatherer,
+			Context:             a.envGatherer,
 			OutputOffloadBytes:  e.int("HARNESS_OUTPUT_OFFLOAD_BYTES", kernel.DefaultOffloadBytes),
 		}, store, h.Artifacts, defaultStrategy, h.Tools, h.Policy, log)
-	}
-	// triggers: webhooks are served by the API role, schedules fire in the
-	// scheduler role; deduplication is shared through the store.
-	if len(cfgFile.Triggers) > 0 && (mode == "all" || mode == "api" || mode == "scheduler") {
-		a.triggerCfgs = cfgFile.Triggers
 	}
 	// API
 	if mode == "all" || mode == "api" {
@@ -754,12 +741,6 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			srv.Extend(x)
 		}
 		srv.Extend(&securityapi.API{Revocations: securityRuntime.Revocations})
-		if a.triggerCfgs != nil {
-			if a.triggers, err = trigger.New(a.triggerCfgs, srv, store, log.With("component", "trigger")); err != nil {
-				return nil, err
-			}
-			srv.Extend(&trigger.API{Service: a.triggers})
-		}
 		if err := a.buildWork(ctx, control, srv, specs); err != nil {
 			return nil, err
 		}
@@ -772,18 +753,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		srv.Graph = graphSvc
 		a.Server, a.Handler = srv, srv.Handler()
 	}
-	if a.triggerCfgs != nil && a.triggers == nil {
-		// scheduler-only role: schedules start runs through an API core
-		// without listeners.
-		srv := &api.Server{Store: store, Artifacts: h.Artifacts, DefaultProfile: h.Settings.DefaultProfile,
-			DefaultVersion: h.Settings.DefaultProfileVersion, AutoProfileID: autoProfileID,
-			AutoProfileVersion: autoProfileVersion, Log: log, Tools: h.Tools, Policy: h.Policy, Rules: rules.Rules,
-			ResolveProfile: h.Eval.ResolveProfile}
-		if a.triggers, err = trigger.New(a.triggerCfgs, srv, store, log.With("component", "trigger")); err != nil {
-			return nil, err
-		}
-	}
-	if a.work == nil && mode == "scheduler" {
+	if mode == "scheduler" {
 		// scheduler-only role: the orchestrator starts runs through an API
 		// core without listeners.
 		srv := &api.Server{Store: store, Artifacts: h.Artifacts, DefaultProfile: h.Settings.DefaultProfile,
@@ -835,11 +805,9 @@ func (a *App) Run(ctx context.Context) error {
 	g.Go(func() error { return a.Host.Wait(ctx) })
 	if mode == "all" || mode == "scheduler" {
 		g.Go(func() error { return (&scheduler.Publisher{Store: a.Store, Broker: a.broker, Log: log}).Run(ctx) })
-		if a.work != nil {
-			g.Go(func() error {
-				return (&scheduler.Publisher{Store: a.work.Outbox, Broker: a.broker, Log: log.With("component", "work_outbox")}).Run(ctx)
-			})
-		}
+		g.Go(func() error {
+			return (&scheduler.Publisher{Store: a.work.Outbox, Broker: a.broker, Log: log.With("component", "work_outbox")}).Run(ctx)
+		})
 		for _, d := range a.sinks {
 			g.Go(func() error { return d.Run(ctx) })
 		}
@@ -850,8 +818,6 @@ func (a *App) Run(ctx context.Context) error {
 		g.Go(func() error {
 			return (&scheduler.Reconciler{Store: a.Store, Interval: e.dur("HARNESS_RECONCILE_INTERVAL", 10*time.Second), Log: log}).Run(ctx)
 		})
-	}
-	if a.work != nil && (mode == "all" || mode == "scheduler") {
 		g.Go(func() error {
 			if err := a.work.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				return fmt.Errorf("work engine: %w", err)
@@ -915,16 +881,9 @@ func (a *App) Run(ctx context.Context) error {
 	return g.Wait()
 }
 
-// buildWork assembles the control plane when HARNESS_WORK_ENGINE_ENABLED
-// is set: it shares the PostgreSQL pool, mounts /api/works, /api/events,
-// /api/world and /api/actions on srv, and its loops run in the all and
-// scheduler roles.
 func (a *App) buildWork(ctx context.Context, control *cpsql.Store, srv *api.Server, specs map[string]plugin.Specs) error {
 	flags := workengine.FlagsFromEnv(a.env)
-	if !flags.Engine {
-		return nil
-	}
-	workBroker, err := workSubscriberFor(a.Mode, a.broker, true)
+	workBroker, err := workSubscriberFor(a.Mode, a.broker)
 	if err != nil {
 		return err
 	}
@@ -950,7 +909,13 @@ func (a *App) buildWork(ctx context.Context, control *cpsql.Store, srv *api.Serv
 	a.sinks = append(a.sinks, &eventsink.Dispatcher{ID: "work-run-waker", Sink: waker, Options: waker.SinkOptions(), Store: a.Store,
 		Owner: fmt.Sprintf("%s-%d", hostname, os.Getpid()), Log: a.log.With("event_sink", "work-run-waker"), Metrics: a.metrics})
 	srv.Extend(eng.API)
-	eng.MirrorTriggers(a.triggers, flags)
+	if len(a.Config.Triggers) > 0 {
+		a.triggers, err = trigger.New(a.Config.Triggers, eng.Ingestor, a.Store, a.log.With("component", "trigger"))
+		if err != nil {
+			return err
+		}
+		srv.Extend(&trigger.API{Service: a.triggers})
+	}
 	eng.AttachContext(a.envGatherer)
 	a.work = eng
 	return nil

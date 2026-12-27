@@ -35,13 +35,12 @@ type File struct {
 	// A kind present here replaces the environment-derived default for that
 	// kind; kinds left out keep their defaults.
 	Plugins map[string]plugin.Specs `json:"plugins"`
-	// Triggers turn inbound webhooks and schedules into runs.
+	// Triggers turn inbound webhooks and schedules into Work events.
 	Triggers []trigger.Config `json:"triggers,omitempty"`
 	// ToolOverlays attach operator metadata (labels, lifecycle, time
 	// arguments, offload size) to tools by name, whatever their source.
 	ToolOverlays map[string]tools.Overlay `json:"tool_overlays,omitempty"`
-	// Work configures the control plane (templates, correlation rules);
-	// it is used only with HARNESS_WORK_ENGINE_ENABLED.
+	// Work configures the control plane (templates, correlation rules).
 	Work     workengine.Config `json:"work,omitempty"`
 	Security SecurityConfig    `json:"security,omitempty"`
 }
@@ -344,6 +343,9 @@ func FromEnv(e Env) (File, error) {
 }
 
 func loadConfig(e Env, path string) (File, error) {
+	if err := workengine.ValidateEventMode(e); err != nil {
+		return File{}, err
+	}
 	base, err := envDefaults(e)
 	if err != nil {
 		return File{}, err

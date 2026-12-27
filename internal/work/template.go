@@ -11,6 +11,7 @@ import (
 
 	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/outcome"
 )
@@ -47,15 +48,26 @@ const (
 	OnFailSkip  = "skip"  // continue with the next stage (optional stages)
 )
 
+// TriggerInput pins the rendered context even after the inbox payload expires.
+type TriggerInput struct {
+	ReceivedAt time.Time          `json:"received_at"`
+	Window     *domain.TimeWindow `json:"window,omitempty"`
+	Incident   string             `json:"incident,omitempty"`
+	Services   []string           `json:"services,omitempty"`
+	Labels     map[string]string  `json:"labels,omitempty"`
+	Source     string             `json:"source"`
+}
+
 // RunSpec configures a run stage (or one agent).
 type RunSpec struct {
 	// Goal is a template: ${goal.intent}, ${goal.description}, ${subject},
 	// ${subjects}, ${title}, ${work.id}, ${generation}, ${label.<k>} and
 	// ${stage.<id>.summary} (bounded summary of an earlier run stage).
-	Goal           string `json:"goal"`
-	ProfileID      string `json:"profile_id,omitempty"`
-	ProfileVersion int64  `json:"profile_version,omitempty"`
-	Mode           string `json:"mode,omitempty"`
+	Goal           string        `json:"goal"`
+	ProfileID      string        `json:"profile_id,omitempty"`
+	ProfileVersion int64         `json:"profile_version,omitempty"`
+	Mode           string        `json:"mode,omitempty"`
+	Trigger        *TriggerInput `json:"trigger,omitempty"`
 	// Budget bounds this assignment (optional). The run profile bounds what
 	// the kernel spends; the duration is enforced by the Work: a run past
 	// it is cancelled and reported as a timeout, and the other agents'

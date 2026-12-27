@@ -128,7 +128,6 @@ func (a *API) routes() []route {
 		{pattern: "POST /api/works/{id}/playbook", role: auth.Operator, handler: a.proposePlaybook},
 		{pattern: "GET /api/works/{id}/postmortem", role: auth.Viewer, handler: a.getPostmortem},
 		{pattern: "POST /api/works/{id}/postmortem", role: auth.Operator, handler: a.createPostmortem},
-		{pattern: "GET /api/events/shadow-report", role: auth.Viewer, handler: a.shadowReport},
 		{pattern: "POST /api/sources/{source}/events", role: auth.Service, handler: a.sourceEvents},
 		{pattern: "GET /api/work-graphs/{id}", role: auth.Viewer, handler: a.workGraph},
 		{pattern: "POST /api/works/{id}/children", role: auth.Operator, handler: a.createChild},
