@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -409,6 +410,51 @@ func createTestSecondarySource(t *testing.T, e *testenv, client *workclient.Clie
 		t.Fatal(err)
 	}
 	return source, mitigation
+}
+
+func TestWorkActionsIncludeScopedApprovalCards(t *testing.T) {
+	e := newTest(t)
+	_, wk := createTestSecondarySource(t, e, e.client("t1", "operator"))
+	first := createTestSecondaryAction(t, e, wk, true)
+	second := createTestSecondaryAction(t, e, wk, false)
+	get := func(path, scope string, want int) map[string]json.RawMessage {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, e.srv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = e.client("t1", "viewer").Header
+		req.Header.Set("X-Scope", scope)
+		resp, err := e.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || resp.StatusCode != want {
+			t.Fatalf("GET %s: status %d, error %v", path, resp.StatusCode, err)
+		}
+		return body
+	}
+	path := "/api/works/" + wk.ID + "/actions"
+	if get(path, "", http.StatusOK)["approval_cards"] != nil {
+		t.Fatal("default action list changed")
+	}
+	path += "?include=approval_cards"
+	if get(path, "service://other/*", http.StatusForbidden)["approval_cards"] != nil {
+		t.Fatal("exposed out-of-scope cards")
+	}
+	var cards map[string]json.RawMessage
+	if err := json.Unmarshal(get(path, "", http.StatusOK)["approval_cards"], &cards); err != nil || len(cards) != 2 {
+		t.Fatalf("cards: %v %v", cards, err)
+	}
+	for _, rec := range []action.Record{first, second} {
+		want := get("/api/actions/"+rec.ID+"/approval-card", "", http.StatusOK)
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(cards[rec.ID], &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("approval context differs for %s: %v", rec.ID, err)
+		}
+	}
 }
 
 func TestSecondaryIncidentAPIProjectsExplicitCause(t *testing.T) {
