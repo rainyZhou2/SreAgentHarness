@@ -199,5 +199,5 @@ func (s configChanges) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 		return action.InspectResult{}, nil
 	}
 	ready := applied && v.Data[a.Key] == a.To
-	return action.InspectResult{Applied: &applied, Ready: &ready}, nil
+	return action.InspectResult{Applied: &applied, Ready: &ready, ObservedVersion: v.Metadata.ResourceVersion}, nil
 }

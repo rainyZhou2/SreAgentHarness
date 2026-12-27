@@ -55,3 +55,12 @@ Never perform a direct write.`}}}},
 			{ID: "accept", Phase: "verify", Type: work.StageVerify, Verify: &work.VerifySpec{RecheckEvery: cpkit.Duration(15 * time.Second), Timeout: cpkit.Duration(30 * time.Minute)}},
 		}}
 }
+
+func FailbackCorrectionTemplate() work.Template {
+	t := CorrectionTemplate()
+	t.ID = "verified-path-correction"
+	t.RequireFailback = true
+	t.Stages[0].Agents[0].Goal += `
+Compare candidate and control under both impairment and restored service. Check primary-only success, fallback coverage, data correctness, latency and the cost of retries. Distinguish a healthy diversion from actual primary recovery. Require a new traffic replay after deployment and sustained primary use after fault removal. Report the safe reversal and stop conditions.`
+	return t
+}

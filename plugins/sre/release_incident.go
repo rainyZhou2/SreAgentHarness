@@ -12,7 +12,7 @@ import (
 func (k *kubernetes) WorkTemplates() []work.Template {
 	ts := []work.Template{ServiceReleaseIncidentTemplate()}
 	if len(k.cfg.ConfigTransitions) > 0 {
-		ts = append(ts, DependencyIncidentTemplate(), CorrectionTemplate())
+		ts = append(ts, DependencyIncidentTemplate(), CorrectionTemplate(), FailbackCorrectionTemplate())
 	}
 	return ts
 }
