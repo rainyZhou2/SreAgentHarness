@@ -151,10 +151,7 @@ func (s *Store) graphViewLocked(ctx context.Context, tenantID string) (map[strin
 		}
 		addEdge(rec.Rel.SrcRef, rec.Rel.Relation, rec.Rel.DstRef)
 	}
-	for _, r := range s.runs {
-		if r.TenantID != tenantID {
-			continue
-		}
+	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='run' AND json_extract(data,'$.tenant_id')=?`, func(r domain.Run) bool {
 		ref := "run:" + r.ID
 		addNode(domain.GraphNode{Ref: ref, Kind: "run", Label: r.ID, UpdatedAt: r.UpdatedAt,
 			Attrs: map[string]any{"status": string(r.Status), "profile_id": r.ProfileID,
@@ -164,17 +161,22 @@ func (s *Store) graphViewLocked(ctx context.Context, tenantID string) (map[strin
 			addNode(domain.GraphNode{Ref: inc, Kind: "incident", Label: *r.IncidentID})
 			addEdge(ref, "part_of", inc)
 		}
+		return true
+	}, tenantID)
+	if err != nil {
+		return nil, nil, err
 	}
-	for _, st := range s.steps {
-		if st.TenantID != tenantID {
-			continue
-		}
+	err = visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='step' AND json_extract(data,'$.tenant_id')=?`, func(st domain.Step) bool {
 		runRef := "run:" + st.RunID
 		ref := "step:" + st.ID
 		addNode(domain.GraphNode{Ref: ref, Kind: "step", Label: st.InputRef, UpdatedAt: st.UpdatedAt,
 			Attrs: map[string]any{"kind": string(st.Kind), "status": string(st.Status), "seq": st.Seq, "run_id": st.RunID,
-				"initiator_type": s.runs[st.RunID].InitiatorType, "initiator_id": derefStr(s.runs[st.RunID].InitiatorID)}})
+				"initiator_type": nodes[runRef].Attrs["initiator_type"], "initiator_id": nodes[runRef].Attrs["initiator_id"]}})
 		addEdge(runRef, "contains", ref)
+		return true
+	}, tenantID)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := s.visitCapabilitiesLocked(ctx, tenantID, "", func(step domain.Step, cap domain.CapabilityRef) {
 		addNode(domain.GraphNode{Ref: cap.Ref, Kind: "capability", Label: cap.Ref})
@@ -482,10 +484,10 @@ func derefStr(p *string) string {
 }
 
 func (s *Store) visitCapabilitiesLocked(ctx context.Context, tenantID, runID string, visit func(domain.Step, domain.CapabilityRef)) error {
-	query := "SELECT parent,data FROM objects WHERE kind='capability'"
+	query := "SELECT st.data,c.data FROM objects c JOIN objects st ON st.kind='step' AND st.id=c.parent WHERE c.kind='capability'"
 	var args []any
 	if runID != "" {
-		query += " AND parent IN (SELECT id FROM objects WHERE kind='step' AND parent=?)"
+		query += " AND st.parent=?"
 		args = append(args, runID)
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -494,13 +496,15 @@ func (s *Store) visitCapabilitiesLocked(ctx context.Context, tenantID, runID str
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		var data []byte
-		if err := rows.Scan(&id, &data); err != nil {
+		var raw, data []byte
+		if err := rows.Scan(&raw, &data); err != nil {
 			return err
 		}
-		step, ok := s.steps[id]
-		if !ok || step.TenantID != tenantID || runID != "" && step.RunID != runID {
+		var step domain.Step
+		if err := json.Unmarshal(raw, &step); err != nil {
+			return err
+		}
+		if step.TenantID != tenantID || runID != "" && step.RunID != runID {
 			continue
 		}
 		var v struct {

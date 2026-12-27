@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"go-sre-harness/internal/domain"
 )
 
 // The local store keeps its working set in memory and mirrors every object to
@@ -37,12 +39,13 @@ type pendingEvent struct {
 }
 
 type stateBuf struct {
-	undo   []func()
-	check  func(context.Context, *sql.Tx) error
-	err    error
-	puts   map[string]putOp
-	dels   map[string]struct{}
-	events []pendingEvent
+	activeDelta int
+	undo        []func()
+	check       func(context.Context, *sql.Tx) error
+	err         error
+	puts        map[string]putOp
+	dels        map[string]struct{}
+	events      []pendingEvent
 }
 
 func objectKey(kind, id string) string { return kind + "\x00" + id }
@@ -75,6 +78,9 @@ func (s *Store) commitBufferLocked(ctx context.Context, buf *stateBuf) error {
 		return errors.New("localstore: state transaction buffer mismatch")
 	}
 	defer func() { s.buf = nil }()
+	if buf.activeDelta > 0 && s.active+buf.activeDelta > s.activeLimit {
+		return &domain.RejectedError{Reason: "active_run_limit"}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for _, e := range buf.events {
@@ -113,9 +119,11 @@ func (s *Store) commitBufferLocked(ctx context.Context, buf *stateBuf) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.active += buf.activeDelta
 	for _, op := range buf.puts {
 		if op.kind == "run" || op.kind == "flow" {
 			s.indexRun(op.id, true)
+			s.retainTerminal(op.id)
 		}
 	}
 	return nil

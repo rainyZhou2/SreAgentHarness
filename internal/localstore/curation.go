@@ -2,6 +2,7 @@ package localstore
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"time"
 
@@ -83,7 +84,7 @@ func (s *Store) DecideProposal(ctx context.Context, tenantID, id, status, actor,
 }
 
 // MemoryLastHits reports when each memory was last retrieved into a run.
-func (s *Store) MemoryLastHits(_ context.Context, tenantID string, ids []string) (map[string]time.Time, error) {
+func (s *Store) MemoryLastHits(ctx context.Context, tenantID string, ids []string) (map[string]time.Time, error) {
 	want := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		want[id] = true
@@ -91,10 +92,9 @@ func (s *Store) MemoryLastHits(_ context.Context, tenantID string, ids []string)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := map[string]time.Time{}
-	for stepID, hits := range s.memHits {
-		st, ok := s.steps[stepID]
-		if !ok || st.TenantID != tenantID {
-			continue
+	collect := func(st domain.Step, hits []memoryHitRec) {
+		if st.TenantID != tenantID {
+			return
 		}
 		for _, h := range hits {
 			if want[h.MemoryID] && st.UpdatedAt.After(out[h.MemoryID]) {
@@ -102,5 +102,34 @@ func (s *Store) MemoryLastHits(_ context.Context, tenantID string, ids []string)
 			}
 		}
 	}
-	return out, nil
+	for stepID, hits := range s.memHits {
+		if st, ok := s.steps[stepID]; ok {
+			collect(st, hits)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT st.data,h.data FROM objects h JOIN objects st ON st.kind='step' AND st.id=h.parent WHERE h.kind='memhit' AND json_extract(st.data,'$.tenant_id')=?`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var step, raw []byte
+		if err := rows.Scan(&step, &raw); err != nil {
+			return nil, err
+		}
+		var st domain.Step
+		var hit struct {
+			Hit memoryHitRec `json:"hit"`
+		}
+		if err := json.Unmarshal(step, &st); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &hit); err != nil {
+			return nil, err
+		}
+		if _, hot := s.steps[st.ID]; !hot {
+			collect(st, []memoryHitRec{hit.Hit})
+		}
+	}
+	return out, rows.Err()
 }

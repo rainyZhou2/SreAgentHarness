@@ -479,40 +479,50 @@ func (s *Store) EndRollout(ctx context.Context, tenantID, id string, e eval.Roll
 }
 
 func (s *Store) RolloutStats(ctx context.Context, tenantID, rolloutID string, control bool, profileID string, since time.Time) (eval.RolloutStats, error) {
-	s.mu.Lock()
-	runs := make([]domain.Run, 0, len(s.runs))
-	for _, r := range s.runs {
-		if r.TenantID == tenantID && !r.CreatedAt.Before(since) {
-			runs = append(runs, r)
-		}
-	}
-	s.mu.Unlock()
 	var st eval.RolloutStats
 	var scored []reasoning.Metrics
-	for _, r := range runs {
-		match := false
+	rows, err := s.db.QueryContext(ctx, `SELECT r.data,sc.data,
+ (SELECT coalesce(sum(json_extract(a.value,'$.cost_micros')),0) FROM objects m,json_each(m.data,'$.attempts') a WHERE m.kind='modelreq' AND m.parent=r.id AND json_extract(m.data,'$.tenant_id')=?)
+ FROM objects r LEFT JOIN objects sc ON sc.kind='reasoningscore' AND sc.id=?||char(0)||r.id
+ WHERE r.kind='run' AND json_extract(r.data,'$.tenant_id')=? AND rtrim(json_extract(r.data,'$.created_at'),'Z')>=?`, tenantID, tenantID, tenantID, since.UTC().Format(sqliteTimestamp))
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw, score []byte
+		var cost int64
+		if err := rows.Scan(&raw, &score, &cost); err != nil {
+			return st, err
+		}
+		var r domain.Run
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return st, err
+		}
+		match := r.RolloutID != nil && *r.RolloutID == rolloutID
 		if control {
 			match = r.RolloutID == nil && r.ProfileID == profileID
-		} else {
-			match = r.RolloutID != nil && *r.RolloutID == rolloutID
 		}
 		if !match {
 			continue
 		}
-		switch r.Status {
-		case domain.RunCompleted, domain.RunFailed, domain.RunCancelled:
+		if r.Status.Terminal() {
 			st.Finished++
 			if r.Status == domain.RunFailed {
 				st.Failed++
 			}
-			c, err := s.RunCost(ctx, tenantID, r.ID)
-			if err == nil {
-				st.CostMicros += c.CostMicros
+			st.CostMicros += cost
+		}
+		if len(score) > 0 {
+			var rec reasoningScoreRec
+			if err := json.Unmarshal(score, &rec); err != nil {
+				return st, err
 			}
+			scored = append(scored, rec.Score.Metrics)
 		}
-		if sc, err := s.ReasoningScore(ctx, tenantID, r.ID); err == nil {
-			scored = append(scored, sc.Metrics)
-		}
+	}
+	if err := rows.Err(); err != nil {
+		return st, err
 	}
 	if st.Finished > 0 {
 		st.FailRate = float64(st.Failed) / float64(st.Finished)

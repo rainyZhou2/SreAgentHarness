@@ -79,6 +79,9 @@ func (s *Store) createCheckpointLocked(r domain.Run, lease domain.Lease, res dom
 func (s *Store) ListCheckpoints(ctx context.Context, tenantID, runID string) ([]contracts.Checkpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	r, ok := s.runs[runID]
 	if !ok || (tenantID != "" && r.TenantID != tenantID) {
 		return nil, domain.ErrNotFound
@@ -117,6 +120,9 @@ func (s *Store) latestCheckpointLocked(tenantID, runID string) (contracts.Checkp
 func (s *Store) ForkRun(ctx context.Context, req contracts.ForkRunRequest) (domain.Run, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, req.SourceRunID); err != nil {
+		return domain.Run{}, false, err
+	}
 	var run domain.Run
 	var created bool
 	err := s.withStateTxLocked(ctx, func() error {
@@ -180,6 +186,9 @@ func (s *Store) forkRunLocked(ctx context.Context, req contracts.ForkRunRequest)
 func (s *Store) StepOutputRevisions(ctx context.Context, tenantID, stepID string) ([]contracts.OutputRevision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureStepLocked(ctx, stepID); err != nil {
+		return nil, err
+	}
 	st, ok := s.steps[stepID]
 	if !ok || (tenantID != "" && st.TenantID != tenantID) {
 		return nil, domain.ErrNotFound
@@ -193,6 +202,9 @@ func (s *Store) StepOutputRevisions(ctx context.Context, tenantID, stepID string
 func (s *Store) SnapshotContext(ctx context.Context, tenantID, runID, snapshotID string, beforeSeq int64) (kernel.SnapshotContext, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return kernel.SnapshotContext{}, err
+	}
 	r, ok := s.runs[runID]
 	if !ok || tenantID == "" || r.TenantID != tenantID {
 		return kernel.SnapshotContext{}, domain.ErrNotFound

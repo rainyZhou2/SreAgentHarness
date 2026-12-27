@@ -37,8 +37,11 @@ func TestPersonalAndLongTermNotes(t *testing.T) {
 			r.InitiatorType = "trigger"
 		}
 		s.mu.Lock()
-		s.runs[runID] = r
+		err := s.withStateTxLocked(ctx, func() error { s.saveRun(r); return nil })
 		s.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := cons.Tick(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -73,9 +76,9 @@ func TestPersonalAndLongTermNotes(t *testing.T) {
 	}
 	// Consolidating the same run again changes nothing.
 	_ = s.CompleteConsolidation(ctx, "r3", nil)
-	s.mu.Lock()
-	delete(s.consolidation, "r3")
-	s.mu.Unlock()
+	if err := s.RequeueConsolidation(ctx, "t", "r3"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cons.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}

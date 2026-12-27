@@ -15,23 +15,28 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	_ "modernc.org/sqlite"
 
 	"go-sre-harness/internal/curate"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/extensions"
-	"go-sre-harness/internal/memory"
+	"go-sre-harness/internal/localdb"
 	contracts "go-sre-harness/internal/store"
 )
 
+type Options struct {
+	Database       localdb.Limits
+	ActiveRunLimit int
+}
 type Store struct {
-	runOrder []string
-	running  map[string]struct{}
-	ready    map[string]struct{}
-	wake     chan struct{}
-	eventDir string
-	db       *sql.DB
-	upgrade  *Upgrade
+	activeLimit int
+	active      int
+	recent      []string
+	running     map[string]struct{}
+	ready       map[string]struct{}
+	wake        chan struct{}
+	eventDir    string
+	db          *sql.DB
+	upgrade     *Upgrade
 
 	mu  sync.Mutex
 	buf *stateBuf // non-nil while one command is being applied atomically
@@ -62,33 +67,31 @@ type workingSet struct {
 	effects    map[string]effectRec
 	outbox     map[string]domain.OutboxMessage
 
-	extensions      map[string]extensions.Record
-	toolOff         map[string]map[string]bool
-	outputRevs      map[string][]contracts.OutputRevision
-	modelReqs       map[string]modelReqRec
-	checkpoints     map[string]checkpointRec
-	memories        map[string]memoryRec
-	memOutcomes     map[string]bool // memory|work outcomes already counted
-	memHits         map[string][]memoryHitRec
-	curations       map[string]curate.Proposal
-	reasoningScores map[string]reasoningScoreRec
-	consolidation   map[string]consolidationRec
-	compactions     map[string]compactRec
-	shards          map[string][]domain.MemoryShard
-	feedback        map[string][]memory.Feedback
-	experiences     map[string][]contracts.ExperienceView
-	incidents       map[string]incidentRec
-	incidentEvents  map[string][]contracts.IncidentEvent
-	serviceDeps     map[string]map[string]string
-	capNodes        map[string]capNodeRec
-	capRels         map[string]capRelRec
-	datasets        map[string]evalDatasetRec
-	evalCases       map[string]evalCaseRec
-	evalRuns        map[string]evalRunRec
-	candidates      map[string]evalCandidateRec
-	rollouts        map[string]evalRolloutRec
-	snapshots       map[string]string // context snapshot id -> run id
-	triggerClaims   map[string]triggerClaimRec
+	extensions map[string]extensions.Record
+	toolOff    map[string]map[string]bool
+	outputRevs map[string][]contracts.OutputRevision
+
+	checkpoints map[string]checkpointRec
+	memories    map[string]memoryRec
+	memOutcomes map[string]bool // memory|work outcomes already counted
+	memHits     map[string][]memoryHitRec
+	curations   map[string]curate.Proposal
+
+	compactions map[string]compactRec
+	shards      map[string][]domain.MemoryShard
+
+	incidents      map[string]incidentRec
+	incidentEvents map[string][]contracts.IncidentEvent
+	serviceDeps    map[string]map[string]string
+	capNodes       map[string]capNodeRec
+	capRels        map[string]capRelRec
+	datasets       map[string]evalDatasetRec
+	evalCases      map[string]evalCaseRec
+	evalRuns       map[string]evalRunRec
+	candidates     map[string]evalCandidateRec
+	rollouts       map[string]evalRolloutRec
+	snapshots      map[string]string // context snapshot id -> run id
+	triggerClaims  map[string]triggerClaimRec
 }
 
 type attempt struct {
@@ -174,18 +177,25 @@ type effectRec struct {
 }
 
 // Open opens or creates the SQLite database and loads the working set.
-func Open(path string) (*Store, error) {
+func Open(path string) (*Store, error) { return OpenWithOptions(path, Options{}) }
+
+func OpenWithOptions(path string, options Options) (*Store, error) {
+	if options.ActiveRunLimit < 0 {
+		return nil, errors.New("invalid active run limit")
+	}
+	if options.ActiveRunLimit == 0 {
+		options.ActiveRunLimit = 4096
+	}
 	if path == "" {
 		return nil, errors.New("local store path is required")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)")
+	db, err := localdb.Open(path, options.Database)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS objects (
 		kind TEXT NOT NULL,
 		id TEXT NOT NULL,
@@ -219,7 +229,7 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, upgrade: up, eventDir: eventDir, failures: make(chan error, 1), wake: make(chan struct{}, 1)}
+	s := &Store{db: db, activeLimit: options.ActiveRunLimit, upgrade: up, eventDir: eventDir, failures: make(chan error, 1), wake: make(chan struct{}, 1)}
 	if err := s.reload(); err != nil {
 		db.Close()
 		return nil, err
@@ -240,11 +250,11 @@ func (s *Store) reload() error {
 
 		extensions: map[string]extensions.Record{},
 		toolOff:    map[string]map[string]bool{}, outputRevs: map[string][]contracts.OutputRevision{},
-		modelReqs: map[string]modelReqRec{}, checkpoints: map[string]checkpointRec{},
-		memories: map[string]memoryRec{}, memHits: map[string][]memoryHitRec{}, curations: map[string]curate.Proposal{}, reasoningScores: map[string]reasoningScoreRec{}, consolidation: map[string]consolidationRec{},
-		compactions: map[string]compactRec{},
-		shards:      map[string][]domain.MemoryShard{}, feedback: map[string][]memory.Feedback{},
-		experiences: map[string][]contracts.ExperienceView{}, incidents: map[string]incidentRec{},
+		checkpoints: map[string]checkpointRec{},
+		memories:    map[string]memoryRec{}, memHits: map[string][]memoryHitRec{}, curations: map[string]curate.Proposal{},
+		compactions:    map[string]compactRec{},
+		shards:         map[string][]domain.MemoryShard{},
+		incidents:      map[string]incidentRec{},
 		incidentEvents: map[string][]contracts.IncidentEvent{}, serviceDeps: map[string]map[string]string{},
 		capNodes: map[string]capNodeRec{}, capRels: map[string]capRelRec{},
 		datasets: map[string]evalDatasetRec{}, evalCases: map[string]evalCaseRec{},
@@ -263,7 +273,8 @@ func (s *Store) reload() error {
 	s.workingSet = next.workingSet
 	s.ready = map[string]struct{}{}
 	s.running = map[string]struct{}{}
-	s.rebuildRunOrder()
+	s.recent = nil
+	s.active = len(s.runs)
 	for id := range s.runs {
 		s.indexRun(id, first)
 	}
@@ -282,7 +293,12 @@ func (s *Store) stop(err error) {
 }
 
 func (s *Store) load() error {
-	rows, err := s.db.Query(`SELECT kind, id, data FROM objects WHERE kind NOT IN ('event','kvver','message','thought','capability','command','cmdkey','attempt') OR (kind='attempt' AND json_extract(data,'$.status')='RUNNING')`)
+	rows, err := s.db.Query(`SELECT kind, id, data FROM objects WHERE kind NOT IN ('event','kvver','message','thought','capability','command','cmdkey','attempt','run','runkey','feedback','experience','turn','memhit','outputrev','modelattempt','modelreq','reasoningscore','consolidation',` + historyKinds + `)
+ OR (` + activeRuns + `)
+ OR (kind IN (` + historyKinds + `) AND parent IN (SELECT id FROM objects WHERE ` + activeRuns + `))
+ OR (kind='turn' AND json_extract(data,'$.status') NOT IN ('COMPLETED','FAILED','CANCELLED'))
+ OR (kind IN ('memhit','outputrev') AND parent IN (SELECT id FROM objects WHERE kind='step' AND parent IN (SELECT id FROM objects WHERE ` + activeRuns + `)))
+ OR (kind='attempt' AND json_extract(data,'$.status')='RUNNING')`)
 	if err != nil {
 		return err
 	}
@@ -454,12 +470,6 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			s.toolOff[v.TenantID] = map[string]bool{}
 		}
 		s.toolOff[v.TenantID][v.Name] = !v.Enabled
-	case "modelreq":
-		var v modelReqRec
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.modelReqs[v.ID] = v
 	case "checkpoint":
 		var v checkpointRec
 		if err := json.Unmarshal(data, &v); err != nil {
@@ -504,25 +514,6 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.shards[id] = v
-	case "feedback":
-		var v memory.Feedback
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		runID := id
-		if i := strings.LastIndexByte(id, '/'); i > 0 {
-			runID = id[:i]
-		}
-		s.feedback[runID] = append(s.feedback[runID], v)
-	case "experience":
-		var v struct {
-			TenantID string                   `json:"tenant_id"`
-			View     contracts.ExperienceView `json:"view"`
-		}
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.experiences[v.TenantID+"/"+v.View.RunID] = append(s.experiences[v.TenantID+"/"+v.View.RunID], v.View)
 	case "incident":
 		var v incidentRec
 		if err := json.Unmarshal(data, &v); err != nil {
@@ -596,34 +587,13 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.rollouts[v.Rollout.ID] = v
-	case "runkey":
-		var v struct {
-			RunID string `json:"run_id"`
-		}
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		if v.RunID != "" {
-			s.runByKey[id] = v.RunID
-		}
 	case "triggerclaim":
 		var v triggerClaimRec
 		if err := json.Unmarshal(data, &v); err != nil {
 			return err
 		}
 		s.triggerClaims[id] = v
-	case "reasoningscore":
-		var v reasoningScoreRec
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.reasoningScores[id] = v
-	case "consolidation":
-		var v consolidationRec
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.consolidation[id] = v
+
 	}
 	return nil
 }
@@ -694,6 +664,19 @@ func (s *Store) saveRun(r domain.Run) {
 		if r.Version < cur.Version {
 			r.Version = cur.Version
 		}
+	}
+	if s.buf != nil {
+		prior, exists := s.runs[r.ID]
+		wasActive := exists && !prior.Status.Terminal()
+		switch {
+		case wasActive && r.Status.Terminal():
+			s.buf.activeDelta--
+		case !wasActive && !r.Status.Terminal():
+			s.buf.activeDelta++
+		}
+	}
+	if (r.Status == domain.RunFailed || r.Status == domain.RunCompleted) && !s.runs[r.ID].Status.Terminal() {
+		s.saveConsolidation(consolidationRec{TenantID: r.TenantID, RunID: r.ID, Status: "PENDING", CreatedAt: r.CreatedAt})
 	}
 	storeEntry(s.buf, s.runs, r.ID, r)
 	s.put("run", r.ID, "", 0, r)
@@ -820,29 +803,6 @@ func (s *Store) sortedProfiles(tenant string) []profileRec {
 		return out[i].ID < out[j].ID
 	})
 	return out
-}
-
-func (s *Store) sessionSummary(sess domain.Session) contracts.SessionSummary {
-	var last = sess.CreatedAt
-	var turns, active int64
-	var latestRun string
-	var latestSeq int64 = -1
-	for _, t := range s.turns {
-		if t.SessionID == sess.ID {
-			turns++
-			if t.CreatedAt.After(last) {
-				last = t.CreatedAt
-			}
-			if t.Status == domain.TurnQueued || t.Status == domain.TurnRunning {
-				active++
-			}
-			if t.RunID != nil && t.Seq > latestSeq {
-				latestSeq = t.Seq
-				latestRun = *t.RunID
-			}
-		}
-	}
-	return contracts.SessionSummary{Session: sess, LastActivityAt: last, Turns: turns, ActiveTurns: active, LatestRunID: latestRun}
 }
 
 func (s *Store) commandKey(tenant, runID, key string) string {

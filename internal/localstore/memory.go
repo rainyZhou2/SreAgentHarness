@@ -206,9 +206,12 @@ func (s *Store) UpdateMemory(ctx context.Context, r memory.Revision) (memory.Mem
 	})
 }
 
-func (s *Store) RunInitiator(_ context.Context, tenantID, runID string) (string, error) {
+func (s *Store) RunInitiator(ctx context.Context, tenantID, runID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return "", err
+	}
 	r, ok := s.runs[runID]
 	if !ok || r.TenantID != tenantID {
 		return "", domain.ErrNotFound
@@ -276,10 +279,7 @@ func (s *Store) TransitionMemory(ctx context.Context, tenantID, id, from, to, ac
 		if !allowedMemoryTransition(cur.Status, to) {
 			return memory.Memory{}, &domain.RejectedError{Reason: fmt.Sprintf("invalid_transition_%s_to_%s", cur.Status, to)}
 		}
-		cur.Status, cur.UpdatedAt = to, now()
-		s.saveMemory(memoryRec{Mem: cur})
-		s.put("memory_audit", newID(), tenantID, 0, map[string]any{"action": "memory.transition", "memory_id": id,
-			"from": from, "to": to, "actor": actor, "reason": reason})
+		s.transitionMemoryLocked(&cur, to, actor, reason)
 		return cur, nil
 	})
 }
@@ -521,6 +521,9 @@ func (s *Store) ServiceShards(ctx context.Context, tenantID string, services []s
 func (s *Store) RunIncident(ctx context.Context, tenantID, runID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return "", err
+	}
 	r, ok := s.runs[runID]
 	if !ok || r.TenantID != tenantID || r.IncidentID == nil {
 		return "", domain.ErrNotFound
@@ -532,22 +535,10 @@ func (s *Store) PutFeedback(ctx context.Context, tenantID, runID string, f memor
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		list := slices.Clone(s.feedback[runID])
-		replaced := false
-		for i := range list {
-			if list[i].ActorID == f.ActorID {
-				list[i], replaced = f, true
-				break
-			}
+		if err := s.requeueConsolidationLocked(ctx, tenantID, runID); err != nil {
+			return err
 		}
-		if !replaced {
-			list = append(list, f)
-		}
-		storeEntry(s.buf, s.feedback, runID, list)
 		s.put("feedback", runID+"/"+f.ActorID, tenantID, 0, f)
-		// Re-run consolidation so experience quality and reasoning scores pick
-		// up the verdict, as the server does.
-		s.requeueConsolidationLocked(tenantID, runID)
 		if f.RootCauseCorrect != nil {
 			moves := [][2]string{}
 			if !*f.RootCauseCorrect {
@@ -574,7 +565,11 @@ func (s *Store) PutFeedback(ctx context.Context, tenantID, runID string, f memor
 func (s *Store) ListFeedback(ctx context.Context, tenantID, runID string) ([]memory.Feedback, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := append([]memory.Feedback(nil), s.feedback[runID]...)
+	var out []memory.Feedback
+	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='feedback' AND parent=? AND substr(id,1,instr(id,'/')-1)=?`, func(f memory.Feedback) bool { out = append(out, f); return true }, tenantID, runID)
+	if err != nil {
+		return nil, err
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ActorID < out[j].ActorID })
 	return out, nil
 }
@@ -584,12 +579,16 @@ func (s *Store) InsertExperience(ctx context.Context, e memory.Experience) (bool
 	defer s.mu.Unlock()
 	return writeValueLocked(ctx, s, func() (bool, error) {
 		key := e.TenantID + "/" + e.RunID
-		if len(s.experiences[key]) > 0 {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM objects WHERE kind='experience' AND id=?)", key).Scan(&exists); err != nil {
+			return false, err
+		}
+		if exists {
 			return false, nil
 		}
 		v := contracts.ExperienceView{ID: newID(), RunID: e.RunID, Outcome: e.Outcome, LessonsRef: e.LessonsRef,
 			QualityState: e.QualityState, CreatedAt: now()}
-		storeEntry(s.buf, s.experiences, key, append(s.experiences[key], v))
+
 		s.put("experience", key, e.TenantID, 0, struct {
 			TenantID string                   `json:"tenant_id"`
 			View     contracts.ExperienceView `json:"view"`
@@ -602,20 +601,20 @@ func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []contracts.ExperienceView
-	for key, list := range s.experiences {
-		if !strings.HasPrefix(key, tenantID+"/") {
-			continue
-		}
-		if runID != "" && key != tenantID+"/"+runID {
-			continue
-		}
-		out = append(out, list...)
+	query := `SELECT data FROM objects WHERE kind='experience' AND parent=?`
+	args := []any{tenantID}
+	if runID != "" {
+		query += " AND id=?"
+		args = append(args, tenantID+"/"+runID)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	if len(out) > 200 {
-		out = out[:200]
-	}
-	return out, nil
+	query += ` ORDER BY rtrim(json_extract(data,'$.view.created_at'),'Z') DESC,id LIMIT 200`
+	err := visitObjects(ctx, s.db, query, func(rec struct {
+		View contracts.ExperienceView `json:"view"`
+	}) bool {
+		out = append(out, rec.View)
+		return true
+	}, args...)
+	return out, err
 }
 
 func (s *Store) CreateIncident(ctx context.Context, tenantID, serviceID, environment string) (string, error) {
@@ -799,5 +798,31 @@ func (s *Store) SetMemoryApplicability(ctx context.Context, tenantID, id, _ stri
 		rec.Mem.Applicability, rec.Mem.UpdatedAt = &a, now()
 		s.saveMemory(rec)
 		return rec.Mem, nil
+	})
+}
+
+func (s *Store) transitionMemoryLocked(m *memory.Memory, to, actor, reason string) {
+	from := m.Status
+	m.Status, m.UpdatedAt = to, now()
+	s.saveMemory(memoryRec{Mem: *m})
+	s.put("memory_audit", newID(), m.TenantID, 0, map[string]any{"action": "memory.transition", "memory_id": m.ID, "from": from, "to": to, "actor": actor, "reason": reason})
+}
+
+func (s *Store) ExpireMemories(ctx context.Context, at time.Time, limit int) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeValueLocked(ctx, s, func() (int64, error) {
+		var n int64
+		for _, rec := range s.memories {
+			m := rec.Mem
+			if (m.Status == memory.Verified || m.Status == memory.Approved) && m.ExpiresAt != nil && !m.ExpiresAt.After(at) && allowedMemoryTransition(m.Status, memory.Stale) {
+				s.transitionMemoryLocked(&m, memory.Stale, "retention", "expired")
+				n++
+				if limit > 0 && n >= int64(limit) {
+					break
+				}
+			}
+		}
+		return n, nil
 	})
 }

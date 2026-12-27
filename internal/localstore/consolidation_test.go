@@ -19,9 +19,15 @@ func TestConsolidationQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
-	s.runs["r1"] = domain.Run{ID: "r1", TenantID: "t", Status: domain.RunCompleted, CreatedAt: now()}
+	err = s.withStateTxLocked(ctx, func() error {
+		s.saveRun(domain.Run{ID: "r1", TenantID: "t", Status: domain.RunCompleted, CreatedAt: now()})
+		return nil
+	})
 	s.runs["r2"] = domain.Run{ID: "r2", TenantID: "t", Status: domain.RunRunning, CreatedAt: now()}
 	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	jobs, err := s.ClaimConsolidation(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 || jobs[0].RunID != "r1" {
@@ -33,8 +39,9 @@ func TestConsolidationQueue(t *testing.T) {
 	if err := s.CompleteConsolidation(ctx, "r1", errors.New("boom")); err != nil {
 		t.Fatal(err)
 	}
-	if s.consolidation["r1"].Status != "PENDING" || s.consolidation["r1"].LastError != "boom" {
-		t.Fatalf("retry state: %+v", s.consolidation["r1"])
+	retry, ok, err := readObject[consolidationRec](ctx, s.db, "consolidation", "r1")
+	if err != nil || !ok || retry.Status != "PENDING" || retry.LastError != "boom" {
+		t.Fatalf("retry state: %+v", retry)
 	}
 	_ = s.CompleteConsolidation(ctx, "r1", nil)
 	if jobs, _ := s.ClaimConsolidation(ctx, 10, time.Minute); len(jobs) != 0 {
@@ -60,7 +67,8 @@ func TestConsolidationQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s2.Close()
-	if s2.consolidation["r1"].RunID != "r1" {
+	rec2, ok, err := readObject[consolidationRec](ctx, s2.db, "consolidation", "r1")
+	if err != nil || !ok || rec2.RunID != "r1" || rec2.Attempts != 1 || rec2.ClaimedUntil == nil {
 		t.Fatal("queue must survive a restart")
 	}
 }

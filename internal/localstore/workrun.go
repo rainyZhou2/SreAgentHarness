@@ -40,6 +40,9 @@ func (s *Store) AuthorizedActivation(check func(context.Context, *sql.Tx, work.R
 func (s *Store) activateWorkRun(ctx context.Context, tenantID, runID string, owner domain.WorkRunOwner, check func(context.Context, *sql.Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return err
+	}
 	return s.withStateTxLocked(ctx, func() error {
 		s.buf.check = check
 		r, ok := s.runs[runID]

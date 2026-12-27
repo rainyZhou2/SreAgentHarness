@@ -24,17 +24,20 @@ func (s *Store) PutReasoningScore(ctx context.Context, sc reasoning.RunScore) er
 		sc.ScoredAt = now()
 		id := scoreKey(sc.TenantID, sc.RunID)
 		rec := reasoningScoreRec{TenantID: sc.TenantID, Score: sc}
-		storeEntry(s.buf, s.reasoningScores, id, rec)
+
 		s.put("reasoningscore", id, sc.TenantID, 0, rec)
 		return nil
 	})
 }
 
 // ReasoningScore returns one run's score.
-func (s *Store) ReasoningScore(_ context.Context, tenantID, runID string) (reasoning.RunScore, error) {
+func (s *Store) ReasoningScore(ctx context.Context, tenantID, runID string) (reasoning.RunScore, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.reasoningScores[scoreKey(tenantID, runID)]
+	rec, ok, err := readObject[reasoningScoreRec](ctx, s.db, "reasoningscore", scoreKey(tenantID, runID))
+	if err != nil {
+		return reasoning.RunScore{}, err
+	}
 	if !ok {
 		return reasoning.RunScore{}, domain.ErrNotFound
 	}
@@ -44,7 +47,7 @@ func (s *Store) ReasoningScore(_ context.Context, tenantID, runID string) (reaso
 }
 
 // ReasoningScores lists scores, newest first.
-func (s *Store) ReasoningScores(_ context.Context, tenantID string, f reasoning.ScoreFilter) ([]reasoning.RunScore, error) {
+func (s *Store) ReasoningScores(ctx context.Context, tenantID string, f reasoning.ScoreFilter) ([]reasoning.RunScore, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	limit := f.Limit
@@ -53,32 +56,27 @@ func (s *Store) ReasoningScores(_ context.Context, tenantID string, f reasoning.
 	}
 	limit = min(limit, 10000)
 	var out []reasoning.RunScore
-	for _, rec := range s.reasoningScores {
+	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='reasoningscore' AND parent=? ORDER BY rtrim(json_extract(data,'$.score.scored_at'),'Z') DESC,id`, func(rec reasoningScoreRec) bool {
 		sc := rec.Score
 		if rec.TenantID != tenantID || (f.ProfileID != "" && sc.ProfileID != f.ProfileID) ||
 			(f.Version != 0 && sc.ProfileVersion != f.Version) || (f.Service != "" && sc.Service != f.Service) ||
 			sc.ScoredAt.Before(f.Since) {
-			continue
+			return true
 		}
 		sc.TenantID = tenantID
 		out = append(out, sc)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].ScoredAt.Equal(out[j].ScoredAt) {
-			return out[i].ScoredAt.After(out[j].ScoredAt)
-		}
-		return out[i].RunID < out[j].RunID
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+		return len(out) < limit
+	}, tenantID)
+	return out, err
 }
 
 // RunMemoryIDs lists the memories a run retrieved.
-func (s *Store) RunMemoryIDs(_ context.Context, tenantID, runID string) ([]string, error) {
+func (s *Store) RunMemoryIDs(ctx context.Context, tenantID, runID string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
 	var out []string
 	for _, st := range sortedSteps(s.steps, runID) {
@@ -101,17 +99,23 @@ func (s *Store) DeleteOldReasoningScores(ctx context.Context, cutoff time.Time, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return writeValueLocked(ctx, s, func() (int64, error) {
-		var n int64
-		for id, rec := range s.reasoningScores {
-			if limit > 0 && n >= int64(limit) {
-				break
-			}
-			if rec.Score.ScoredAt.Before(cutoff) {
-				removeEntry(s.buf, s.reasoningScores, id)
-				s.del("reasoningscore", id)
-				n++
-			}
+		if limit <= 0 {
+			limit = -1
 		}
-		return n, nil
+		rows, err := s.db.QueryContext(ctx, `SELECT id FROM objects WHERE kind='reasoningscore' AND rtrim(json_extract(data,'$.score.scored_at'),'Z')<? ORDER BY rtrim(json_extract(data,'$.score.scored_at'),'Z'),id LIMIT ?`, cutoff.UTC().Format(sqliteTimestamp), limit)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		var n int64
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return 0, err
+			}
+			s.del("reasoningscore", id)
+			n++
+		}
+		return n, rows.Err()
 	})
 }

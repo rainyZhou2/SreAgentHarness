@@ -23,22 +23,7 @@ type consolidationRec struct {
 const maxConsolidationAttempts = 5
 
 func (s *Store) saveConsolidation(r consolidationRec) {
-	storeEntry(s.buf, s.consolidation, r.RunID, r)
 	s.put("consolidation", r.RunID, r.TenantID, 0, r)
-}
-
-// enqueueTerminalLocked adds a work item for every completed or failed run
-// that has none yet, the way the server enqueues on the terminal transition.
-func (s *Store) enqueueTerminalLocked() {
-	for id, r := range s.runs {
-		if r.Status != domain.RunCompleted && r.Status != domain.RunFailed {
-			continue
-		}
-		if _, ok := s.consolidation[id]; ok {
-			continue
-		}
-		s.saveConsolidation(consolidationRec{TenantID: r.TenantID, RunID: id, Status: "PENDING", CreatedAt: r.CreatedAt})
-	}
 }
 
 // ClaimConsolidation claims pending work items, oldest first.
@@ -46,22 +31,19 @@ func (s *Store) ClaimConsolidation(ctx context.Context, limit int, claimFor time
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return writeValueLocked(ctx, s, func() ([]memory.ConsolidationJob, error) {
-		s.enqueueTerminalLocked()
+		if limit <= 0 {
+			limit = 1000
+		}
 		t := now()
 		var ready []consolidationRec
-		for _, r := range s.consolidation {
-			if r.Status == "PENDING" && r.Attempts < maxConsolidationAttempts && (r.ClaimedUntil == nil || r.ClaimedUntil.Before(t)) {
-				ready = append(ready, r)
-			}
-		}
-		sort.Slice(ready, func(i, j int) bool {
-			if !ready[i].CreatedAt.Equal(ready[j].CreatedAt) {
-				return ready[i].CreatedAt.Before(ready[j].CreatedAt)
-			}
-			return ready[i].RunID < ready[j].RunID
-		})
-		if limit > 0 && len(ready) > limit {
-			ready = ready[:limit]
+		err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='consolidation' AND json_extract(data,'$.status')='PENDING'
+ AND coalesce(json_extract(data,'$.attempts'),0)<? AND coalesce(rtrim(json_extract(data,'$.claimed_until'),'Z'),'')<?
+ ORDER BY rtrim(json_extract(data,'$.created_at'),'Z'),id LIMIT ?`, func(r consolidationRec) bool {
+			ready = append(ready, r)
+			return true
+		}, maxConsolidationAttempts, t.Format(sqliteTimestamp), limit)
+		if err != nil {
+			return nil, err
 		}
 		out := make([]memory.ConsolidationJob, 0, len(ready))
 		until := t.Add(claimFor)
@@ -80,9 +62,9 @@ func (s *Store) CompleteConsolidation(ctx context.Context, runID string, failure
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		r, ok := s.consolidation[runID]
-		if !ok {
-			return nil
+		r, ok, err := readObject[consolidationRec](ctx, s.db, "consolidation", runID)
+		if err != nil || !ok {
+			return err
 		}
 		if failure == nil {
 			r.Status, r.ClaimedUntil, r.LastError = "DONE", nil, ""
@@ -98,14 +80,16 @@ func (s *Store) CompleteConsolidation(ctx context.Context, runID string, failure
 	})
 }
 
-// requeueConsolidationLocked re-runs consolidation, e.g. after feedback.
-func (s *Store) requeueConsolidationLocked(tenantID, runID string) {
-	r, ok := s.consolidation[runID]
-	if !ok {
-		r = consolidationRec{TenantID: tenantID, RunID: runID, CreatedAt: now()}
+func (s *Store) requeueConsolidationLocked(ctx context.Context, tenantID, runID string) error {
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return err
 	}
-	r.Status, r.Attempts, r.ClaimedUntil = "PENDING", 0, nil
-	s.saveConsolidation(r)
+	run, ok := s.runs[runID]
+	if !ok || run.TenantID != tenantID {
+		return domain.ErrNotFound
+	}
+	s.saveConsolidation(consolidationRec{TenantID: tenantID, RunID: runID, Status: "PENDING", CreatedAt: now()})
+	return nil
 }
 
 // RequeueConsolidation re-runs consolidation for a run.
@@ -113,8 +97,7 @@ func (s *Store) RequeueConsolidation(ctx context.Context, tenantID, runID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		s.requeueConsolidationLocked(tenantID, runID)
-		return nil
+		return s.requeueConsolidationLocked(ctx, tenantID, runID)
 	})
 }
 
@@ -139,6 +122,9 @@ func (s *Store) RunRecord(ctx context.Context, tenantID, runID string) (memory.R
 func (s *Store) RunCapabilities(ctx context.Context, tenantID, runID string) ([]domain.CapabilityRef, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return nil, domain.ErrNotFound
 	}

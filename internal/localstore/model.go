@@ -45,7 +45,6 @@ type modelReqRec struct {
 }
 
 func (s *Store) saveModelReq(v modelReqRec) {
-	storeEntry(s.buf, s.modelReqs, v.ID, v)
 	s.put("modelreq", v.ID, v.RunID, 0, v)
 }
 
@@ -64,13 +63,22 @@ func (s *Store) StartModelAttempt(ctx context.Context, sc gw.Scope, rec gw.Attem
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		r, ok := s.modelReqs[rec.ModelRequestID]
-		if !ok {
-			return nil
+		r, ok, err := readObject[modelReqRec](ctx, s.db, "modelreq", rec.ModelRequestID)
+		if err != nil {
+			return err
+		}
+		if !ok || r.TenantID != sc.TenantID || r.RunID != sc.RunID {
+			return domain.ErrNotFound
+		}
+		for _, attempt := range r.Attempts {
+			if attempt.ID == rec.ID {
+				return nil
+			}
 		}
 		r.Attempts = append(r.Attempts, modelAttemptRec{ID: rec.ID, AttemptNo: rec.AttemptNo,
 			EndpointID: rec.EndpointID, Model: rec.ModelID, Status: "SENT", StartedAt: now()})
 		r.Status = "INFLIGHT"
+		s.put("modelattempt", rec.ID, r.ID, 0, map[string]string{"request_id": r.ID})
 		s.saveModelReq(r)
 		return nil
 	})
@@ -80,24 +88,37 @@ func (s *Store) AppendUsage(ctx context.Context, tenantID string, rec gw.UsageRe
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		for id, r := range s.modelReqs {
-			r.Attempts = append([]modelAttemptRec(nil), r.Attempts...)
-			for i := range r.Attempts {
-				if r.Attempts[i].ID != rec.AttemptID {
-					continue
-				}
-				if rec.Usage != nil {
-					r.Attempts[i].InputTokens = rec.Usage.InputTokens
-					r.Attempts[i].OutputTokens = rec.Usage.OutputTokens
-					r.Attempts[i].CachedTokens = rec.Usage.CachedInputTokens
-				}
-				r.Attempts[i].CostMicros = rec.CostMicros
-				s.saveModelReq(r)
-				_ = id
-				return nil
-			}
+		owner, ok, err := readObject[struct {
+			ID string `json:"request_id"`
+		}](ctx, s.db, "modelattempt", rec.AttemptID)
+		if err != nil {
+			return err
 		}
-		return nil
+		if !ok {
+			return domain.ErrNotFound
+		}
+		r, ok, err := readObject[modelReqRec](ctx, s.db, "modelreq", owner.ID)
+		if err != nil {
+			return err
+		}
+		if !ok || r.TenantID != tenantID {
+			return domain.ErrNotFound
+		}
+		for i := range r.Attempts {
+			if r.Attempts[i].ID != rec.AttemptID {
+				continue
+			}
+			if rec.Usage != nil {
+				r.Attempts[i].InputTokens = rec.Usage.InputTokens
+				r.Attempts[i].OutputTokens = rec.Usage.OutputTokens
+				r.Attempts[i].CachedTokens = rec.Usage.CachedInputTokens
+			}
+			r.Attempts[i].CostMicros = rec.CostMicros
+			s.saveModelReq(r)
+
+			return nil
+		}
+		return domain.ErrNotFound
 	})
 }
 
@@ -105,11 +126,14 @@ func (s *Store) FinishModelAttempt(ctx context.Context, sc gw.Scope, rec gw.Atte
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		r, ok := s.modelReqs[rec.ModelRequestID]
-		if !ok {
-			return nil
+		r, ok, err := readObject[modelReqRec](ctx, s.db, "modelreq", rec.ModelRequestID)
+		if err != nil {
+			return err
 		}
-		r.Attempts = append([]modelAttemptRec(nil), r.Attempts...)
+		if !ok || r.TenantID != sc.TenantID || r.RunID != sc.RunID {
+			return domain.ErrNotFound
+		}
+
 		for i := range r.Attempts {
 			if r.Attempts[i].ID != rec.ID {
 				continue
@@ -121,9 +145,10 @@ func (s *Store) FinishModelAttempt(ctx context.Context, sc gw.Scope, rec gw.Atte
 			a.CostMicros = rec.CostMicros
 			end := now()
 			a.EndedAt = &end
+			s.saveModelReq(r)
+			return nil
 		}
-		s.saveModelReq(r)
-		return nil
+		return domain.ErrNotFound
 	})
 }
 
@@ -131,9 +156,12 @@ func (s *Store) FinishModelRequest(ctx context.Context, sc gw.Scope, rec gw.Requ
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
-		r, ok := s.modelReqs[rec.ID]
-		if !ok {
-			return nil
+		r, ok, err := readObject[modelReqRec](ctx, s.db, "modelreq", rec.ID)
+		if err != nil {
+			return err
+		}
+		if !ok || r.TenantID != sc.TenantID || r.RunID != sc.RunID {
+			return domain.ErrNotFound
 		}
 		r.Status, r.ResponseRef, r.ErrorCode = rec.Status, rec.ResponseRef, rec.ErrorCode
 		end := now()
@@ -146,25 +174,31 @@ func (s *Store) FinishModelRequest(ctx context.Context, sc gw.Scope, rec gw.Requ
 func (s *Store) SpentMicros(ctx context.Context, tenantID string, since time.Time) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var total int64
-	for _, r := range s.modelReqs {
-		if r.TenantID != tenantID || r.CreatedAt.Before(since) {
-			continue
-		}
-		for _, a := range r.Attempts {
-			total += a.CostMicros
-		}
+	summary, err := s.costLocked(ctx, tenantID, "", since)
+	return summary.CostMicros, err
+}
+
+func (s *Store) visitRequests(ctx context.Context, tenantID, runID string, since time.Time, visit func(modelReqRec)) error {
+	query := `SELECT data FROM objects WHERE kind='modelreq' AND json_extract(data,'$.tenant_id')=?`
+	args := []any{tenantID}
+	if runID != "" {
+		query += " AND parent=?"
+		args = append(args, runID)
 	}
-	return total, nil
+	if !since.IsZero() {
+		query += " AND rtrim(json_extract(data,'$.created_at'),'Z')>=?"
+		args = append(args, since.UTC().Format(sqliteTimestamp))
+	}
+	return visitObjects(ctx, s.db, query, func(r modelReqRec) bool { visit(r); return true }, args...)
 }
 
 func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) ([]contracts.ModelRequestView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []contracts.ModelRequestView
-	for _, r := range s.modelReqs {
-		if r.TenantID != tenantID || r.RunID != runID {
-			continue
+	err := s.visitRequests(ctx, tenantID, runID, time.Time{}, func(r modelReqRec) {
+		if r.RunID != runID {
+			return
 		}
 		v := contracts.ModelRequestView{ID: r.ID, StepID: r.StepID, ModelAlias: r.ModelAlias, Status: r.Status,
 			ManifestRef: r.ManifestRef, RequestHash: r.RequestHash, CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt}
@@ -183,17 +217,17 @@ func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) (
 			v.Attempts = append(v.Attempts, av)
 		}
 		out = append(out, v)
+	})
+	if err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
 }
 
-func (s *Store) costLocked(tenantID, runID string, since time.Time) contracts.CostSummary {
+func (s *Store) costLocked(ctx context.Context, tenantID, runID string, since time.Time) (contracts.CostSummary, error) {
 	out := contracts.CostSummary{ByModel: map[string]int64{}}
-	for _, r := range s.modelReqs {
-		if r.TenantID != tenantID || (runID != "" && r.RunID != runID) || r.CreatedAt.Before(since) {
-			continue
-		}
+	err := s.visitRequests(ctx, tenantID, runID, since, func(r modelReqRec) {
 		out.Requests++
 		for _, a := range r.Attempts {
 			out.Attempts++
@@ -203,21 +237,24 @@ func (s *Store) costLocked(tenantID, runID string, since time.Time) contracts.Co
 			out.CostMicros += a.CostMicros
 			out.ByModel[a.Model] += a.CostMicros
 		}
+	})
+	if err != nil {
+		return contracts.CostSummary{}, err
 	}
 	out.CostUSD = float64(out.CostMicros) / 1e6
-	return out
+	return out, nil
 }
 
 func (s *Store) RunCost(ctx context.Context, tenantID, runID string) (contracts.CostSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.costLocked(tenantID, runID, time.Time{}), nil
+	return s.costLocked(ctx, tenantID, runID, time.Time{})
 }
 
 func (s *Store) TenantCost(ctx context.Context, tenantID string, since time.Time) (contracts.CostSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.costLocked(tenantID, "", since), nil
+	return s.costLocked(ctx, tenantID, "", since)
 }
 
 var _ gw.Ledger = (*Store)(nil)

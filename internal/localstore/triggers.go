@@ -96,20 +96,16 @@ func (s *Store) PurgeTriggerClaims(ctx context.Context, before time.Time, limit 
 }
 
 // CountActions counts planned action intents of a tool since the given time.
-func (s *Store) CountActions(_ context.Context, tenantID, tool, target string, since time.Time) (int, error) {
+func (s *Store) CountActions(ctx context.Context, tenantID, tool, target string, since time.Time) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
-	for stepID, intentID := range s.intentStep {
-		in, ok := s.intents[intentID]
-		if !ok || in.ToolName != tool || (target != "" && in.Target != target) {
-			continue
+	err := visitObjects(ctx, s.db, `SELECT st.data FROM objects i JOIN objects st ON st.id=i.id AND st.kind='step' WHERE i.kind='intentstep'`, func(st domain.Step) bool {
+		in, ok := s.intents[s.intentStep[st.ID]]
+		if ok && st.TenantID == tenantID && !st.CreatedAt.Before(since) && in.ToolName == tool && (target == "" || in.Target == target) {
+			n++
 		}
-		st, ok := s.steps[stepID]
-		if !ok || st.TenantID != tenantID || st.CreatedAt.Before(since) {
-			continue
-		}
-		n++
-	}
-	return n, nil
+		return true
+	})
+	return n, err
 }

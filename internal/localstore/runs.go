@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"go-sre-harness/internal/domain"
@@ -39,7 +37,11 @@ func (s *Store) createRunLocked(ctx context.Context, req domain.CreateRunRequest
 		req.InitiatorType = "user"
 	}
 	if req.IdempotencyKey != "" {
-		if id, ok := s.runByKey[req.TenantID+"/"+req.IdempotencyKey]; ok {
+		id, err := s.runKeyLocked(ctx, req.TenantID, req.IdempotencyKey)
+		if err != nil {
+			return domain.Run{}, false, err
+		}
+		if id != "" {
 			if !domain.SameWorkRunOwner(s.runs[id].WorkOwner, req.WorkOwner) {
 				return domain.Run{}, false, &domain.RejectedError{Reason: "work_run_owner_mismatch"}
 			}
@@ -142,6 +144,9 @@ func (s *Store) insertStepLocked(r *domain.Run, p domain.PlannedStep) (string, e
 func (s *Store) GetRun(ctx context.Context, tenantID, runID string) (domain.Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return domain.Run{}, err
+	}
 	r, ok := s.runs[runID]
 	if !ok || r.TenantID != tenantID {
 		return domain.Run{}, domain.ErrNotFound
@@ -152,44 +157,25 @@ func (s *Store) GetRun(ctx context.Context, tenantID, runID string) (domain.Run,
 func (s *Store) ListRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int) ([]domain.Run, error) {
 	return s.listRuns(ctx, tenantID, status, limit, nil)
 }
-func (s *Store) compareRuns(a, b string) int {
-	if n := s.runs[a].CreatedAt.Compare(s.runs[b].CreatedAt); n != 0 {
-		return n
-	}
-	return strings.Compare(a, b)
-}
-func (s *Store) rebuildRunOrder() {
-	s.runOrder = make([]string, 0, len(s.runs))
-	for id := range s.runs {
-		s.runOrder = append(s.runOrder, id)
-	}
-	slices.SortFunc(s.runOrder, s.compareRuns)
-}
 func (s *Store) listRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID *string) ([]domain.Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(s.runOrder) != len(s.runs) {
-		s.rebuildRunOrder()
-	}
 	var out []domain.Run
-	for i := len(s.runOrder) - 1; i >= 0; i-- {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		r := s.runs[s.runOrder[i]]
-		if r.TenantID != tenantID || status != "" && r.Status != status {
-			continue
+	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='run' AND json_extract(data,'$.tenant_id')=? ORDER BY `+runOrder, func(r domain.Run) bool {
+		if status != "" && r.Status != status {
+			return true
 		}
 		if userID != nil && !domain.SharedInitiator(r.InitiatorType) && (r.InitiatorID == nil || *r.InitiatorID != *userID) {
-			continue
+			return true
 		}
-		out = append(out, copyWorkRun(r))
-		if len(out) == limit {
-			break
-		}
+		out = append(out, r)
+		return len(out) != limit
+	}, tenantID)
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -197,6 +183,9 @@ func (s *Store) listRuns(ctx context.Context, tenantID string, status domain.Run
 func (s *Store) ListSteps(ctx context.Context, tenantID, runID string) ([]domain.Step, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return nil, domain.ErrNotFound
 	}
@@ -206,6 +195,9 @@ func (s *Store) ListSteps(ctx context.Context, tenantID, runID string) ([]domain
 func (s *Store) ListEvents(ctx context.Context, tenantID, runID string, afterSeq int64, limit int) ([]domain.Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return nil, domain.ErrNotFound
 	}
@@ -218,6 +210,9 @@ func (s *Store) ListEvents(ctx context.Context, tenantID, runID string, afterSeq
 func (s *Store) ListApprovals(ctx context.Context, tenantID, runID string) ([]domain.ApprovalRequest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return nil, domain.ErrNotFound
 	}
@@ -234,6 +229,9 @@ func (s *Store) ListApprovals(ctx context.Context, tenantID, runID string) ([]do
 func (s *Store) RunTrace(ctx context.Context, tenantID, runID string) (map[string][]domain.Thought, map[string][]domain.CapabilityRef, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, nil, err
+	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return nil, nil, domain.ErrNotFound
 	}
@@ -309,6 +307,9 @@ func (s *Store) commandLocked(ctx context.Context, tenantID, runID, commandID st
 func (s *Store) ApplyCommand(ctx context.Context, tenantID, runID string, req domain.CommandRequest) (domain.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return domain.Command{}, err
+	}
 	if r, ok := s.runs[runID]; !ok || r.TenantID != tenantID {
 		return domain.Command{}, domain.ErrNotFound
 	}
@@ -657,11 +658,6 @@ func (s *Store) indexRun(id string, notify bool) {
 	if !ok {
 		return
 	}
-	if len(s.runOrder) < len(s.runs) {
-		if pos, found := slices.BinarySearchFunc(s.runOrder, id, s.compareRuns); !found {
-			s.runOrder = slices.Insert(s.runOrder, pos, id)
-		}
-	}
 	if r.Status == domain.RunRunning {
 		s.running[id] = struct{}{}
 	} else {
@@ -703,16 +699,17 @@ func (s *Store) RunnableRuns() []string {
 func (s *Store) FailRun(ctx context.Context, tenantID, runID, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return err
+	}
 	return s.withStateTxLocked(ctx, func() error {
 		r, ok := s.runs[runID]
 		if !ok || r.TenantID != tenantID {
 			return domain.ErrNotFound
 		}
-		r.Status = domain.RunFailed
-		r.FailureReason = &reason
-		r.Version++
-		s.saveRun(r)
-		s.appendEvent(r.TenantID, r.ID, "", "", "run.failed", "system", "", map[string]string{"reason": reason})
+		if !r.Status.Terminal() {
+			s.failRunLocked(&r, reason)
+		}
 		return nil
 	})
 }

@@ -1,6 +1,7 @@
 package localstore
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -10,7 +11,7 @@ import (
 
 // applyFlowLocked persists the coordinator state and creates child runs. It
 // mirrors the PostgreSQL flow commit but uses the local run map.
-func (s *Store) applyFlowLocked(parent *domain.Run, lease domain.Lease, fc *domain.FlowCommit) error {
+func (s *Store) applyFlowLocked(ctx context.Context, parent *domain.Run, lease domain.Lease, fc *domain.FlowCommit) error {
 	if fc == nil {
 		return nil
 	}
@@ -51,7 +52,11 @@ func (s *Store) applyFlowLocked(parent *domain.Run, lease domain.Lease, fc *doma
 		if idem == "" {
 			idem = fmt.Sprintf("flow:%s:%s:%d", key, child.NodeID, attempt)
 		}
-		if _, exists := s.runByKey[parent.TenantID+"/"+idem]; exists {
+		id, err := s.runKeyLocked(ctx, parent.TenantID, idem)
+		if err != nil {
+			return err
+		}
+		if id != "" {
 			continue
 		}
 		cr := domain.Run{ID: newID(), TenantID: parent.TenantID, ProfileID: child.ProfileID,
@@ -66,6 +71,7 @@ func (s *Store) applyFlowLocked(parent *domain.Run, lease domain.Lease, fc *doma
 		}
 		s.saveRun(cr)
 		storeEntry(s.buf, s.runByKey, parent.TenantID+"/"+idem, cr.ID)
+		s.put("runkey", parent.TenantID+"/"+idem, parent.TenantID, 0, map[string]string{"run_id": cr.ID})
 		s.appendEvent(cr.TenantID, cr.ID, "", "", "run.created", "system", "", map[string]any{
 			"parent_run_id": parent.ID, "flow_node_id": child.NodeID, "flow_depth": cr.FlowDepth})
 		for _, p := range steps {

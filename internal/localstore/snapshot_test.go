@@ -30,10 +30,10 @@ type stateSnapshot struct {
 	effects    map[string]effectRec
 	outbox     map[string]domain.OutboxMessage
 
-	extensions  map[string]extensions.Record
-	toolOff     map[string]map[string]bool
-	outputRevs  map[string][]contracts.OutputRevision
-	modelReqs   map[string]modelReqRec
+	extensions map[string]extensions.Record
+	toolOff    map[string]map[string]bool
+	outputRevs map[string][]contracts.OutputRevision
+
 	checkpoints map[string]checkpointRec
 	memories    map[string]memoryRec
 	memHits     map[string][]memoryHitRec
@@ -75,7 +75,7 @@ func (s *Store) snapshotStateLocked() *stateSnapshot {
 		grants: cloneMap(s.grants), kv: cloneMap(s.kv), effects: cloneMap(s.effects), outbox: cloneMap(s.outbox),
 
 		extensions: cloneMap(s.extensions), toolOff: cloneNestedMap(s.toolOff),
-		outputRevs: cloneSliceMap(s.outputRevs), modelReqs: cloneMap(s.modelReqs),
+		outputRevs:  cloneSliceMap(s.outputRevs),
 		checkpoints: cloneMap(s.checkpoints), memories: cloneMap(s.memories), memHits: cloneSliceMap(s.memHits),
 		compactions: cloneMap(s.compactions), snapshots: cloneMap(s.snapshots),
 	}

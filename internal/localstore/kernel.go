@@ -18,6 +18,9 @@ import (
 func (s *Store) ClaimStep(ctx context.Context, runID, workerID string, ttl time.Duration) (domain.Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return domain.Lease{}, err
+	}
 	var lease domain.Lease
 	var claimErr error
 	err := s.withStateTxLocked(ctx, func() error {
@@ -91,6 +94,13 @@ func (s *Store) claimStepLocked(ctx context.Context, runID, workerID string, ttl
 	}
 	workOwned, workID, err := domain.ResolveRunWorkContext(r, func(id string) (domain.Run, error) {
 		parent, ok := s.runs[id]
+		if !ok {
+			var err error
+			parent, ok, err = readObject[domain.Run](ctx, s.db, "run", id)
+			if err != nil {
+				return domain.Run{}, err
+			}
+		}
 		if !ok || parent.TenantID != r.TenantID {
 			return domain.Run{}, domain.ErrNotFound
 		}
@@ -460,7 +470,7 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 		return nil
 	}
 	if res.Flow != nil {
-		if err := s.applyFlowLocked(&r, lease, res.Flow); err != nil {
+		if err := s.applyFlowLocked(ctx, &r, lease, res.Flow); err != nil {
 			return err
 		}
 	}
@@ -671,6 +681,9 @@ func (s *Store) recordEffectResultLocked(ctx context.Context, lease domain.Lease
 func (s *Store) AttemptStatus(ctx context.Context, lease domain.Lease) (domain.AttemptStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, lease.RunID); err != nil {
+		return "", err
+	}
 	if r, ok := s.runs[lease.RunID]; !ok || r.TenantID != lease.TenantID {
 		return "", domain.ErrNotFound
 	}
@@ -695,30 +708,42 @@ func (s *Store) AttemptStatus(ctx context.Context, lease domain.Lease) (domain.A
 func (s *Store) History(ctx context.Context, tenantID, runID string, beforeSeq int64) ([]domain.Step, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.historyLocked(tenantID, runID, beforeSeq, map[string]bool{})
+	return s.historyLocked(ctx, tenantID, runID, beforeSeq, map[string]bool{})
 }
 
-func (s *Store) historyLocked(tenantID, runID string, beforeSeq int64, seen map[string]bool) ([]domain.Step, error) {
+func (s *Store) historyLocked(ctx context.Context, tenantID, runID string, beforeSeq int64, seen map[string]bool) ([]domain.Step, error) {
 	if seen[runID] {
 		return nil, nil
 	}
 	seen[runID] = true
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	r, ok := s.runs[runID]
 	if !ok || (tenantID != "" && r.TenantID != tenantID) {
 		return nil, domain.ErrNotFound
 	}
+	currentSteps := sortedSteps(s.steps, runID)
 	var prefix []domain.Step
 	if r.ForkedFrom != nil {
-		if cp, ok := s.checkpoints[*r.ForkedFrom]; ok {
+		cp, ok := s.checkpoints[*r.ForkedFrom]
+		if !ok {
 			var err error
-			prefix, err = s.historyLocked(tenantID, cp.RunID, cp.LastCommittedStepSeq+1, seen)
+			cp, ok, err = readObject[checkpointRec](ctx, s.db, "checkpoint", *r.ForkedFrom)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if ok {
+			var err error
+			prefix, err = s.historyLocked(ctx, tenantID, cp.RunID, cp.LastCommittedStepSeq+1, seen)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
 	var own []domain.Step
-	for _, st := range sortedSteps(s.steps, runID) {
+	for _, st := range currentSteps {
 		if beforeSeq == 0 || st.Seq < beforeSeq {
 			own = append(own, st)
 		}
@@ -769,6 +794,9 @@ func (s *Store) KVDataAt(ctx context.Context, key domain.KVKey, version int64) (
 func (s *Store) RunConversation(ctx context.Context, tenantID, runID string) ([]domain.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
 	r, ok := s.runs[runID]
 	if !ok || r.TenantID != tenantID || r.BranchID == nil {
 		return nil, nil
@@ -793,8 +821,11 @@ func (s *Store) RunConversation(ctx context.Context, tenantID, runID string) ([]
 func (s *Store) LoadFlow(ctx context.Context, tenantID, runID string) (domain.FlowSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return domain.FlowSnapshot{}, err
+	}
 	v, ok := s.flows[runID]
-	if !ok {
+	if !ok || s.runs[runID].TenantID != tenantID {
 		return domain.FlowSnapshot{}, domain.ErrNotFound
 	}
 	return v, nil
@@ -803,8 +834,11 @@ func (s *Store) LoadFlow(ctx context.Context, tenantID, runID string) (domain.Fl
 func (s *Store) FlowInput(ctx context.Context, tenantID, stepID string) (json.RawMessage, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureStepLocked(ctx, stepID); err != nil {
+		return nil, false, err
+	}
 	st, ok := s.steps[stepID]
-	if !ok {
+	if !ok || st.TenantID != tenantID {
 		return nil, false, domain.ErrNotFound
 	}
 	in, ok := s.flowInputs[flowInputKey(st.RunID, st.FlowNodeID)]

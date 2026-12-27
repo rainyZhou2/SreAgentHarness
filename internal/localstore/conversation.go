@@ -56,6 +56,7 @@ func (s *Store) ListSessions(ctx context.Context, tenantID string, f contracts.S
 		f.Limit = 50
 	}
 	var out []contracts.SessionSummary
+	indices := make(map[string]int)
 	for _, sess := range s.sessions {
 		if sess.TenantID != tenantID || sess.Status != f.Status || (f.CreatedBy != "" && sess.CreatedBy != f.CreatedBy) {
 			continue
@@ -63,9 +64,36 @@ func (s *Store) ListSessions(ctx context.Context, tenantID string, f contracts.S
 		if f.Query != "" && (sess.Title == nil || !strings.Contains(strings.ToLower(*sess.Title), strings.ToLower(f.Query))) {
 			continue
 		}
-		out = append(out, s.sessionSummary(sess))
+		indices[sess.ID] = len(out)
+		out = append(out, contracts.SessionSummary{Session: sess, LastActivityAt: sess.CreatedAt})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].LastActivityAt.After(out[j].LastActivityAt) })
+	err := visitObjects(ctx, s.db, `SELECT t.data FROM objects t JOIN objects sess ON sess.kind='session' AND sess.id=json_extract(t.data,'$.session_id') WHERE t.kind='turn' AND json_extract(sess.data,'$.tenant_id')=? ORDER BY t.seq,t.id`, func(t domain.Turn) bool {
+		i, ok := indices[t.SessionID]
+		if !ok {
+			return true
+		}
+		summary := &out[i]
+		summary.Turns++
+		if t.CreatedAt.After(summary.LastActivityAt) {
+			summary.LastActivityAt = t.CreatedAt
+		}
+		if t.Status == domain.TurnQueued || t.Status == domain.TurnRunning {
+			summary.ActiveTurns++
+		}
+		if t.RunID != nil {
+			summary.LatestRunID = *t.RunID
+		}
+		return true
+	}, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastActivityAt.Equal(out[j].LastActivityAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].LastActivityAt.After(out[j].LastActivityAt)
+	})
 	if len(out) > f.Limit {
 		out = out[:f.Limit]
 	}
@@ -168,11 +196,13 @@ func (s *Store) submitTurnLocked(ctx context.Context, req domain.SubmitTurnReque
 	if !ok || br.SessionID != sess.ID {
 		return domain.SubmittedTurn{}, domain.ErrNotFound
 	}
-	for _, t := range s.turns {
-		if t.BranchID == branchID && t.ClientRequestID == req.ClientRequestID {
-			return domain.SubmittedTurn{TurnID: t.ID, RunID: deref(t.RunID), BranchID: branchID, Seq: t.Seq,
-				BranchVersion: br.Version, Status: t.Status, Queued: t.Status == domain.TurnQueued}, nil
-		}
+	var prior domain.Turn
+	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='turn' AND parent=? AND json_extract(data,'$.client_request_id')=? LIMIT 1`, func(turn domain.Turn) bool { prior = turn; return false }, branchID, req.ClientRequestID)
+	if err != nil {
+		return domain.SubmittedTurn{}, err
+	}
+	if prior.ID != "" {
+		return domain.SubmittedTurn{TurnID: prior.ID, RunID: deref(prior.RunID), BranchID: branchID, Seq: prior.Seq, BranchVersion: br.Version, Status: prior.Status, Queued: prior.Status == domain.TurnQueued}, nil
 	}
 	if req.ExpectedVersion != nil && *req.ExpectedVersion != br.Version {
 		return domain.SubmittedTurn{}, domain.ErrVersionConflict
@@ -310,19 +340,25 @@ func (s *Store) ListTurns(ctx context.Context, tenantID, sessionID, branchID str
 		return nil, domain.ErrNotFound
 	}
 	var out []domain.Turn
-	for _, t := range s.turns {
-		if t.SessionID == sessionID && (branchID == "" || t.BranchID == branchID) {
+	err := visitObjects(ctx, s.db, `SELECT data FROM objects WHERE kind='turn' AND json_extract(data,'$.session_id')=? ORDER BY seq,id`, func(t domain.Turn) bool {
+		if branchID == "" || t.BranchID == branchID {
 			out = append(out, t)
 		}
+		return true
+	}, sessionID)
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
 	return out, nil
 }
 
 func (s *Store) GetTurn(ctx context.Context, tenantID, turnID string) (domain.Turn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, ok := s.turns[turnID]
+	t, ok, err := readObject[domain.Turn](ctx, s.db, "turn", turnID)
+	if err != nil {
+		return domain.Turn{}, err
+	}
 	if !ok || s.sessions[t.SessionID].TenantID != tenantID {
 		return domain.Turn{}, domain.ErrNotFound
 	}

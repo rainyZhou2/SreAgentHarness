@@ -22,9 +22,9 @@ func TestDeleteOldReasoningScores(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rec := s.reasoningScores[scoreKey("t", "old")]
-	rec.Score.ScoredAt = time.Now().Add(-100 * 24 * time.Hour)
-	s.reasoningScores[scoreKey("t", "old")] = rec
+	if _, err := s.db.Exec(`UPDATE objects SET data=json_set(data,'$.score.scored_at',?) WHERE kind='reasoningscore' AND id=?`, time.Now().UTC().Add(-100*24*time.Hour).Format(time.RFC3339Nano), scoreKey("t", "old")); err != nil {
+		t.Fatal(err)
+	}
 	n, err := s.DeleteOldReasoningScores(ctx, time.Now().Add(-90*24*time.Hour), 100)
 	if err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)

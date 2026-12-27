@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"time"
+
+	"go-sre-harness/internal/localdb"
 )
 
 // SchemaVersion is the local database layout this build understands.
@@ -16,13 +18,13 @@ import (
 // no migration. When one does, bump SchemaVersion and append a function to
 // schemaMigrations: it upgrades from version index+1 to index+2. An upgrade
 // first takes a consistent SQLite snapshot; old binaries reject the new version.
-const SchemaVersion = 4
+const SchemaVersion = 5
 
 // currentSchema is SchemaVersion; a variable so tests can simulate a later build.
 var currentSchema = SchemaVersion
 
 // schemaMigrations[i] upgrades version i+1 to i+2 inside the version transaction.
-var schemaMigrations = []func(context.Context, *sql.Tx, string) error{migrateLocalEvents, migrateMemoryGovernance, migrateSearch}
+var schemaMigrations = []func(context.Context, *sql.Tx, string) error{migrateLocalEvents, migrateMemoryGovernance, migrateSearch, migrateHistory}
 
 // ErrNewerSchema marks a database written by a newer harness.
 var ErrNewerSchema = errors.New("local database was written by a newer harness")
@@ -35,7 +37,7 @@ type Upgrade struct {
 
 // InspectSQLite checks a kernel database without creating tables or running migrations.
 func InspectSQLite(ctx context.Context, path string) (int, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(3000)")
+	db, err := sql.Open("sqlite", localdb.URI(path)+"?mode=ro&_pragma=busy_timeout(3000)")
 	if err != nil {
 		return 0, err
 	}
