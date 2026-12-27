@@ -5,6 +5,7 @@ import { hasStoredLanguagePreference, useI18n } from "../i18n/I18nProvider";
 import { isLocale } from "../i18n/messages";
 import { ConnectScreen } from "../features/connect/ConnectScreen";
 import { useBootQuery } from "../features/connect/useBoot";
+import { LockScreen } from "../features/lock/LockScreen";
 import { ConnectedApp } from "./ConnectedApp";
 import "./App.css";
 
@@ -54,6 +55,8 @@ export function App() {
   if (!boot.data) {
     return <BootLoading />;
   }
+
+  if (boot.data.locked) return <LockScreen />;
 
   if (!boot.data.connected) {
     return (

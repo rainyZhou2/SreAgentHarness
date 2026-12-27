@@ -161,7 +161,7 @@ export function ConnectScreen({
           </section>
         ) : (
           <form className="connect-panel" onSubmit={submitRemote} aria-label={t("connection.remote")}>
-            <p className="connect-hint">{t(remoteOnly ? "connection.changeHint" : "connection.remoteHint")}</p>
+            <p className="connect-hint">{t(!remoteOnly ? "connection.remoteHint" : settings?.mode === "remote" ? "connection.editHint" : "connection.changeHint")}</p>
             <label className="field">
               <span className="field-label">{t("connection.serverUrl")}</span>
               <input

@@ -7,11 +7,15 @@ import { qk } from "../../lib/queryKeys";
 export interface BootData {
   settings: Settings;
   connected: boolean;
+  locked?: boolean;
   whoami: Whoami | null;
 }
 
 async function loadBoot(): Promise<BootData> {
   const settings = await bridge.getSettings();
+  if (settings.oidc && await bridge.locked()) {
+    return { settings, connected: false, locked: true, whoami: null };
+  }
   if (await bridge.connected()) {
     return { settings, connected: true, whoami: await bridge.whoami().catch(() => null) };
   }

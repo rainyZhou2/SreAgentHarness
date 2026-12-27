@@ -117,6 +117,7 @@
   max-width: 100%;
 }
 
+.settings-content[data-section="about"] > [data-panel="about"],
 .settings-content[data-section="account"] > [data-panel="account"],
 .settings-content[data-section="general"] > [data-panel="general"],
 .settings-content[data-section="models"] > [data-panel="models"],
@@ -470,4 +471,28 @@
   .settings-kv__row {
     grid-template-columns: 96px minmax(0, 1fr);
   }
+}
+
+.desktop-options {
+  display: grid;
+  gap: 12px;
+  border: 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.desktop-options label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-events {
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.settings-content [data-panel="about"] {
+  overflow-wrap: anywhere;
 }

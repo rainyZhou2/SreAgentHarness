@@ -315,3 +315,9 @@ ol {
     backdrop-filter: none;
   }
 }
+
+:root[data-opaque="true"] :is(.session-sidebar, .conversation-header, .composer__box, .dialog, .context-drawer, .slash-menu) {
+  background: var(--color-surface-raised);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}

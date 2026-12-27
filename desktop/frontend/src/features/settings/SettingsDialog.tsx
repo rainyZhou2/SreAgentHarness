@@ -1,4 +1,4 @@
-import { useIsMutating } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { bridge } from "../../bridge/bridge";
@@ -7,18 +7,23 @@ import { Dialog } from "../../components/ui/Dialog";
 import { ErrorMessage } from "../../components/ui/ErrorState";
 import { Icon, type IconName } from "../../components/ui/Icon";
 import { StatusBadge } from "../../components/ui/StatusBadge";
-import { applyTheme, readThemePreference, type ThemePreference } from "../../hooks/useTheme";
+import { useDesktopPreferences } from "../../hooks/useDesktopPreferences";
+import { qk } from "../../lib/queryKeys";
+import type { BootData } from "../connect/useBoot";
+import { useTheme, type ThemePreference } from "../../hooks/useTheme";
 import { useI18n } from "../../i18n/I18nProvider";
 import type { LocalePreference, MessageKey } from "../../i18n/messages";
 import { useUiStore } from "../../state/uiStore";
 import { ConnectScreen, remoteConnectionKey } from "../connect/ConnectScreen";
 import { useConnection } from "../connect/ConnectionContext";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
+import { NotificationSettings } from "./NotificationSettings";
 import { AccountPermissions } from "./AccountPermissions";
 import { GovernancePanel } from "./GovernanceDialog";
 import { ModelSettings } from "./ModelSettings";
 import "./SettingsDialog.css";
 
-type SettingsSection = "account" | "general" | "models" | "network" | "governance";
+type SettingsSection = "account" | "general" | "models" | "network" | "governance" | "about";
 
 const languageOptions: Array<{ value: LocalePreference; label: MessageKey }> = [
   { value: "system", label: "settings.languageSystem" },
@@ -36,9 +41,11 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
   const { t, preference, setPreference } = useI18n();
   const closeSettings = useUiStore((state) => state.closeSettings);
   const { settings, whoami, mode, offline } = useConnection();
-  const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
+  const { preference: theme } = useTheme();
+  const preferences = useDesktopPreferences();
+  const client = useQueryClient();
   const [section, setSection] = useState<SettingsSection>(initialSection);
-  const [switchOpen, setSwitchOpen] = useState(false);
+  const [accountDialog, setAccountDialog] = useState<"connect" | "logout" | null>(null);
   const connecting = useIsMutating({ mutationKey: remoteConnectionKey }) > 0;
   const [leaving, setLeaving] = useState(false);
   const [leaveError, setLeaveError] = useState<DesktopError | null>(null);
@@ -59,6 +66,7 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
   const [caPath, setCaPath] = useState(settings.network?.ca_cert_path ?? "");
   const [networkError, setNetworkError] = useState<DesktopError | null>(null);
   const [networkNotice, setNetworkNotice] = useState<string | null>(null);
+  const [savingNetwork, setSavingNetwork] = useState(false);
   const [testing, setTesting] = useState(false);
   const [diagnostics, setDiagnostics] = useState<Record<string, unknown> | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -73,16 +81,19 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
   const endpointOrPath =
     mode === "remote" ? settings.server_url || "" : settings.local_data_dir || "";
 
-  function changeLanguage(next: LocalePreference) {
-    setPreference(next);
-    if (next === "en" || next === "zh") {
-      void bridge.setLanguage(next).catch(() => undefined);
+  const [languageError, setLanguageError] = useState<DesktopError | null>(null);
+  const [savingLanguage, setSavingLanguage] = useState(false);
+  async function changeLanguage(next: LocalePreference) {
+    setLanguageError(null);
+    setSavingLanguage(true);
+    try {
+      await bridge.setLanguage(next === "system" ? "" : next);
+      setPreference(next);
+    } catch (error) {
+      setLanguageError(toDesktopError(error));
+    } finally {
+      setSavingLanguage(false);
     }
-  }
-
-  function changeTheme(next: ThemePreference) {
-    setTheme(next);
-    applyTheme(next);
   }
 
   async function copyEndpointOrPath() {
@@ -102,13 +113,18 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
     setNetworkError(null);
     setNetworkNotice(null);
     try {
-      await bridge.setNetwork({
-        proxy_url: proxyURL.trim(),
-        ca_cert_path: caPath.trim(),
+      setSavingNetwork(true);
+      const network = { proxy_url: proxyURL.trim(), ca_cert_path: caPath.trim() };
+      await bridge.setNetwork(network);
+      client.setQueryData<BootData>(qk.boot(), (boot) => boot && {
+        ...boot, settings: { ...boot.settings, network },
       });
+      setDiagnostics(null);
       setNetworkNotice(t("settings.networkSaved"));
     } catch (cause) {
       setNetworkError(toDesktopError(cause));
+    } finally {
+      setSavingNetwork(false);
     }
   }
 
@@ -131,6 +147,7 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
     { key: "general", icon: "sliders", label: t("settings.general") },
     { key: "models", icon: "cpu", label: t("models.title") },
     { key: "network", icon: "globe", label: t("settings.network") },
+    { key: "about", icon: "pulse", label: t("settings.about") },
     ...(admin
       ? [{ key: "governance" as const, icon: "shield" as const, label: t("governance.title") }]
       : []),
@@ -180,9 +197,14 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
                   {whoami?.subject ? ` · ${whoami.subject}` : ""}
                 </span>
               </div>
-              <button type="button" className="btn btn-sm" onClick={() => setSwitchOpen(true)}>
-                {t(mode === "local" ? "connection.switchToRemote" : "connection.signOut")}
+              <button type="button" className="btn btn-sm" onClick={() => setAccountDialog("connect")}>
+                {t(mode === "local" ? "connection.switchToRemote" : "connection.edit")}
               </button>
+              {mode === "remote" && (
+                <button type="button" className="btn btn-sm" onClick={() => setAccountDialog("logout")}>
+                  {t("connection.signOut")}
+                </button>
+              )}
             </div>
 
             <section className="settings-card" aria-labelledby="settings-connection-heading">
@@ -265,6 +287,7 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
             </section>
           </div>
 
+          {section === "about" && <div data-panel="about"><DiagnosticsPanel /></div>}
           <div data-panel="general" className="settings-panel">
             <header className="settings-section-head">
               <h3>{t("settings.general")}</h3>
@@ -294,7 +317,8 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
                         name="settings-language"
                         value={option.value}
                         checked={preference === option.value}
-                        onChange={() => changeLanguage(option.value)}
+                        disabled={savingLanguage}
+                        onChange={() => void changeLanguage(option.value)}
                       />
                       <span className="settings-option__label">{t(option.label)}</span>
                       <span className="settings-option__check" aria-hidden="true">
@@ -305,6 +329,7 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
                 </div>
               </section>
 
+              {languageError && <ErrorMessage error={languageError} />}
               <section className="settings-card" aria-labelledby="settings-appearance-heading">
                 <header className="settings-card__head">
                   <span className="settings-card__icon" aria-hidden="true">
@@ -327,7 +352,8 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
                         name="settings-theme"
                         value={option.value}
                         checked={theme === option.value}
-                        onChange={() => changeTheme(option.value)}
+                        disabled={preferences.isPending}
+                        onChange={() => preferences.mutate({ theme: option.value === "system" ? "" : option.value })}
                       />
                       <span className="settings-option__label">{t(option.label)}</span>
                       <span className="settings-option__check" aria-hidden="true">
@@ -337,6 +363,8 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
                   ))}
                 </div>
               </section>
+              {preferences.error && <ErrorMessage error={toDesktopError(preferences.error)} />}
+              <NotificationSettings />
             </div>
           </div>
 
@@ -406,13 +434,14 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
                   type="button"
                   className="btn btn-sm"
                   onClick={() => void testNetwork()}
-                  disabled={testing}
+                  disabled={testing || savingNetwork}
                 >
                   {testing ? t("common.loading") : t("settings.testNetwork")}
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
+                  disabled={testing || savingNetwork}
                   onClick={() => void saveNetwork()}
                 >
                   {t("common.save")}
@@ -439,16 +468,16 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
           </button>
         </div>
       </footer>
-      {switchOpen && (
+      {accountDialog && (
         <Dialog
-          title={t(mode === "local" ? "connection.switchToRemote" : "connection.signOut")}
+          title={t(accountDialog === "logout" ? "connection.signOut" : mode === "local" ? "connection.switchToRemote" : "connection.edit")}
           icon="globe"
-          onClose={() => setSwitchOpen(false)}
+          onClose={() => setAccountDialog(null)}
           busy={leaving || connecting}
         >
-          {mode === "local" ? (
+          {accountDialog === "connect" ? (
             <ConnectScreen
-              settings={null}
+              settings={mode === "local" ? null : settings}
               initialMode="remote"
               initialError={null}
               remoteOnly
@@ -459,7 +488,7 @@ export function SettingsDialog({ initialSection }: { initialSection: "account" |
               <p className="note">{t("connection.signOutHint")}</p>
               {leaveError && <ErrorMessage error={leaveError} />}
               <div className="dialog-actions">
-                <button type="button" className="btn" disabled={leaving} onClick={() => setSwitchOpen(false)}>
+                <button type="button" className="btn" disabled={leaving} onClick={() => setAccountDialog(null)}>
                   {t("common.cancel")}
                 </button>
                 <button type="button" className="btn btn-primary" disabled={leaving} onClick={() => void signOut()}>

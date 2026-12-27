@@ -13,44 +13,10 @@ SRE Harness 基于 [Wails v2](https://wails.io) 和系统 WebView。桌面应用
 - 模式只影响当前对话之后发出的消息。切换对话或重启应用后恢复默认，已提交的请求不受影响。在「设置 → 账号 → 查看生效权限」查看账号角色、资源范围和工具策略。旧版服务端仅显示「服务端策略」。
 - 用 ⌘K 或 Ctrl+K 回到新对话。会话顶部可切换对话和执行轨迹，点击工具步骤可查看对应的执行状态和输入输出。
 - 在左侧打开任务中心、审批收件箱、技能与工具或记忆库。当前连接和主题开关位于右上角，左下角可进入账号、语言、模型、网络和治理设置。可用操作取决于服务端角色。
-- 添加 MCP 服务、编辑 HTTP 工具或技能、查看插件清单、画廊及关系图仍使用经典界面。退出应用后，可以直接用下方命令启动同一个 macOS 应用包。下次普通启动会恢复新版。
-
-```bash
-DESKTOP_UI=legacy "build/bin/SRE Harness.app/Contents/MacOS/sre-harness-desktop"
-```
-
-<details>
-<summary>经典界面功能说明</summary>
-
-- **对话列表**（侧边栏）：按最近使用排序，Agent 工作中的对话会显示圆点。**New chat** 用第一条消息新建对话，也可以点建议开头。搜索框按标题筛选对话，**Archived** 切换到已归档的对话。每个对话的 ⋯ 菜单（对话标题栏里也有）可以**重命名**、**归档**/取消归档、**导出为 Markdown**（逐轮导出问题、工具调用和结论）以及**删除**。点击标题栏中的对话标题也可以直接重命名。
-- **回复**：你发出的每条消息是一个轮次，Agent 用一个 Run 来回答。每条回复包含：
-  - **工作过程**：进行中时展开，完成后折叠成 "Worked for 9s · 2 tool calls"，内容有：
-    - 记忆检索；
-    - 推理摘要，思考时流式显示模型输出；
-    - 工具调用（名称、参数、状态），点开可以看输出；
-  - **结论**（简单 Markdown）和带状态与置信度的**假设**；
-  - Run 编号、模型调用次数和 Token 数。
-- **对话内审批**：工具需要审批时，卡片上显示风险等级、目标、过期时间和 action hash，可以**批准**或**拒绝**（拒绝时可填原因）。
-- **审批收件箱**：侧边栏的 **Approvals** 汇总租户内所有对话中待处理的审批，并显示数量角标。可以在收件箱里直接批准或拒绝，也可以跳转到对应对话。客户端每隔几秒检查一次，每出现一条新审批就发送一条 macOS 系统通知，点击通知会打开收件箱。首次使用时 macOS 会请求通知权限。
-- **输入框**：Enter 发送，Shift+Enter 换行；输入法确认候选词时按的 Enter 不会发送。Agent 工作时：
-  - 新消息会排队，依次执行；
-  - ■ 停止当前回复；
-  - 回复下方可以**暂停**和**恢复**。
-
-  输入 `/` 会弹出选择器，列出技能和工具：选技能会插入 `/<技能名>`，在本对话中启用一个 manual 技能；选工具会插入 `use <工具名> {…}`，参数按工具的 Schema 预先填好骨架。↑/↓ 切换，Enter 或 Tab 选中，Esc 关闭。
-- **Customize**：租户的运行时扩展，分五个标签页。
-  - **Model**：配置租户使用的模型，可选 Anthropic（选择模型和 effort）或 OpenAI 兼容端点（填写 Base URL 和模型名）。保存前可以点 **Test** 发一条简短请求测试连通性。页面顶部显示新 Run 实际使用的模型。配置模型后，由 Agent 自行选择要调用的工具。
-  - **MCP servers**：填写 URL 和请求头后点 *Connect & list tools*，勾选允许 Agent 调用的工具，并为每个工具设置风险等级（R0–R3）和可选的目标参数。
-  - **HTTP tools**：配置端点、方法、风险等级和输入 Schema。
-  - **Skills**：Markdown 格式的操作手册，注入系统提示词。有两种模式：*always* 对每个 Run 生效；*manual* 只在提到 `/<名称>` 的对话中生效。
-  - **Tools**：列出 Run 可用的全部工具，包括来源、风险等级以及默认 Profile 是否允许。
-
-  查看需要 viewer 角色，修改需要 admin。请求头的值和 API Key 只写不读，留空即保留已保存的值。在对话里输入 `use <工具名> {json}` 可以让 Agent 调用指定工具。
-- **插件**：服务端插件清单（需要 admin 角色）。
-
-所有权限都由服务端校验。命令带上 Run 当前的 `expected_version`，界面过期时会得到 `409`，不会基于旧状态执行操作。
-
-</details>
+- 通过「技能与工具」添加 MCP 服务器、探测工具、配置 HTTP 工具及搜索服务，或从技能库安装手册。管理员可写入扩展，编辑时留空已有密钥以保留原值。团队管理员还可以查看插件清单。
+- 在关系图中检索能力、服务、记忆和运行。管理员可维护声明的关系。在记忆库中管理个人偏好、审核机器验证过的记忆并处理清理建议。
+- 在任务详情中查看执行历史、假设、验收结果和复盘。涉及审批及未知动作结果的操作受服务端权限约束。
+- 在通用设置中调整系统通知、审批刷新间隔和透明度。在「关于与诊断」检查健康状态或导出诊断信息。
 
 ## 构建与运行
 
@@ -59,7 +25,7 @@ DESKTOP_UI=legacy "build/bin/SRE Harness.app/Contents/MacOS/sre-harness-desktop"
 - Linux：`libgtk-3-dev`、`libwebkit2gtk-4.1-dev`。
 - Windows：WebView2。
 
-构建脚本使用锁文件安装前端依赖并启用 `nextui`。只构建经典界面可用 `DESKTOP_UI=legacy ./build.sh`，无需 Node.js。两种构建都无需 Wails CLI。
+构建脚本使用锁文件安装前端依赖并生成工作台，不需要 Wails CLI。
 
 ```bash
 # 本地模式构建：打包 SQLite harness core。
@@ -107,13 +73,11 @@ SRE_DESKTOP_PREVIEW=127.0.0.1:34115 "build/bin/SRE Harness.app/Contents/MacOS/sr
 | `inbox.go` | 对话搜索、重命名、归档、删除和 Markdown 导出；审批收件箱和系统通知 |
 | `harness/` | 无 UI 依赖的 `/api` 客户端：认证头、幂等键、错误解析、带续传的 SSE |
 | `preview.go` | 浏览器预览桥（`/__call/<Method>`、`/__events`） |
-| `frontend/src/` → `frontend/dist-next/` | 默认工作台，React + TypeScript，由 Vite 构建 |
-| `frontend/dist/` | 经典界面，也用于不带 `nextui` 标签的 Go 构建 |
+| `frontend/src/` → `frontend/bundle/` | 默认工作台，React + TypeScript，由 Vite 构建 |
 
 ## 测试
 
 ```bash
 (cd frontend && npm ci && npm test && npm run build)
 go test ./...
-go test -tags nextui ./...
 ```

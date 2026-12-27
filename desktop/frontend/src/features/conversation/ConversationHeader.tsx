@@ -1,6 +1,8 @@
 import { Icon } from "../../components/ui/Icon";
 import { useSessionsQuery } from "../../hooks/useSessionsQuery";
-import { applyTheme, useTheme } from "../../hooks/useTheme";
+import { toDesktopError } from "../../bridge/errors";
+import { useDesktopPreferences } from "../../hooks/useDesktopPreferences";
+import { useTheme } from "../../hooks/useTheme";
 import { useI18n } from "../../i18n/I18nProvider";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
@@ -10,6 +12,8 @@ export function ConversationHeader() {
   const { t } = useI18n();
   const { scope, mode, offline } = useConnection();
   const { resolved } = useTheme();
+  const preferences = useDesktopPreferences();
+  const showNotice = useUiStore((state) => state.showNotice);
   const dark = resolved === "dark";
   const currentSessionId = useUiStore((state) => state.currentSessionId);
   const workspaceView = useUiStore((state) => state.workspaceView);
@@ -66,7 +70,10 @@ export function ConversationHeader() {
           type="button"
           aria-label={switchLabel}
           title={switchLabel}
-          onClick={() => applyTheme(dark ? "light" : "dark")}
+          disabled={preferences.isPending}
+          onClick={() => preferences.mutate({ theme: dark ? "light" : "dark" }, {
+            onError: (error) => showNotice(toDesktopError(error).message),
+          })}
         >
           <Icon name={dark ? "sun" : "moon"} size={17} />
         </button>

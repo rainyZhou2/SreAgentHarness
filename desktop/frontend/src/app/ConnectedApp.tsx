@@ -10,6 +10,7 @@ import {
 import type { BootData } from "../features/connect/useBoot";
 import { useConnectionHealth } from "../hooks/useConnectionHealth";
 import { useIdleLock } from "../hooks/useIdleLock";
+import { restoreAppearance } from "../hooks/useTheme";
 import { useRunEvents } from "../hooks/useRunEvents";
 import { useStreamStore } from "../state/streamStore";
 import { LockScreen } from "../features/lock/LockScreen";
@@ -34,17 +35,17 @@ export function ConnectedApp({
   );
   const health = useConnectionHealth(scope, true);
   useRunEvents(scope);
+  useEffect(() => restoreAppearance(boot.settings), [boot.settings]);
   const [locked, setLocked] = useState(false);
 
   const lock = useCallback(() => {
-    void bridge.unwatchRun().catch(() => undefined);
     void bridge
       .lock()
       .then(() => setLocked(true))
       .catch(() => undefined);
   }, []);
 
-  useIdleLock(boot.settings.oidc !== undefined, 15 * 60 * 1000, lock);
+  useIdleLock(!locked && !!boot.settings.oidc, 15 * 60 * 1000, lock);
 
   const previousScope = useRef<string | null>(null);
   useEffect(() => {

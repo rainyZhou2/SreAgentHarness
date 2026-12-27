@@ -1,3 +1,4 @@
+import type { Settings } from "../bridge/types";
 import { useEffect, useSyncExternalStore } from "react";
 
 export type ThemePreference = "system" | "light" | "dark";
@@ -68,6 +69,12 @@ export function useTheme() {
   const resolved: ResolvedTheme = preference === "system" ? systemTheme : preference;
 
   useEffect(() => {
+    if (preference === "system") window.runtime?.WindowSetSystemDefaultTheme?.();
+    else if (resolved === "dark") window.runtime?.WindowSetDarkTheme?.();
+    else window.runtime?.WindowSetLightTheme?.();
+  }, [preference, resolved]);
+
+  useEffect(() => {
     document.documentElement.dataset.theme = resolved;
     document.documentElement.style.colorScheme = resolved;
   }, [resolved]);
@@ -77,11 +84,7 @@ export function useTheme() {
 
 export function applyTheme(preference: ThemePreference): void {
   try {
-    if (preference === "system") {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(STORAGE_KEY, preference);
-    }
+    window.localStorage.setItem(STORAGE_KEY, preference);
   } catch {
     // Storage is best effort.
   }
@@ -89,4 +92,14 @@ export function applyTheme(preference: ThemePreference): void {
   const resolved = preference === "system" ? getSystemTheme() : preference;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.style.colorScheme = resolved;
+}
+
+export function restoreAppearance(settings: Settings) {
+  document.documentElement.dataset.opaque = String(!!settings.no_glass);
+  if (settings.theme !== "light" && settings.theme !== "dark") return;
+  try {
+    if (!window.localStorage.getItem(STORAGE_KEY)) applyTheme(settings.theme);
+  } catch {
+    applyTheme(settings.theme);
+  }
 }

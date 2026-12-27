@@ -1,8 +1,7 @@
 # Desktop release
 
 The desktop artifacts are built by `build.sh` and `package.sh`. Use Node.js 22 and
-npm 10+ for the workspace build. Verify the default workspace and launch the
-same executable with `DESKTOP_UI=legacy` to check classic access. Unsigned builds
+npm 10+ for the workspace build. Verify the embedded workspace in the packaged application. Unsigned builds
 remain usable for development, but macOS Gatekeeper and Windows SmartScreen
 will warn on first launch.
 
