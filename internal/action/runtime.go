@@ -16,6 +16,7 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/quota"
@@ -84,9 +85,10 @@ func (r *Registry) Descriptors() []Descriptor {
 
 // Runtime drives actions through their lifecycle.
 type Runtime struct {
-	Store    Store
-	Registry *Registry
-	Security security.Authorizer
+	Store        Store
+	Registry     *Registry
+	Security     security.Authorizer
+	SecurityTier governance.Tier
 	// Policy is the guarded policy gate (framework floor always applies).
 	Policy policy.Gate
 	World  *world.Service
@@ -283,14 +285,16 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 			d.Verdict = policy.RequireApproval
 			d.RequiredApprovals = max(d.RequiredApprovals, decision.RequiredApprovals)
 		default:
-			d.Verdict, d.Reason = policy.Deny, "production authorization denied"
+			d.Verdict, d.Reason = policy.Deny, "action authorization denied"
 		}
-		if id.UID == "" && !rt.DryRun {
+		if rt.productionSecurity() && id.UID == "" && !rt.DryRun {
 			reasons = append(reasons, "production target has no stable provider identity")
 		}
-		d.RequiredApprovals = max(d.RequiredApprovals, 1)
-		if d.Verdict == policy.Allow {
-			d.Verdict = policy.RequireApproval
+		if rt.productionSecurity() {
+			d.RequiredApprovals = max(d.RequiredApprovals, 1)
+			if d.Verdict == policy.Allow {
+				d.Verdict = policy.RequireApproval
+			}
 		}
 	}
 	p.PolicyVersion, p.PolicyVerdict, p.PolicyReason, p.Approvals = d.PolicyVersion, string(d.Verdict), d.Reason, d.RequiredApprovals
@@ -822,7 +826,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		if !rt.allowsTarget(lockKey) {
 			return rt.reject(ctx, rec, "policy: resolved target is outside the enabled resource scope")
 		}
-		if !rt.DryRun && (!atomicDispatch || id.UID == "" || rec.TargetUID != id.UID) {
+		if !rt.DryRun && (!atomicDispatch || (rt.productionSecurity() && (id.UID == "" || rec.TargetUID != id.UID))) {
 			return rt.reject(ctx, rec, "production dispatch requires an atomic store and a pinned provider identity")
 		}
 		decision, err := rt.authorize(ctx, rec.Plan, lockKey, rt.now())
@@ -830,12 +834,15 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 			return rec, err
 		}
 		if decision.Effect != security.Allow && decision.Effect != security.RequireApproval {
-			return rt.reject(ctx, rec, "production authorization denied")
+			return rt.reject(ctx, rec, "action authorization denied")
 		}
-		required = max(required, decision.RequiredApprovals, 1)
+		required = max(required, decision.RequiredApprovals)
+		if rt.productionSecurity() {
+			required = max(required, 1)
+		}
 		decisionID = decision.DecisionID
 		if decisionID == "" {
-			return rt.reject(ctx, rec, "production authorization was not recorded")
+			return rt.reject(ctx, rec, "action authorization was not recorded")
 		}
 	}
 	for _, ap := range rec.ApprovalLog {

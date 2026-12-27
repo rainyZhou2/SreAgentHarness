@@ -371,6 +371,11 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 	if err != nil {
 		return err
 	}
+	if res.SideEffect && s.commitGuard != nil {
+		s.buf.check = func(ctx context.Context, tx *sql.Tx) error {
+			return s.commitGuard.CheckCommit(ctx, tx, lease, res.SecurityDecisionID, lockedApprovalReader{s, lease.StepID})
+		}
+	}
 	att := s.attempts[lease.AttemptID]
 	// Validate every KV write before touching the attempt, snapshot, or effect
 	// ledger. Simulate versions in order so duplicate keys obey the same CAS

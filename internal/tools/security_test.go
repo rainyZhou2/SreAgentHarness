@@ -20,6 +20,12 @@ type recordingAuthorizer struct {
 
 func (a *recordingAuthorizer) Authorize(_ context.Context, request security.Request) (security.PolicyDecision, error) {
 	a.request = request
+	if a.decision.Effect == security.Allow {
+		service := security.Service{Mode: security.ModeEnforce, Evaluator: enforcedEvaluator{}, Revocations: enforcedRevocations{}, FreshRevocations: enforcedRevocations{}, Recorder: enforcedRecorder{}}
+		var err error
+		a.decision, err = service.Authorize(context.Background(), request)
+		return a.decision, err
+	}
 	return a.decision, nil
 }
 
@@ -61,7 +67,7 @@ func TestGuardedToolOperationAndRecheck(t *testing.T) {
 }
 
 func TestAuthorizeConfirmedCallDoesNotInvokeTool(t *testing.T) {
-	authorizer := &recordingAuthorizer{decision: security.PolicyDecision{Effect: security.Allow, DecisionID: "decision-1"}}
+	authorizer := &recordingAuthorizer{decision: security.PolicyDecision{Effect: security.Allow}}
 	stub := &toolStub{desc: Descriptor{Name: "svc.restart", Version: "1", Risk: domain.RiskR1, TargetArg: "service"}}
 	tool := WithSecurity(stub, authorizer, "production")
 	ctx := security.WithDecisionSlot(WithCallInfo(context.Background(), CallInfo{TenantID: "t", RunID: "r", AttemptID: "a", ActionID: "action-1"}))
@@ -69,7 +75,7 @@ func TestAuthorizeConfirmedCallDoesNotInvokeTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ok || binding.DecisionID != "decision-1" || authorizer.rechecks != 1 || stub.calls != 0 {
+	if !ok || binding.DecisionID == "" || binding.DecisionID != authorizer.decision.DecisionID || authorizer.rechecks != 1 || stub.calls != 0 {
 		t.Fatalf("binding=%+v supported=%v rechecks=%d calls=%d", binding, ok, authorizer.rechecks, stub.calls)
 	}
 }

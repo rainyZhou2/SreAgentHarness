@@ -28,6 +28,7 @@ type Options struct {
 	ActiveRunLimit int
 }
 type Store struct {
+	commitGuard CommitGuard
 	activeLimit int
 	active      int
 	recent      []string

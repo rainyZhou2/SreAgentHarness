@@ -43,7 +43,7 @@ import (
 	"go-sre-harness/internal/runsearch"
 	"go-sre-harness/internal/sandbox"
 	"go-sre-harness/internal/scheduler"
-	"go-sre-harness/internal/security"
+	securitywire "go-sre-harness/internal/security/wire"
 	"go-sre-harness/internal/securityapi"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/pg"
@@ -284,7 +284,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			err = errors.Join(err, h.Close(cctx))
 		}
 	}()
-	securityRuntime, err := buildSecurity(pool, control, cfgFile.Security, securityModeValue, metrics.Reg)
+	securityRuntime, err := securitywire.New(control, cpsql.NewSecurityRecorder(control), pg.SecurityApprovalVerifier{Pool: pool}, cfgFile.Security, securityModeValue, metrics.Reg)
 	if err != nil {
 		return nil, err
 	}
@@ -297,9 +297,8 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	cfg.LockTimeout = db.lock
 	cfg.StatementTimeout = db.statement
 	cfg.TxRetries = db.retries
-	if securityModeValue == security.ModeEnforce {
-		cfg.CommitGuard = pg.NewSecurityCommitGuard(securityRuntime.Service)
-	}
+	securityRuntime.Service.Environment = string(workengine.FlagsFromEnv(e).Tier)
+	cfg.CommitGuard = pg.NewSecurityCommitGuard(securityRuntime.Service)
 	store := pg.New(pool, cfg)
 	metrics.Reg.Collect("harness_runs", "Non-terminal runs by status.", func(ctx context.Context, emit func(string, map[string]string, float64)) {
 		if m, err := store.RunsByStatus(ctx); err == nil {
@@ -317,7 +316,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	h.MemoryAuthority = control
 	h.Security = securityRuntime.Service
 	h.HTTPAddr = e.str("HARNESS_HTTP_ADDR", "127.0.0.1:8080")
-	listener := securityRuntime.listener()
+	listener := securityListener(pool, securityRuntime)
 	listener.Log = log.With("component", "security_revocations")
 	a = &App{Mode: mode, Host: h, Store: store, Config: cfgFile, env: e, log: log, metrics: metrics, securityListener: listener}
 	a.readyCheck = pool.Ping
@@ -337,9 +336,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	if h.Artifacts, err = plugin.BuildOne(ctx, plugin.ArtifactStore, h, specs["artifact_store"]); err != nil {
 		return nil, err
 	}
-	if securityModeValue != security.ModeLegacy {
-		h.Artifacts = artifact.WithSecurity(h.Artifacts, h.Security)
-	}
+	h.Artifacts = artifact.WithSecurity(h.Artifacts, h.Security)
 	// network policy for everything that dials tenant-controlled URLs
 	allowNets, err := extensions.ParseNetworks(e.str("HARNESS_EXTENSIONS_ALLOW_NETWORKS", ""))
 	if err != nil {
@@ -348,9 +345,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	h.Network = extensions.NetPolicy{Allow: allowNets}
 	// tools
 	h.Tools = tools.NewRegistry()
-	if securityModeValue != security.ModeLegacy {
-		h.Tools.SetSecurity(h.Security, e.str("HARNESS_ENVIRONMENT", e("HARNESS_DEPLOYMENT_TIER")))
-	}
+	h.Tools.SetSecurity(h.Security, securityRuntime.Service.Environment)
 	sources, err := plugin.BuildAll(ctx, plugin.Tools, h, specs["tools"])
 	if err != nil {
 		return nil, err
@@ -390,9 +385,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		return nil, err
 	}
 	if sbx != nil {
-		if securityModeValue != security.ModeLegacy {
-			sbx = sandbox.WithSecurity(sbx, h.Security, e.str("HARNESS_ENVIRONMENT", e("HARNESS_DEPLOYMENT_TIER")))
-		}
+		sbx = sandbox.WithSecurity(sbx, h.Security, securityRuntime.Service.Environment)
 		if _, dup := h.Tools.Lookup(sandboxexec.Name); dup {
 			return nil, fmt.Errorf("tool %q is reserved for the harness", sandboxexec.Name)
 		}
@@ -432,7 +425,9 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		return nil, err
 	}
 	h.Policy = policyGuard(h.Policy)
-	securityRuntime.setPolicyGate(h.Policy)
+	if err = securityRuntime.SetPolicyGate(h.Policy); err != nil {
+		return nil, err
+	}
 	// streaming and broker
 	if h.Deltas, err = plugin.BuildOne(ctx, plugin.StreamBus, h, specs["stream_bus"]); err != nil {
 		return nil, err
@@ -467,10 +462,8 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	// Calls that belong to no run (playbook induction) use the same routes
 	// with an in-memory ledger: they cannot be lease-fenced.
 	h.OfflineGateway = gw.New(route, gw.NewMemLedger(), h.Artifacts, gw.Admission{}, log, providers...)
-	if securityModeValue != security.ModeLegacy {
-		h.Gateway.SetSecurity(h.Security)
-		h.OfflineGateway.SetSecurity(h.Security)
-	}
+	h.Gateway.SetSecurity(h.Security)
+	h.OfflineGateway.SetSecurity(h.Security)
 	if scorer != nil {
 		h.Gateway.SetScorer(scorer)
 	}
@@ -502,12 +495,8 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			}
 			return a.work.MemoryEnv(ctx, tenantID, runID)
 		}
-		var search memsearch.Searcher = r
-		if securityModeValue != security.ModeLegacy {
-			secured := memory.WithSecurityRetriever(r, h.Security)
-			retriever = secured
-			search = secured
-		}
+		search := memory.WithSecurityRetriever(r, h.Security)
+		retriever = search
 		if _, dup := h.Tools.Lookup(memsearch.Name); dup {
 			return nil, fmt.Errorf("tool %q is reserved for the harness", memsearch.Name)
 		}
@@ -572,9 +561,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	h.Eval = &eval.Service{Store: store, Artifacts: h.Artifacts, ReplayArtifacts: artifact.NewMemory(), Registry: h.Tools, Grader: grader, Log: log,
 		Factory: func(spec profile.Spec) (cognitive.Strategy, error) {
 			g := gw.New(route, gw.NewMemLedger(), h.Artifacts, gw.Admission{}, log, providers...)
-			if securityModeValue != security.ModeLegacy {
-				g.SetSecurity(h.Security)
-			}
+			g.SetSecurity(h.Security)
 			rt := plugin.StrategyRuntime{Gateway: g, Artifacts: h.Artifacts, Settings: h.Settings}
 			return sel.build(rt, spec)
 		}}
@@ -807,13 +794,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			return nil, err
 		}
 	}
-	if securityRuntime.Service.Evaluator == nil {
-		return nil, errors.New("security policy evaluator is not configured")
-	}
-	if err := validateSecurity(securityModeValue, security.Dependencies{
-		Recorder: securityRuntime.Service.Recorder, FreshRevocations: securityRuntime.Service.FreshRevocations,
-		ApprovalVerifier: securityRuntime.Service.Approvals, ToolsDecorated: h.Tools.SecurityEnabled(), CommitGuard: cfg.CommitGuard != nil,
-	}); err != nil {
+	if err := securityRuntime.Service.Validate(h.Tools.SecurityEnabled(), cfg.CommitGuard != nil); err != nil {
 		return nil, err
 	}
 	log.Info("plugins active", "mode", mode, "security_mode", securityModeValue, "plugins", h.Active(), "tools", len(h.Tools.Descriptors()))
@@ -952,11 +933,7 @@ func (a *App) buildWork(ctx context.Context, control *cpsql.Store, srv *api.Serv
 		return err
 	}
 	deployment := deploymentOf(a.Config, a.env, srv.Audit != nil)
-	var actionSecurity security.Authorizer
-	if deployment.SecurityEnforced {
-		actionSecurity = a.Host.Security
-	}
-	eng, err := workengine.New(workengine.Options{Store: control, SharedActivation: teamActivation(a.Store, control), Server: srv, Policy: a.Host.Policy, ActionSecurity: actionSecurity,
+	eng, err := workengine.New(workengine.Options{Store: control, SharedActivation: teamActivation(a.Store, control), Server: srv, Policy: a.Host.Policy, ActionSecurity: a.Host.Security,
 		Extensions: exts, Config: a.Config.Work, Flags: flags, Metrics: a.metrics.Reg, Log: a.log,
 		Owner: workengine.Owner(a.Mode), Embedder: a.Host.Embedder, WorkBroker: workBroker,
 		Deployment: deployment, Capabilities: capabilityNames(a.Config),

@@ -42,6 +42,8 @@ import (
 	"go-sre-harness/internal/reasoning/improve"
 	"go-sre-harness/internal/runsearch"
 	"go-sre-harness/internal/sandbox"
+	"go-sre-harness/internal/security"
+	"go-sre-harness/internal/securityapi"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/tools/artifactq"
 	"go-sre-harness/internal/tools/memsearch"
@@ -100,6 +102,13 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		defer release()
 	}
+	mode, err := security.ParseMode(os.Getenv("HARNESS_SECURITY_MODE"))
+	if err != nil {
+		return err
+	}
+	if err := checkLocalLayout(cfg.DataDir); err != nil {
+		return err
+	}
 	if cfg.TokenFile == "" {
 		// Standalone use (harness local): keep a token in the data directory.
 		tf, _, err := EnsureToken(cfg.DataDir)
@@ -126,26 +135,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if up := store.Upgraded(); up != nil {
 		cfg.Log.Warn("local database upgraded", "from", up.From, "to", up.To, "backup", up.Backup)
 	}
-	if err := seedProfiles(ctx, store); err != nil {
-		return err
-	}
-
-	arts := &artifact.FS{Root: filepath.Join(cfg.DataDir, "artifacts"), MaxBytes: local.ArtifactMaxBytes, MinFreeBytes: local.MinFreeBytes}
-	route, providers, closeModels, err := configuredRoutes(ctx, cfg.Log)
-	if err != nil {
-		return err
-	}
-	defer closeModels()
-	modelGW := gateway.New(route, store, arts, gateway.Admission{}, cfg.Log, providers...)
-	reg := tools.NewRegistry()
-	registerLocalTools(reg, os.Getenv, cfg.Log)
-	reg.Register(artifactq.New(arts))
-	reg.Register(verify.ReviewTool{})
-	reg.Register(kernel.BatchTool{})
-	reg.Register(kernel.LoadToolsTool{Registry: reg})
-	if len(local.ToolOverlays) > 0 {
-		reg.SetOverlays(local.ToolOverlays)
-	}
 	var pol policy.Gate = policy.Default()
 	if local.Policy != nil {
 		engine, err := policy.NewRuleEngine(*local.Policy, store)
@@ -158,6 +147,39 @@ func Run(ctx context.Context, cfg Config) error {
 	rules := &profile.RulesFor{Loader: store}
 	metrics := obs.NewMetrics()
 
+	control, err := openLocalControl(ctx, store, local, mode, pol, metrics)
+	if err != nil {
+		return fmt.Errorf("open local control plane: %w", err)
+	}
+	service := control.security.Service
+	environment := string(workengine.FlagsFromEnv(os.Getenv).Tier)
+	service.Environment = environment
+	if err := seedProfiles(ctx, store); err != nil {
+		return err
+	}
+
+	objects := &artifact.FS{Root: filepath.Join(cfg.DataDir, "artifacts"), MaxBytes: local.ArtifactMaxBytes, MinFreeBytes: local.MinFreeBytes}
+	arts := artifact.WithSecurity(objects, service)
+	route, modelProviders, closeModels, err := configuredRoutes(ctx, cfg.Log)
+	if err != nil {
+		return err
+	}
+	defer closeModels()
+	modelGW := gateway.New(route, store, arts, gateway.Admission{}, cfg.Log, modelProviders...)
+	modelGW.SetSecurity(service)
+	reg := tools.NewRegistry()
+	reg.SetSecurity(service, environment)
+	if err := service.Validate(reg.SecurityEnabled(), store.CommitGuardEnabled()); err != nil {
+		return err
+	}
+	registerLocalTools(reg, os.Getenv, cfg.Log)
+	reg.Register(artifactq.New(arts))
+	reg.Register(verify.ReviewTool{})
+	reg.Register(kernel.BatchTool{})
+	reg.Register(kernel.LoadToolsTool{Registry: reg})
+	if len(local.ToolOverlays) > 0 {
+		reg.SetOverlays(local.ToolOverlays)
+	}
 	networks := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}
 	if raw := os.Getenv("HARNESS_EXTENSIONS_ALLOW_NETWORKS"); raw != "" {
 		extra, err := extensions.ParseNetworks(raw)
@@ -191,7 +213,7 @@ func Run(ctx context.Context, cfg Config) error {
 		embedder = he
 	}
 	graphSvc := &graph.Service{Store: store, Tools: reg, Extensions: extRT, Log: cfg.Log.With("component", "graph")}
-	retriever := &memory.Retriever{Store: store, Embedder: embedder, Artifacts: arts, TopK: 5}
+	retriever := memory.WithSecurityRetriever(&memory.Retriever{Store: store, Embedder: embedder, Artifacts: arts, TopK: 5}, service)
 	reg.Register(memsearch.Tool{Retriever: retriever})
 	runHistory := &runsearch.Searcher{Runs: store, Artifacts: arts}
 	reg.Register(runsearchtool.Tool{Search: runHistory, Runs: store})
@@ -207,10 +229,11 @@ func Run(ctx context.Context, cfg Config) error {
 		if err != nil {
 			cfg.Log.Warn("sandbox disabled", "err", err)
 		} else {
-			reg.Register(sandboxexec.Tool{Backend: sbx})
+			reg.Register(sandboxexec.Tool{Backend: sandbox.WithSecurity(sbx, service, environment)})
 		}
 	}
-	offlineGW := gateway.New(route, gateway.NewMemLedger(), arts, gateway.Admission{}, cfg.Log, providers...)
+	offlineGW := gateway.New(route, gateway.NewMemLedger(), arts, gateway.Admission{}, cfg.Log, modelProviders...)
+	offlineGW.SetSecurity(service)
 	evalSvc := &eval.Service{Store: store, Artifacts: arts, Registry: reg, Log: cfg.Log.With("component", "eval"),
 		// Offline replay uses its own ledger: evaluation calls belong to no
 		// run and must not be charged to the tenant. The candidate's
@@ -285,7 +308,9 @@ func Run(ctx context.Context, cfg Config) error {
 			return ep.ID, ep.ModelID, err
 		}})
 	curator := &curate.Curator{Memories: curatewire.Memories(store), History: runHistory, Store: store}
-	memoryAPI := &api.MemoryAPI{Store: store, Writer: memory.Writer{Embedder: embedder, Artifacts: arts}, Server: server, Curator: curator}
+	server.Extend(&securityapi.API{Revocations: control.security.Revocations})
+	securedMemory := api.WithMemorySecurity(store, service)
+	memoryAPI := &api.MemoryAPI{Store: securedMemory, Writer: memory.Writer{Embedder: embedder, Artifacts: arts}, Server: server, Curator: curator}
 	server.Extend(memoryAPI)
 	server.Extend(&api.EvalAPI{Service: evalSvc, Store: store, Server: server})
 	// Reasoning quality, pattern library and on-demand improvement. The
@@ -293,7 +318,7 @@ func Run(ctx context.Context, cfg Config) error {
 	server.Extend(&api.ReasoningAPI{Store: store, Evolution: evalSvc, Server: server,
 		Defaults: improve.Config{ProfileID: "sre-diagnosis"}})
 	memWriter := memory.Writer{Embedder: embedder, Artifacts: arts}
-	consolidator := &memory.Consolidator{Store: store, Artifacts: arts, Writer: memWriter,
+	consolidator := &memory.Consolidator{Store: memory.WithSecurityConsolidationStore(store, service), Artifacts: arts, Writer: memWriter,
 		SideEffecting: func(name string) bool {
 			t, ok := reg.Lookup(name)
 			return !ok || t.Descriptor().Risk.HasSideEffects()
@@ -313,16 +338,16 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := graphSvc.Sync(ctx, tenant); err != nil {
 		cfg.Log.Warn("initial graph sync", "err", err)
 	}
-	work, err := buildLocalWork(ctx, cfg, local, server, pol, metrics, embedder)
+	work, err := buildLocalWork(ctx, cfg, local, server, pol, metrics, embedder, control)
 	if err != nil {
 		return err
 	}
 	if work != nil {
-		memoryAPI.Governance = &memory.GovernanceService{Store: store, Authority: work.store}
-		work.engine.MirrorTriggers(triggers, work.flags)
+		memoryAPI.Governance = &memory.GovernanceService{Store: securedMemory, Authority: work.store}
+		work.engine.MirrorTriggers(triggers, workengine.FlagsFromEnv(os.Getenv))
 		work.engine.AttachContext(envGatherer)
 		retriever.Env = work.engine.MemoryEnv
-		defer work.close()
+
 	}
 	ln, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
@@ -349,7 +374,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	})
 	workers.Go(func() { runLoop(ctx, store, pool, cfg.Log) })
-	workers.Go(func() { maintainStorage(ctx, store, arts, local, cfg.Log) })
+	workers.Go(func() { maintainStorage(ctx, store, objects, local, cfg.Log) })
 	workers.Go(func() { reconcileLoop(ctx, store, graphSvc, cfg.Log) })
 	workers.Go(func() { curateLoop(ctx, curator, curateInterval(os.Getenv), cfg.Log.With("component", "curator")) })
 	start(consolidator.Run)

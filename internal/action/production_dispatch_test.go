@@ -134,3 +134,39 @@ func TestDispatchUsesCurrentApprovalQuorum(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalDispatchUsesAuditedAuthorization(t *testing.T) {
+	forEachStore(t, func(t *testing.T, e *env) {
+		for _, mode := range []security.Mode{security.ModeEnforce, security.ModeShadow} {
+			for _, revoke := range []bool{false, true} {
+				executor := &plainExec{name: "deployment.restart", kinds: []string{"deployment"}, risk: domain.RiskR1}
+				rt := e.runtime(executor)
+				rt.SecurityTier = "local"
+				rt.Identity = action.WorldIdentity{World: e.world}
+				reader := revocation.RequestReader{Reader: e.store}
+				rt.Security = &security.Service{Mode: mode, Now: e.clock.now, Evaluator: policy.UnifiedEvaluator{Gate: rt.Policy},
+					Revocations: reader, FreshRevocations: reader, Recorder: cpsql.NewSecurityRecorder(e.store)}
+				e.store.RequireActionAuthorization = true
+				e.store.ActionSecurityTier = rt.SecurityTier
+				ref := target + "-" + string(mode)
+				id := e.work(ref)
+				record := e.plain(rt, id, executor.name, ref)
+				if revoke {
+					_, err := e.store.RevokeSecurity(e.ctx, revocation.Event{TenantID: e.tn, Scope: "work", ScopeID: id, ActorID: "admin", Reason: "revoked", IdempotencyKey: id})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				result, err := rt.Execute(e.ctx, e.tn, record.ID)
+				if revoke {
+					if !errors.Is(err, action.ErrPrecondition) || executor.count() != 0 || result.State != action.StateRejected {
+						t.Fatalf("%s revoked: state=%s calls=%d err=%v", mode, result.State, executor.count(), err)
+					}
+				} else if err != nil || executor.count() != 1 || result.SecurityDecisionID == "" {
+					t.Fatalf("%s approved: state=%s calls=%d err=%v", mode, result.State, executor.count(), err)
+				}
+				e.clock.add(time.Minute)
+			}
+		}
+	})
+}

@@ -2,7 +2,6 @@ package pg
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
@@ -36,40 +35,8 @@ func (g *SecurityCommitGuard) CheckCommit(ctx context.Context, tx pgx.Tx, lease 
 	if err != nil {
 		return &security.Error{Code: security.PolicyUnavailable, Message: "security decision audit is unavailable", Err: err}
 	}
-	var request security.Request
-	var decision security.PolicyDecision
-	if err := json.Unmarshal(requestJSON, &request); err != nil {
-		return &security.Error{Code: security.PolicyUnavailable, Message: "security decision request is invalid", Err: err}
-	}
-	if err := json.Unmarshal(decisionJSON, &decision); err != nil {
-		return &security.Error{Code: security.PolicyUnavailable, Message: "security decision is invalid", Err: err}
-	}
-	if err := validateSecurityCommitBinding(lease, request); err != nil {
-		return err
-	}
-	if decision.Mode != string(security.ModeEnforce) {
-		return &security.Error{Code: security.InvalidRequest, Message: "security decision was not issued in enforce mode"}
-	}
-	service := *g.Service
-	service.Approvals = transactionApprovalVerifier{tx: tx, lease: lease}
-	if err := service.RecheckUsing(ctx, request, decision, transactionRevocationReader{tx: tx}); err != nil {
-		return err
-	}
-	return nil
-}
-
-func validateSecurityCommitBinding(lease domain.Lease, request security.Request) error {
-	subject := lease.Subject
-	if subject == "" {
-		subject = "run:" + lease.RunID
-	}
-	validOperation := request.Operation == security.ToolExecute || request.Operation == security.MCPInvoke
-	if lease.Intent == nil || !validOperation || request.TenantID != lease.TenantID || request.RunID != lease.RunID ||
-		request.WorkID != lease.WorkID || request.Subject != subject || request.ActionID != lease.Intent.ID ||
-		request.InputHash != lease.Intent.InputHash {
-		return &security.Error{Code: security.InvalidRequest, Message: "security decision is not bound to the leased action"}
-	}
-	return nil
+	return g.Service.RecheckCommit(ctx, lease, decisionID, requestJSON, decisionJSON,
+		approvalReader{db: tx, step: lease.StepID, actionHash: lease.Intent.ActionHash}, transactionRevocationReader{tx: tx})
 }
 
 type transactionRevocationReader struct {
@@ -77,10 +44,19 @@ type transactionRevocationReader struct {
 }
 
 func (r transactionRevocationReader) Stamps(ctx context.Context, request security.Request) ([]security.RevocationStamp, error) {
+	// Lock absent scopes too so a concurrent first revocation cannot pass
+	// between this check and commit. Use the same order as action dispatch.
+	if _, err := r.tx.Exec(ctx, `INSERT INTO security_revocation_scope (tenant_id,scope_type,scope_id,version,updated_at)
+    SELECT $1, kind, id, 0, now()
+    FROM (VALUES ('tenant',$1::text),('subject',$2::text),('work',$3::text),('run',$4::text)) AS scopes(kind,id)
+    WHERE id<>'' ORDER BY kind,id ON CONFLICT (tenant_id,scope_type,scope_id) DO NOTHING`,
+		request.TenantID, request.Subject, request.WorkID, request.RunID); err != nil {
+		return nil, err
+	}
 	rows, err := r.tx.Query(ctx, `SELECT scope_type,scope_id,version FROM security_revocation_scope
 		WHERE tenant_id=$1 AND ((scope_type='tenant' AND scope_id=$1) OR (scope_type='subject' AND scope_id=$2)
 		OR (scope_type='work' AND scope_id=$3) OR (scope_type='run' AND scope_id=$4))
-		ORDER BY CASE scope_type WHEN 'tenant' THEN 0 WHEN 'subject' THEN 1 WHEN 'work' THEN 2 ELSE 3 END,scope_id`,
+		ORDER BY scope_type,scope_id FOR SHARE`,
 		request.TenantID, request.Subject, request.WorkID, request.RunID)
 	if err != nil {
 		return nil, err
@@ -97,43 +73,38 @@ func (r transactionRevocationReader) Stamps(ctx context.Context, request securit
 	return stamps, rows.Err()
 }
 
-type transactionApprovalVerifier struct {
-	tx    pgx.Tx
-	lease domain.Lease
-}
-
-func (v transactionApprovalVerifier) VerifyApproval(ctx context.Context, request security.Request, _ int) error {
-	var approved bool
-	err := v.tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM approval_requests a
-		JOIN approval_grants g ON g.approval_request_id=a.id
-		LEFT JOIN step_attempts consumed ON consumed.id=g.consumed_by_attempt_id
-		WHERE a.action_intent_id=$1 AND a.status='CONSUMED' AND g.action_hash=$2 AND g.used_count>=1
-		AND g.expires_at>now() AND (g.consumed_by_attempt_id=$3 OR consumed.step_id=$4)
-	)`, request.ActionID, v.lease.Intent.ActionHash, v.lease.AttemptID, v.lease.StepID).Scan(&approved)
-	if err != nil {
-		return &security.Error{Code: security.PolicyUnavailable, Message: "approval grant is unavailable", Err: err}
-	}
-	if !approved {
-		return &security.Error{Code: security.ApprovalRequired, Message: "a valid consumed approval grant is required"}
-	}
-	return nil
-}
-
 type SecurityApprovalVerifier struct {
 	Pool *pgxpool.Pool
 }
 
-func (v SecurityApprovalVerifier) VerifyApproval(ctx context.Context, request security.Request, _ int) error {
+func (v SecurityApprovalVerifier) VerifyApproval(ctx context.Context, request security.Request, required int) error {
 	if v.Pool == nil {
 		return &security.Error{Code: security.PolicyUnavailable, Message: "approval grant reader is not configured"}
 	}
+	return (approvalReader{db: v.Pool}).VerifyApproval(ctx, request, required)
+}
+
+type approvalReader struct {
+	db interface {
+		QueryRow(context.Context, string, ...any) pgx.Row
+	}
+	step, actionHash string
+}
+
+func (v approvalReader) VerifyApproval(ctx context.Context, r security.Request, required int) error {
 	var approved bool
-	err := v.Pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM approval_requests a JOIN approval_grants g ON g.approval_request_id=a.id
+	err := v.db.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM approval_requests a
+		JOIN approval_grants g ON g.tenant_id=a.tenant_id AND g.approval_request_id=a.id
+		JOIN action_intents i ON i.tenant_id=a.tenant_id AND i.id=a.action_intent_id
+		JOIN step_attempts consumed ON consumed.id=g.consumed_by_attempt_id AND consumed.step_id=i.step_id
 		WHERE a.tenant_id=$1 AND a.action_intent_id=$2 AND a.status='CONSUMED'
-		AND g.action_hash=$3 AND g.used_count>=1 AND g.expires_at>now()
-	)`, request.TenantID, request.ActionID, request.InputHash).Scan(&approved)
+		AND i.run_id=$3 AND i.input_hash=$4 AND g.action_hash=i.action_hash
+		AND i.tool_name=$5 AND i.tool_version=$6 AND i.target=$7 AND i.risk_class=$8
+		AND a.required_approvals>=$9 AND g.used_count>=1 AND g.expires_at>now()
+		AND ($10='' OR i.step_id::text=$10) AND ($11='' OR i.action_hash=$11)
+	)`, r.TenantID, r.ActionID, r.RunID, r.InputHash, r.Attributes["tool_name"], r.Attributes["tool_version"], r.ResourceRef,
+		r.Risk, required, v.step, v.actionHash).Scan(&approved)
 	if err != nil {
 		return &security.Error{Code: security.PolicyUnavailable, Message: "approval grant is unavailable", Err: err}
 	}

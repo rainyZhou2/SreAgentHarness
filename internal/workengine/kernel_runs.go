@@ -9,6 +9,7 @@ import (
 	"go-sre-harness/internal/api"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/orchestration"
+	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/work"
 )
 
@@ -38,6 +39,7 @@ func (k KernelRuns) ReserveRun(ctx context.Context, req orchestration.RunRequest
 		Source: req.Source, Mode: req.Mode, DataClass: req.DataClass, ReadOnly: req.ReadOnly, AllowedTools: req.AllowedTools,
 		ToolsRestricted: req.ToolsRestricted}
 	owner := &domain.WorkRunOwner{WorkID: req.WorkID, Generation: req.Generation, StageID: req.StageID}
+	ctx = security.WithCaller(ctx, security.Caller{TenantID: req.TenantID, Subject: "work:" + req.WorkID, WorkID: req.WorkID})
 	run, _, err := k.Server.StartRun(ctx, api.StartRunRequest{TenantID: req.TenantID, ActorID: "work:" + req.WorkID,
 		InitiatorType: "work", Goal: req.Goal, Context: gc, ProfileID: req.ProfileID, ProfileVersion: req.ProfileVersion,
 		IdempotencyKey: req.IdempotencyKey, WorkOwner: owner})
@@ -103,6 +105,9 @@ func (k KernelRuns) RunState(ctx context.Context, tenantID, runID string) (orche
 		st.FailureReason = *run.FailureReason
 	}
 	if st.Terminal && run.ResultRef != nil && k.Server.Artifacts != nil {
+		if owner := run.WorkOwner; owner != nil {
+			ctx = security.WithCaller(ctx, security.Caller{TenantID: tenantID, Subject: "work:" + owner.WorkID, WorkID: owner.WorkID, RunID: runID})
+		}
 		b, err := k.Server.Artifacts.Get(ctx, tenantID, *run.ResultRef)
 		if err != nil {
 			return st, fmt.Errorf("read run result: %w", err)

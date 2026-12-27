@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/security"
@@ -50,14 +51,22 @@ func (rt *Runtime) allowsTarget(target string) bool {
 	return false
 }
 
-func securityRequest(plan Plan, target string, now time.Time) security.Request {
+func (rt *Runtime) productionSecurity() bool {
+	return rt.SecurityTier != governance.TierLocal && rt.SecurityTier != governance.TierStaging
+}
+
+func (rt *Runtime) securityRequest(plan Plan, target string, now time.Time) security.Request {
+	tier := rt.SecurityTier
+	if rt.productionSecurity() {
+		tier = governance.TierProduction
+	}
 	subject := plan.ProposedBy
 	if subject == "" {
 		subject = plan.ActorScope
 	}
 	return security.Request{
 		RequestID: plan.ID, Operation: security.ToolExecute, TenantID: plan.TenantID, Subject: subject,
-		ResourceRef: target, Environment: "production", Risk: string(plan.Risk),
+		ResourceRef: target, Environment: string(tier), Risk: string(plan.Risk),
 		InputHash: cpkit.MustHash(plan.Args), Input: plan.Args, WorkID: plan.WorkID,
 		RunID: plan.RunID, ActionID: plan.ID, OccurredAt: now,
 		Attributes: map[string]string{
@@ -69,11 +78,11 @@ func securityRequest(plan Plan, target string, now time.Time) security.Request {
 }
 
 func (rt *Runtime) authorize(ctx context.Context, plan Plan, target string, now time.Time) (security.PolicyDecision, error) {
-	decision, err := rt.Security.Authorize(ctx, securityRequest(plan, target, now))
+	decision, err := rt.Security.Authorize(ctx, rt.securityRequest(plan, target, now))
 	if err != nil {
 		return decision, err
 	}
-	if decision.Mode != string(security.ModeEnforce) {
+	if !security.Mode(decision.Mode).Valid() || (rt.productionSecurity() && decision.Mode != string(security.ModeEnforce)) {
 		return decision, fmt.Errorf("%w: production actions require enforced authorization", ErrPrecondition)
 	}
 	return decision, nil

@@ -25,14 +25,11 @@ func WithDecisionSlot(ctx context.Context) context.Context {
 
 func BindDecision(ctx context.Context, request Request, decision PolicyDecision) error {
 	slot, ok := ctx.Value(decisionSlotKey{}).(*DecisionSlot)
-	if !ok || slot == nil {
-		if Mode(decision.Mode) == ModeEnforce {
-			return &Error{Code: PolicyUnavailable, Message: "enforce decision binding slot is required"}
-		}
-		return nil
+	if !ok || slot == nil || !Mode(decision.Mode).Valid() {
+		return &Error{Code: PolicyUnavailable, Message: "security decision binding slot and valid mode are required"}
 	}
 	normalized := request
-	if Mode(decision.Mode) == ModeEnforce && !decision.DecidedAt.IsZero() {
+	if !decision.DecidedAt.IsZero() {
 		var err error
 		normalized, err = request.Normalize(decision.DecidedAt)
 		if err != nil {
@@ -41,11 +38,11 @@ func BindDecision(ctx context.Context, request Request, decision PolicyDecision)
 	}
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
-	if slot.bound || normalized.RequestID == "" || (Mode(decision.Mode) == ModeEnforce &&
-		(decision.DecisionID == "" || decision.RequestHash == "" || decision.RequestHash != hashRequest(normalized))) {
+	if slot.bound || normalized.RequestID == "" ||
+		decision.DecisionID == "" || decision.RequestHash == "" || decision.RequestHash != hashRequest(normalized) {
 		return &Error{Code: PolicyUnavailable, Message: "security decision binding is invalid or already written"}
 	}
-	slot.binding = Binding{RequestID: request.RequestID, DecisionID: decision.DecisionID, Mode: Mode(decision.Mode)}
+	slot.binding = Binding{RequestID: normalized.RequestID, DecisionID: decision.DecisionID, Mode: Mode(decision.Mode)}
 	slot.bound = true
 	return nil
 }

@@ -9,7 +9,7 @@ import (
 
 func TestSecurityModeConfig(t *testing.T) {
 	for input, want := range map[string]security.Mode{
-		"": security.ModeLegacy, "legacy": security.ModeLegacy,
+		"": security.ModeEnforce, " ENFORCE ": security.ModeEnforce,
 		"shadow": security.ModeShadow, "enforce": security.ModeEnforce,
 	} {
 		got, err := securityMode(func(string) string { return input })
@@ -17,13 +17,15 @@ func TestSecurityModeConfig(t *testing.T) {
 			t.Fatalf("%q: got %q, %v; want %q", input, got, err, want)
 		}
 	}
-	if _, err := securityMode(func(string) string { return "off" }); err == nil {
-		t.Fatal("unknown mode accepted")
+	for _, invalid := range []string{"off", "legacy", "observe"} {
+		if _, err := securityMode(func(string) string { return invalid }); err == nil {
+			t.Fatal("invalid mode accepted", invalid)
+		}
 	}
 }
 
 func TestEnforceRequiresSecurityDependencies(t *testing.T) {
-	err := validateSecurity(security.ModeEnforce, security.Dependencies{})
+	err := (&security.Service{Mode: security.ModeEnforce}).Validate(false, false)
 	if err == nil || !strings.Contains(err.Error(), "recorder") {
 		t.Fatalf("missing recorder must fail startup: %v", err)
 	}

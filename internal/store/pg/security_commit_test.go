@@ -11,12 +11,15 @@ import (
 )
 
 func TestValidateSecurityCommitBinding(t *testing.T) {
-	lease := domain.Lease{TenantID: "t", RunID: "r", WorkID: "w", Subject: "work:w", Intent: &domain.ActionIntent{ID: "a", InputHash: "sha256:input"}}
-	request := security.Request{Operation: security.ToolExecute, TenantID: "t", RunID: "r", WorkID: "w", Subject: "work:w", ActionID: "a", InputHash: "sha256:input"}
-	if err := validateSecurityCommitBinding(lease, request); err != nil {
+	lease := domain.Lease{AttemptID: "attempt", TenantID: "t", RunID: "r", WorkID: "w", Subject: "work:w", Intent: &domain.ActionIntent{ID: "a", InputHash: "sha256:input"}}
+	request := security.Request{RequestID: "attempt:a", Operation: security.ToolExecute, TenantID: "t", RunID: "r", WorkID: "w", Subject: "work:w", ActionID: "a", InputHash: "sha256:input"}
+	if err := security.ValidateCommitBinding(lease, request); err != nil {
 		t.Fatal(err)
 	}
 	for name, mutate := range map[string]func(*security.Request){
+		"attempt": func(r *security.Request) { r.RequestID = "other:a" },
+		"tool":    func(r *security.Request) { r.Attributes = map[string]string{"tool_name": "other"} },
+		"target":  func(r *security.Request) { r.ResourceRef = "other" },
 		"run":     func(r *security.Request) { r.RunID = "other" },
 		"work":    func(r *security.Request) { r.WorkID = "other" },
 		"subject": func(r *security.Request) { r.Subject = "run:r" },
@@ -29,7 +32,7 @@ func TestValidateSecurityCommitBinding(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			candidate := request
 			mutate(&candidate)
-			if err := validateSecurityCommitBinding(lease, candidate); err == nil {
+			if err := security.ValidateCommitBinding(lease, candidate); err == nil {
 				t.Fatal("mismatched decision was accepted")
 			}
 		})

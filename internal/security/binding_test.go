@@ -29,8 +29,8 @@ func TestDecisionSlotSingleWriter(t *testing.T) {
 		t.Fatal("enforce decision without slot was accepted")
 	}
 	decision.Mode = string(ModeShadow)
-	if err := BindDecision(context.Background(), request, decision); err != nil {
-		t.Fatalf("shadow compatibility: %v", err)
+	if err := BindDecision(context.Background(), request, decision); err == nil {
+		t.Fatal("shadow decision without slot was accepted")
 	}
 }
 

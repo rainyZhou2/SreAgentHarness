@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/security"
 )
 
 // StartRunRequest creates a run on behalf of an API caller or an inbound
@@ -68,6 +69,10 @@ func (s *Server) StartRun(ctx context.Context, req StartRunRequest) (domain.Run,
 	}
 	ref, hash, err := s.Artifacts.Put(ctx, req.TenantID, "goal", data)
 	if err != nil {
+		var sec *security.Error
+		if errors.As(err, &sec) {
+			return domain.Run{}, false, err
+		}
 		return domain.Run{}, false, ErrArtifactUnavailable
 	}
 	return s.Store.CreateRun(ctx, domain.CreateRunRequest{

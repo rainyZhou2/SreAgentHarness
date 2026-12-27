@@ -18,6 +18,9 @@ func WithSecurityGovernanceStore(next GovernanceStore, authorizer security.Autho
 }
 
 func (s securedGovernanceStore) GetMemory(ctx context.Context, tenantID, id string) (Memory, error) {
+	if err := AuthorizeReadRequest(ctx, s.authorizer, tenantID, "memory://"+id, id); err != nil {
+		return Memory{}, err
+	}
 	return s.next.GetMemory(ctx, tenantID, id)
 }
 
@@ -28,6 +31,7 @@ func (s securedGovernanceStore) VerifyMemory(ctx context.Context, input Verifica
 	}
 	binding := input.MemoryID + "\x00" + strconv.FormatInt(input.ExpectedVersion, 10) + "\x00" + input.InputHash + "\x00" + idempotencyKey
 	request := newMemoryRequest(caller, security.MemoryPublish, "memory://"+input.MemoryID, artifact.Hash([]byte(binding)), "R2", "internal")
+	request.Attributes = map[string]string{"memory_workflow": "verify", "memory_actor": verifier}
 	if err := authorizeMemory(ctx, s.authorizer, request); err != nil {
 		return VerificationRecord{}, Memory{}, err
 	}
@@ -41,6 +45,7 @@ func (s securedGovernanceStore) ApproveMemory(ctx context.Context, tenantID, id 
 	}
 	binding := id + "\x00" + strconv.FormatInt(expectedVersion, 10) + "\x00" + approver
 	request := newMemoryRequest(caller, security.MemoryPublish, "memory://"+id, artifact.Hash([]byte(binding)), "R2", "internal")
+	request.Attributes = map[string]string{"memory_workflow": "approve", "memory_actor": approver}
 	if err := authorizeMemory(ctx, s.authorizer, request); err != nil {
 		return Memory{}, err
 	}

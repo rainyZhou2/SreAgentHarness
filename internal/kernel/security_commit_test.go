@@ -17,15 +17,21 @@ import (
 type kernelSecurityAuthorizer struct {
 	mu      sync.Mutex
 	request security.Request
-	legacy  security.Service
 }
 
 func (a *kernelSecurityAuthorizer) Authorize(ctx context.Context, request security.Request) (security.PolicyDecision, error) {
 	a.mu.Lock()
 	a.request = request
 	a.mu.Unlock()
-	a.legacy.Mode = security.ModeLegacy
-	return a.legacy.Authorize(ctx, request)
+	service := security.Service{Mode: security.ModeEnforce, Evaluator: policy.UnifiedEvaluator{Gate: policy.Engine{Environment: "staging", AllowR1WithoutApproval: true}}, Revocations: a, FreshRevocations: a, Recorder: a}
+	return service.Authorize(ctx, request)
+}
+
+func (*kernelSecurityAuthorizer) Stamps(context.Context, security.Request) ([]security.RevocationStamp, error) {
+	return nil, nil
+}
+func (*kernelSecurityAuthorizer) RecordDecision(context.Context, security.Request, security.PolicyDecision) error {
+	return nil
 }
 
 func (a *kernelSecurityAuthorizer) Recheck(context.Context, security.Request, security.PolicyDecision) error {

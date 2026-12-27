@@ -13,6 +13,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/security"
 )
@@ -32,9 +33,22 @@ func (s *Store) ClaimDispatch(ctx context.Context, record action.Record, version
 	return out, err
 }
 
+func (s *Store) actionSecurityTier() governance.Tier {
+	switch s.ActionSecurityTier {
+	case governance.TierLocal, governance.TierStaging:
+		return s.ActionSecurityTier
+	default:
+		return governance.TierProduction
+	}
+}
+
 func (s *Store) claimActionDispatch(ctx context.Context, tx *sql.Tx, stored, dispatch action.Record, claim *action.DispatchClaim, preauthorized bool) error {
 	protected := s.RequireActionAuthorization && stored.Risk.HasSideEffects()
-	if protected && (claim == nil || claim.DecisionID == "" || stored.TargetUID == "" || stored.LockKey() != dispatch.LockKey()) {
+	production := protected && s.actionSecurityTier() == governance.TierProduction
+	if protected && (claim == nil || claim.DecisionID == "" || stored.LockKey() != dispatch.LockKey()) {
+		return fmt.Errorf("%w: dispatch requires a bound authorization and matching target", action.ErrPrecondition)
+	}
+	if production && stored.TargetUID == "" {
 		return fmt.Errorf("%w: production dispatch requires a bound authorization and stable target identity", action.ErrPrecondition)
 	}
 	if claim == nil {
@@ -61,7 +75,7 @@ func (s *Store) claimActionDispatch(ctx context.Context, tx *sql.Tx, stored, dis
 		}
 	}
 	required := max(stored.Approvals, claim.RequiredApprovals)
-	if protected {
+	if production {
 		required = max(required, 1)
 	}
 	if !claim.LockUntil.After(now) {
@@ -124,7 +138,7 @@ func (s *Store) claimActionDispatch(ctx context.Context, tx *sql.Tx, stored, dis
 	}
 	if claim.DecisionID != "" {
 		if err := s.verifyActionAuthorization(ctx, tx, stored, claim.DecisionID, required, preauthorized,
-			claim.DistinctApprover || protected, now); err != nil {
+			claim.DistinctApprover || production, now); err != nil {
 			var decisionError *security.Error
 			if errors.As(err, &decisionError) && decisionError.Code != security.PolicyUnavailable {
 				return fmt.Errorf("%w: %w", action.ErrPrecondition, err)
@@ -167,8 +181,9 @@ func (s *Store) verifyActionAuthorization(ctx context.Context, tx *sql.Tx, recor
 	if subject == "" {
 		subject = record.ActorScope
 	}
-	if decision.DecisionID != id || decision.Mode != string(security.ModeEnforce) ||
-		request.Operation != security.ToolExecute || request.Environment != "production" ||
+	tier := s.actionSecurityTier()
+	if decision.DecisionID != id || !security.Mode(decision.Mode).Valid() || (tier == governance.TierProduction && decision.Mode != string(security.ModeEnforce)) ||
+		request.Operation != security.ToolExecute || request.Environment != string(tier) ||
 		request.TenantID != record.TenantID || request.Subject != subject || request.ResourceRef != record.LockKey() ||
 		request.Risk != string(record.Risk) || request.WorkID != record.WorkID || request.RunID != record.RunID ||
 		request.ActionID != record.ID || request.InputHash != record.ArgsHash ||
@@ -182,7 +197,7 @@ func (s *Store) verifyActionAuthorization(ctx context.Context, tx *sql.Tx, recor
 		return err
 	}
 	now = s.now()
-	service := security.Service{Mode: security.ModeEnforce, Now: s.Clock,
+	service := security.Service{Mode: security.Mode(decision.Mode), Now: s.Clock,
 		Approvals: actionApprovalCheck{record, preauthorized, distinct, revoked, now}}
 	if err := service.RecheckUsing(ctx, request, decision, stamps); err != nil {
 		return err
@@ -229,7 +244,9 @@ func (s *Store) lockRevocations(ctx context.Context, tx *sql.Tx, req security.Re
 	scopes := map[scope]bool{
 		{"tenant", req.TenantID}: true,
 		{"subject", req.Subject}: true,
-		{"work", req.WorkID}:     true,
+	}
+	if req.WorkID != "" {
+		scopes[scope{"work", req.WorkID}] = true
 	}
 	if req.RunID != "" {
 		scopes[scope{"run", req.RunID}] = true

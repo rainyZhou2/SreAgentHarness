@@ -23,9 +23,13 @@ import (
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/localstore"
+	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/plugin"
+	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/security"
+	securitywire "go-sre-harness/internal/security/wire"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workapi"
@@ -58,16 +62,16 @@ func runInferenceBreach(t *testing.T, scenario string) {
 		}
 	}
 	dir := t.TempDir()
-	s, err := cpsql.OpenSQLite(filepath.Join(dir, "cp.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
 	ks, err := localstore.Open(filepath.Join(dir, "kernel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ks.Close()
+	s, err := cpsql.OpenSharedSQLite(t.Context(), ks.SQLite())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
 	dryRun := false
 	fk := &fakeKube{gpus: 1, pendingRollout: true, gen: 7, image: "checkout:v2", anno: map[string]string{revisionAnno: "2", replicaOwner: "sre-harness"}}
 	ksrv := serve(t, fk.handler)
@@ -101,8 +105,16 @@ func runInferenceBreach(t *testing.T, scenario string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	runtime, err := securitywire.New(s, cpsql.NewSecurityRecorder(s), ks, securitywire.Config{}, security.ModeEnforce, obs.NewMetrics().Reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.SetPolicyGate(policy.Default()); err != nil {
+		t.Fatal(err)
+	}
 	options := workengine.Options{
-		Store: s, Server: &api.Server{Store: ks}, Extensions: []plugin.WorkExtension{set}, Owner: "worker-a",
+		Policy: policy.Default(), ActionSecurity: runtime.Service,
+		Store: s, SharedActivation: ks.AuthorizedActivation(s.CheckSharedActivation), Server: &api.Server{Store: ks}, Extensions: []plugin.WorkExtension{set}, Owner: "worker-a",
 		Flags: workengine.Flags{Engine: true, Actions: true, RequireKnownTarget: true, RequireDistinctApprover: true,
 			ActionAllowlist: []string{"serving.scale_prefill"}, ActionScope: []string{svc.Prefill.Ref}},
 	}

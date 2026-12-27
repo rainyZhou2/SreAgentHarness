@@ -24,6 +24,7 @@ import (
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/profile"
+	"go-sre-harness/internal/security"
 	contracts "go-sre-harness/internal/store"
 	"go-sre-harness/internal/stream"
 	"go-sre-harness/internal/tools"
@@ -249,7 +250,14 @@ func writeErr(w http.ResponseWriter, code int, kind, msg string) {
 }
 
 func (s *Server) storeErr(w http.ResponseWriter, err error) {
+	var sec *security.Error
 	switch {
+	case errors.As(err, &sec):
+		if sec.Code == security.PolicyUnavailable {
+			writeErr(w, http.StatusServiceUnavailable, string(sec.Code), "authorization unavailable")
+		} else {
+			writeErr(w, http.StatusForbidden, string(sec.Code), "operation not authorized")
+		}
 	case errors.Is(err, contracts.ErrPageCursor):
 		writeErr(w, http.StatusBadRequest, "invalid_cursor", "invalid or unsupported page cursor")
 	case errors.Is(err, domain.ErrNotFound):

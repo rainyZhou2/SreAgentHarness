@@ -14,11 +14,11 @@ import (
 	"go-sre-harness/internal/notify"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/work"
 )
 
 func TestLocalWorkPublishesOutboxToBroker(t *testing.T) {
-	t.Setenv("HARNESS_WORK_ENGINE_ENABLED", "true")
 	t.Setenv("HARNESS_ACTIONS_ENABLED", "false")
 	dir := t.TempDir()
 	kernelStore, err := localstore.Open(filepath.Join(dir, "kernel.db"))
@@ -28,11 +28,15 @@ func TestLocalWorkPublishesOutboxToBroker(t *testing.T) {
 	defer kernelStore.Close()
 	cfg := Config{DataDir: dir, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	server := &api.Server{Store: kernelStore}
-	local, err := buildLocalWork(context.Background(), cfg, LocalFile{}, server, policy.Default(), obs.NewMetrics(), memory.HashingEmbedder{Dims: 16})
+	metrics := obs.NewMetrics()
+	control, err := openLocalControl(t.Context(), kernelStore, LocalFile{}, security.ModeEnforce, policy.Default(), metrics)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer local.close()
+	local, err := buildLocalWork(context.Background(), cfg, LocalFile{}, server, policy.Default(), metrics, memory.HashingEmbedder{Dims: 16}, control)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if local.broker == nil || local.publisher == nil || local.engine.Outbox == nil {
 		t.Fatal("work broker and outbox publisher must share the control-plane store")
 	}

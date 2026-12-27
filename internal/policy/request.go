@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/tools"
 )
 
@@ -12,9 +13,10 @@ import (
 // descriptor and target implement Gate; gates that also look at arguments,
 // time, tenant or history implement ContextGate.
 type Request struct {
-	TenantID string
-	RunID    string
-	ActionID string
+	operation security.Operation
+	TenantID  string
+	RunID     string
+	ActionID  string
 	// Tool is the effective descriptor (profile risk overrides applied); nil
 	// for an unregistered tool.
 	Tool   *tools.Descriptor

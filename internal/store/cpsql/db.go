@@ -26,6 +26,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/localdb"
 	"go-sre-harness/internal/store/pgtx"
@@ -55,6 +56,7 @@ type Store struct {
 	// Fairness orders Works at claim time (aging, tenant fairness).
 	Fairness                   Fairness
 	RequireActionAuthorization bool
+	ActionSecurityTier         governance.Tier
 	ownsDB                     bool
 }
 

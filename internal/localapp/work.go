@@ -16,25 +16,17 @@ import (
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/scheduler"
+	"go-sre-harness/internal/security"
+	securitywire "go-sre-harness/internal/security/wire"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workengine"
 )
 
 type localWork struct {
-	release   func()
-	flags     workengine.Flags
 	engine    *workengine.Engine
 	store     *cpsql.Store
 	broker    *notify.Local
 	publisher *scheduler.Publisher
-}
-
-func (w *localWork) close() {
-	_ = w.store.Close()
-	if w.release != nil {
-		w.release()
-	}
 }
 
 func (w *localWork) run(ctx context.Context) error {
@@ -51,73 +43,69 @@ func controlPath(dir string) (string, bool) {
 	return filepath.Join(dir, "controlplane.db"), false
 }
 
-func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *api.Server, pol policy.Gate,
-	metrics *obs.Metrics, embedder memory.Embedder) (*localWork, error) {
-	flags := workengine.FlagsFromEnv(os.Getenv)
-	if !flags.Engine {
-		return nil, nil
+func checkLocalLayout(dir string) error {
+	path, custom := controlPath(dir)
+	if custom {
+		return errors.New("HARNESS_CONTROLPLANE_DB is only supported for offline migration. For separate databases run harness local merge -out NEW_DIR, then unset HARNESS_CONTROLPLANE_DB")
 	}
-	kernel, ok := server.Store.(*localstore.Store)
-	if !ok {
-		return nil, errors.New("local kernel required")
+	if _, err := os.Lstat(path); err == nil {
+		return errors.New("separate controlplane.db detected. Stop clients, verify a backup and run harness local merge -out NEW_DIR before starting from the merged directory")
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	path, custom := controlPath(cfg.DataDir)
-	_, statErr := os.Stat(path)
-	if statErr != nil && !os.IsNotExist(statErr) {
-		return nil, statErr
-	}
-	embedded, err := hasEmbeddedControl(ctx, kernel.SQLite())
+	return nil
+}
+
+type localControl struct {
+	store    *cpsql.Store
+	security *securitywire.Runtime
+}
+
+func openLocalControl(ctx context.Context, kernel *localstore.Store, local LocalFile, mode security.Mode, pol policy.Gate, metrics *obs.Metrics) (*localControl, error) {
+	store, err := cpsql.OpenSharedSQLite(ctx, kernel.SQLite())
 	if err != nil {
 		return nil, err
 	}
-	var release func()
-	var store *cpsql.Store
-	var activate func(context.Context, work.RunActivation) error
-	if custom || statErr == nil {
-		if embedded {
-			return nil, errors.New("conflicting embedded and separate control plane databases")
-		}
-		if cfg.DBPath != "" && filepath.Clean(path) == filepath.Clean(cfg.DBPath) {
-			return nil, errors.New("remove HARNESS_CONTROLPLANE_DB to share harness.db")
-		}
-		release, err = lockFile(path + ".lock")
-		if err != nil {
-			return nil, err
-		}
-		store, err = cpsql.OpenSQLiteWithLimits(path, local.limits())
-		if err != nil {
-			release()
-			return nil, err
-		}
-	} else {
-		path = cfg.DBPath
-		store, err = cpsql.OpenSharedSQLite(ctx, kernel.SQLite())
-		if err == nil {
-			activate = kernel.AuthorizedActivation(store.CheckSharedActivation)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	localEngine := &localWork{release: release, store: store, flags: flags}
 	store.Kernel = kernel
-	exts, err := plugin.BuildAll(ctx, plugin.WorkExt, plugin.NewHost("local", cfg.Log), local.WorkExtensions)
+	runtime, err := securitywire.New(store, cpsql.NewSecurityRecorder(store), kernel, local.Security, mode, metrics.Reg)
 	if err != nil {
-		localEngine.close()
+		return nil, err
+	}
+	if err = runtime.SetPolicyGate(pol); err != nil {
+		return nil, err
+	}
+	if err = kernel.SetCommitGuard(cpsql.SQLiteCommitGuard{Store: store, Service: runtime.Service}); err != nil {
+		return nil, err
+	}
+	return &localControl{store: store, security: runtime}, nil
+}
+
+func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *api.Server, pol policy.Gate,
+	metrics *obs.Metrics, embedder memory.Embedder, control *localControl) (*localWork, error) {
+	flags := workengine.FlagsFromEnv(os.Getenv)
+	kernel, ok := server.Store.(*localstore.Store)
+	if !ok || control == nil || kernel.SQLite() != control.store.DB() {
+		return nil, errors.New("local kernel and control plane must share SQLite")
+	}
+	store := control.store
+	activate := kernel.AuthorizedActivation(store.CheckSharedActivation)
+	host := plugin.NewHost("local", cfg.Log)
+	host.Security = control.security.Service
+	exts, err := plugin.BuildAll(ctx, plugin.WorkExt, host, local.WorkExtensions)
+	if err != nil {
 		return nil, err
 	}
 	broker := notify.NewLocal(1024)
 	broker.RegisterMetrics(metrics.Reg)
 	eng, err := workengine.New(workengine.Options{Store: store, SharedActivation: activate, Server: server, Policy: pol, Extensions: exts,
 		Config: local.Work, Flags: flags, Metrics: metrics.Reg, Log: cfg.Log, Owner: workengine.Owner("local"), Embedder: embedder,
-		WorkBroker: broker})
+		WorkBroker: broker, ActionSecurity: control.security.Service,
+		Deployment: workengine.Deployment{AuthMode: "token", StoreKind: "sqlite", PolicyCustom: local.Policy != nil, SecurityEnforced: control.security.Service.Mode == security.ModeEnforce}})
 	if err != nil {
-		localEngine.close()
 		return nil, err
 	}
 	server.Extend(eng.API)
-	cfg.Log.Info("work engine enabled", "db", path)
+	cfg.Log.Info("work engine enabled", "db", cfg.DBPath, "security_mode", control.security.Service.Mode)
 	publisher := &scheduler.Publisher{Store: store, Broker: broker, Log: cfg.Log.With("component", "work_outbox")}
-	localEngine.engine, localEngine.broker, localEngine.publisher = eng, broker, publisher
-	return localEngine, nil
+	return &localWork{engine: eng, store: store, broker: broker, publisher: publisher}, nil
 }

@@ -4,19 +4,34 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"sort"
+	"strings"
 	"time"
 )
 
 type Mode string
 
 const (
-	ModeLegacy  Mode = "legacy"
 	ModeShadow  Mode = "shadow"
 	ModeEnforce Mode = "enforce"
 )
 
+func ParseMode(value string) (Mode, error) {
+	switch Mode(strings.ToLower(strings.TrimSpace(value))) {
+	case "", ModeEnforce:
+		return ModeEnforce, nil
+	case ModeShadow:
+		return ModeShadow, nil
+	default:
+		return "", errors.New("HARNESS_SECURITY_MODE must be enforce or shadow")
+	}
+}
+
+func (mode Mode) Valid() bool { return mode == ModeShadow || mode == ModeEnforce }
+
 type Service struct {
+	Environment      string
 	Mode             Mode
 	Evaluator        Evaluator
 	Revocations      RevocationReader
@@ -30,16 +45,14 @@ type Service struct {
 func (s *Service) Authorize(ctx context.Context, request Request) (PolicyDecision, error) {
 	started := time.Now()
 	now := s.clock().UTC()
+	if request.Environment == "" {
+		request.Environment = s.Environment
+	}
 	request, err := request.Normalize(now)
 	if err != nil {
 		return PolicyDecision{}, err
 	}
-	if s.Mode == ModeLegacy {
-		decision := PolicyDecision{Effect: Allow, PolicyVersion: "legacy", Mode: string(s.Mode), RequestHash: hashRequest(request), DecidedAt: now, ExpiresAt: now.Add(DecisionTTL)}
-		_, err := decision.Finalize(now)
-		return decision, err
-	}
-	if (s.Mode != ModeShadow && s.Mode != ModeEnforce) || s.Evaluator == nil || s.Revocations == nil {
+	if !s.Mode.Valid() || s.Evaluator == nil || s.Revocations == nil {
 		return PolicyDecision{}, &Error{Code: PolicyUnavailable, Message: "security service is not configured"}
 	}
 	if request.SideEffecting() && (s.Recorder == nil || s.FreshRevocations == nil) {
@@ -75,21 +88,10 @@ func (s *Service) finish(ctx context.Context, request Request, decision PolicyDe
 			return PolicyDecision{}, &Error{Code: PolicyUnavailable, Message: "security decision audit failed", Err: err}
 		}
 	}
-	if s.Mode == ModeShadow {
-		out := PolicyDecision{Effect: Allow, PolicyVersion: "shadow", Mode: string(ModeShadow), RequestHash: hashRequest(request), DecidedAt: now, ExpiresAt: now.Add(DecisionTTL), Reasons: []Reason{{Code: "shadow_observe", Message: "unified decision recorded without enforcement"}}}
-		_, err := out.Finalize(now)
-		return out, err
-	}
 	return decision, nil
 }
 
 func (s *Service) Recheck(ctx context.Context, request Request, decision PolicyDecision) error {
-	if s.Mode == ModeLegacy || s.Mode == ModeShadow {
-		return nil
-	}
-	if s.Mode != ModeEnforce {
-		return &Error{Code: PolicyUnavailable, Message: "unknown security mode"}
-	}
 	reader := s.Revocations
 	if request.SideEffecting() {
 		reader = s.FreshRevocations
@@ -101,15 +103,15 @@ func (s *Service) Recheck(ctx context.Context, request Request, decision PolicyD
 }
 
 func (s *Service) RecheckUsing(ctx context.Context, request Request, decision PolicyDecision, reader RevocationReader) error {
-	if s.Mode == ModeLegacy || s.Mode == ModeShadow {
-		return nil
-	}
-	if s.Mode != ModeEnforce || reader == nil {
+	if !s.Mode.Valid() || reader == nil || decision.Mode != string(s.Mode) {
 		return &Error{Code: PolicyUnavailable, Message: "security recheck is not configured"}
 	}
 	now := s.clock().UTC()
 	if request.OccurredAt.IsZero() {
 		request.OccurredAt = decision.DecidedAt
+	}
+	if request.Environment == "" {
+		request.Environment = s.Environment
 	}
 	normalized, err := request.Normalize(now)
 	if err != nil {
@@ -153,12 +155,8 @@ func (s *Service) RecheckUsing(ctx context.Context, request Request, decision Po
 	if err != nil {
 		return &Error{Code: PolicyUnavailable, Message: "revocation state is unavailable", Err: err}
 	}
-	previous := map[string]int64{}
-	for _, stamp := range decision.RevocationStamps {
-		previous[stamp.Scope+"\x00"+stamp.ScopeID] = stamp.Version
-	}
 	for _, stamp := range current {
-		if stamp.Version > previous[stamp.Scope+"\x00"+stamp.ScopeID] {
+		if stamp.Version > 0 {
 			return &Error{Code: Revoked, Message: "security scope was revoked after authorization"}
 		}
 	}

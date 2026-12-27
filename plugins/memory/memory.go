@@ -12,7 +12,6 @@ import (
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/reasoning"
-	"go-sre-harness/internal/security"
 )
 
 type HashingConfig struct {
@@ -100,10 +99,10 @@ func init() {
 			}
 			reg := h.Tools
 			writer := memory.Writer{Embedder: h.Embedder, Artifacts: h.Artifacts}
-			var store memory.ConsolidationStore = h.Store
-			if service, ok := h.Security.(*security.Service); ok && service.Mode != security.ModeLegacy {
-				store = memory.WithSecurityConsolidationStore(store, h.Security)
+			if h.Security == nil {
+				return nil, errors.New("memory security authorizer is required")
 			}
+			store := memory.WithSecurityConsolidationStore(h.Store, h.Security)
 			cons := &memory.Consolidator{Store: store, Artifacts: h.Artifacts, Writer: writer,
 				SideEffecting: func(name string) bool {
 					t, ok := reg.Lookup(name)

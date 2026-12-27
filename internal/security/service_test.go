@@ -75,7 +75,7 @@ func TestAuthorizerModes(t *testing.T) {
 	for _, test := range []struct {
 		mode Mode
 		want Effect
-	}{{ModeLegacy, Allow}, {ModeShadow, Allow}, {ModeEnforce, Deny}} {
+	}{{ModeShadow, Deny}, {ModeEnforce, Deny}} {
 		reader := emptyRevocations{}
 		service := &Service{Mode: test.mode, Evaluator: EvaluatorFunc(func(context.Context, Request) (PolicyDecision, error) {
 			return PolicyDecision{Effect: Deny, PolicyVersion: "v1", Reasons: []Reason{{Code: "test_deny"}}}, nil
@@ -149,4 +149,41 @@ func TestRecheckApprovalAndDecisionSlices(t *testing.T) {
 			t.Fatal("recheck mutated caller decision")
 		}
 	}
+}
+
+func TestRetiredModesFailClosed(t *testing.T) {
+	request := Request{TenantID: "t", Subject: "s", Operation: ArtifactRead, InputHash: validHash()}
+	for _, mode := range []Mode{"", "legacy", "off"} {
+		service := &Service{Mode: mode, Evaluator: allowEvaluator{}, Revocations: emptyRevocations{}}
+		_, err := service.Authorize(t.Context(), request)
+		assertCode(t, err, PolicyUnavailable)
+		assertCode(t, service.Recheck(t.Context(), request, PolicyDecision{Mode: string(mode), Effect: Allow}), PolicyUnavailable)
+	}
+}
+
+func TestShadowUsesAuditedDecisionAndFreshRevocations(t *testing.T) {
+	request := Request{TenantID: "t", Subject: "s", Operation: ArtifactWrite, InputHash: validHash()}
+	reader := &mutableRevocations{}
+	audit := &recordCapture{}
+	service := &Service{Mode: ModeShadow, Evaluator: allowEvaluator{}, Revocations: reader, FreshRevocations: reader, Recorder: audit}
+	d, err := service.Authorize(t.Context(), request)
+	if err != nil || d.Effect != Allow || d.Mode != "shadow" || d.DecisionID != audit.decision.DecisionID || audit.calls != 1 {
+		t.Fatalf("decision %+v, err %v", d, err)
+	}
+	reader.set([]RevocationStamp{{Scope: "tenant", ScopeID: "t", Version: 1}})
+	assertCode(t, service.Recheck(t.Context(), request, d), Revoked)
+	denied, err := service.Authorize(t.Context(), request)
+	if err != nil || denied.Effect != Deny || denied.DecisionID != audit.decision.DecisionID || audit.calls != 2 {
+		t.Fatalf("revoked %+v, err %v", denied, err)
+	}
+	assertCode(t, service.Recheck(t.Context(), request, denied), Denied)
+	reader.set(nil)
+	service.Evaluator = EvaluatorFunc(func(context.Context, Request) (PolicyDecision, error) {
+		return PolicyDecision{Effect: RequireApproval, RequiredApprovals: 1}, nil
+	})
+	approval, err := service.Authorize(t.Context(), request)
+	if err != nil || approval.Effect != RequireApproval {
+		t.Fatalf("approval %+v, err %v", approval, err)
+	}
+	assertCode(t, service.Recheck(t.Context(), request, approval), ApprovalRequired)
 }

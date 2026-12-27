@@ -224,7 +224,8 @@ func (e RuleEngine) EvaluateRequest(ctx context.Context, req Request) Decision {
 	env := e.environment(desc, target)
 	base := e.Base
 	base.Environment = env
-	d := base.Evaluate(&desc, target)
+	req.Target = target
+	d := base.EvaluateRequest(ctx, req)
 	d.Environment = env
 
 	var args map[string]any

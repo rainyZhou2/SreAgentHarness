@@ -14,6 +14,7 @@ import (
 	"go-sre-harness/internal/localdb"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/policy"
+	securitywire "go-sre-harness/internal/security/wire"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/trigger"
 	"go-sre-harness/internal/workengine"
@@ -33,8 +34,9 @@ type LocalFile struct {
 	ArtifactMaxBytes int64 `json:"artifact_max_bytes,omitempty"`
 	// Policy replaces the default risk-class policy with rules. The
 	// framework floor (R2 approval, R3 deny) always applies.
-	Policy *policy.RuleConfig `json:"policy,omitempty"`
-	// Triggers turn local webhooks and schedules into runs. Local triggers
+	Policy   *policy.RuleConfig  `json:"policy,omitempty"`
+	Security securitywire.Config `json:"security,omitempty"`
+	// Triggers turn local webhooks and schedules into Work events. Local triggers
 	// always run in the local tenant.
 	Triggers []trigger.Config `json:"triggers,omitempty"`
 	// ContextProviders contribute environment facts pinned per run.
@@ -49,8 +51,7 @@ type LocalFile struct {
 	// list.
 	PlannerReactPatterns []string `json:"planner_react_patterns,omitempty"`
 	PlannerFlowPatterns  []string `json:"planner_flow_patterns,omitempty"`
-	// Work configures the control plane (HARNESS_WORK_ENGINE_ENABLED):
-	// templates and correlation rules.
+	// Work configures control plane templates and correlation rules.
 	Work workengine.Config `json:"work,omitempty"`
 	// WorkExtensions enables compiled-in work_extension plugins (action
 	// executors, metric sources, simulators).

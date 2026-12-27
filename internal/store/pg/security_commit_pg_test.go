@@ -19,7 +19,11 @@ type commitEvaluator struct {
 }
 
 func (e commitEvaluator) Evaluate(context.Context, security.Request) (security.PolicyDecision, error) {
-	return security.PolicyDecision{Effect: e.effect, PolicyVersion: "test"}, nil
+	decision := security.PolicyDecision{Effect: e.effect, PolicyVersion: "test"}
+	if e.effect == security.RequireApproval {
+		decision.RequiredApprovals = 1
+	}
+	return decision, nil
 }
 
 type emptyCommitRevocations struct{}
@@ -53,7 +57,7 @@ func securityLease(t *testing.T, store *Store, tenant string) domain.Lease {
 	lease := seedLeasedToolRun(t, store, tenant, "DISPATCHED")
 	lease.Intent = &domain.ActionIntent{ID: uuid.NewString(),
 		Environment: "production", Target: testTarget, ToolName: "deploy.restart", ToolVersion: "1",
-		InputHash: hashStrings("input"), ActionHash: hashStrings("input"), RiskClass: domain.RiskR1}
+		InputHash: hashStrings("input"), ActionHash: hashStrings("action"), RiskClass: domain.RiskR1}
 	lease.Subject = "run:" + lease.RunID
 	lease.Environment = "production"
 	lease.InputHash = lease.Intent.InputHash
@@ -71,7 +75,8 @@ func securityLease(t *testing.T, store *Store, tenant string) domain.Lease {
 func authorizeSecurityLease(t *testing.T, store *Store, service *security.Service, lease domain.Lease) security.PolicyDecision {
 	t.Helper()
 	request := security.Request{RequestID: lease.AttemptID + ":" + lease.Intent.ID, Operation: security.ToolExecute,
-		TenantID: lease.TenantID, Subject: lease.Subject, ResourceRef: lease.Intent.Target, Environment: lease.Environment,
+		Attributes: map[string]string{"tool_name": lease.Intent.ToolName, "tool_version": lease.Intent.ToolVersion},
+		TenantID:   lease.TenantID, Subject: lease.Subject, ResourceRef: lease.Intent.Target, Environment: lease.Environment,
 		Risk: string(lease.Intent.RiskClass), InputHash: lease.Intent.InputHash, RunID: lease.RunID, ActionID: lease.Intent.ID}
 	decision, err := service.Authorize(context.Background(), request)
 	if err != nil {
@@ -191,6 +196,18 @@ func TestSecurityCommitApprovalPostgres(t *testing.T) {
 			service := commitSecurityService(admin, security.RequireApproval)
 			decision := authorizeSecurityLease(t, admin, service, lease)
 			consumeSecurityApproval(t, admin, lease)
+			verifier := SecurityApprovalVerifier{Pool: admin.pool}
+			request := security.Request{TenantID: lease.TenantID, RunID: lease.RunID, ActionID: lease.Intent.ID, InputHash: lease.Intent.InputHash, ResourceRef: lease.Intent.Target, Risk: string(lease.Intent.RiskClass), Attributes: map[string]string{"tool_name": lease.Intent.ToolName, "tool_version": lease.Intent.ToolVersion}}
+			if err := verifier.VerifyApproval(ctx, request, 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifier.VerifyApproval(ctx, request, 2); err == nil {
+				t.Fatal("insufficient quorum accepted")
+			}
+			request.InputHash = lease.Intent.ActionHash
+			if err := verifier.VerifyApproval(ctx, request, 1); err == nil {
+				t.Fatal("incorrect input hash accepted")
+			}
 			if revoked {
 				if _, err := admin.pool.Exec(ctx, `INSERT INTO security_revocation_scope
 					(tenant_id,scope_type,scope_id,version,updated_at) VALUES ($1,'run',$2,1,now())`, lease.TenantID, lease.RunID); err != nil {

@@ -375,7 +375,11 @@ func New(o Options) (*Engine, error) {
 	}
 	var rt, recovery *action.Runtime
 	production := o.Deployment.Tier == governance.TierProduction
-	o.Store.RequireActionAuthorization = production
+	if o.Flags.Actions && !o.Flags.ActionDryRun && o.ActionSecurity == nil {
+		return nil, errors.New("workengine: action dispatch requires unified authorization")
+	}
+	o.Store.ActionSecurityTier = o.Deployment.Tier
+	o.Store.RequireActionAuthorization = production || o.ActionSecurity != nil
 	if o.Flags.Actions || production {
 		gate := o.Policy
 		if gate == nil {
@@ -390,9 +394,8 @@ func New(o Options) (*Engine, error) {
 			DryRun:  o.Flags.ActionDryRun, Allowed: o.Flags.ActionAllowlist, Scope: o.Flags.ActionScope,
 			Preauthorized: o.Flags.Preauthorized, Reviewed: o.Flags.ReviewedActions,
 			Recommend: (experience.Advisor{Store: o.Store, Clock: clock}).Match}
-		if production {
-			recovery.Security = o.ActionSecurity
-		}
+		recovery.Security = o.ActionSecurity
+		recovery.SecurityTier = o.Deployment.Tier
 		if o.Flags.Actions {
 			rt = recovery
 		}

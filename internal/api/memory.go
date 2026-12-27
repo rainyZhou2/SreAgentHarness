@@ -160,18 +160,7 @@ func (m *MemoryAPI) list(w http.ResponseWriter, r *http.Request) {
 	}
 	f := contracts.MemoryFilter{Status: q.Get("status"), Scope: q.Get("scope"), ScopeID: q.Get("scope_id"), Query: q.Get("q"), Limit: limit}
 	cursor := q.Get("cursor")
-	var list []memory.Memory
-	var next string
-	var err error
-	if pager, ok := m.Store.(interface {
-		ListMemoriesPage(context.Context, string, contracts.MemoryFilter, string) ([]memory.Memory, string, error)
-	}); ok {
-		list, next, err = pager.ListMemoriesPage(r.Context(), id.tenant, f, cursor)
-	} else if cursor != "" {
-		err = contracts.ErrPageCursor
-	} else {
-		list, err = m.Store.ListMemories(r.Context(), id.tenant, f)
-	}
+	list, next, err := listMemoryPage(r.Context(), m.Store, id.tenant, f, cursor)
 	if err != nil {
 		m.Server.domainErr(w, err)
 		return
@@ -580,4 +569,17 @@ func (m *MemoryAPI) listIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writePage(w, "events", list, next)
+}
+
+func listMemoryPage(ctx context.Context, store MemoryStore, tenant string, f contracts.MemoryFilter, cursor string) ([]memory.Memory, string, error) {
+	if pager, ok := store.(interface {
+		ListMemoriesPage(context.Context, string, contracts.MemoryFilter, string) ([]memory.Memory, string, error)
+	}); ok {
+		return pager.ListMemoriesPage(ctx, tenant, f, cursor)
+	}
+	if cursor != "" {
+		return nil, "", contracts.ErrPageCursor
+	}
+	values, err := store.ListMemories(ctx, tenant, f)
+	return values, "", err
 }

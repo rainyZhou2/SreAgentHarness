@@ -34,6 +34,11 @@ func CompileConstraints(in []ConstraintRule) (*CompiledConstraints, error) {
 			return nil, &Error{Code: InvalidRequest, Message: "invalid constraint rule"}
 		}
 		seen[rule.Name+"\x00"+rule.Version] = true
+		for _, op := range rule.Operations {
+			if !operationSet[op] {
+				return nil, &Error{Code: InvalidRequest, Message: "unknown security constraint operation"}
+			}
+		}
 		rule.Operations = append([]Operation(nil), rule.Operations...)
 		rule.Environments = append([]string(nil), rule.Environments...)
 		rule.Resources = append([]string(nil), rule.Resources...)

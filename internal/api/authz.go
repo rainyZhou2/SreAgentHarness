@@ -121,7 +121,11 @@ func (s *Server) authMiddleware(mux *http.ServeMux) http.Handler {
 		}
 		ctx := auth.WithPrincipal(r.Context(), p)
 		ctx = contracts.WithTenant(ctx, p.Tenant)
-		ctx = security.WithCaller(ctx, security.Caller{TenantID: p.Tenant, Subject: p.Subject, RunID: r.PathValue("run_id")})
+		kind, runID := scopedID(r.URL.Path)
+		if kind != "run" {
+			runID = ""
+		}
+		ctx = security.WithCaller(ctx, security.Caller{TenantID: p.Tenant, Subject: p.Subject, RunID: runID})
 		withMemoryAccess(scoped.ServeHTTP).ServeHTTP(rec, r.WithContext(ctx))
 	})
 }

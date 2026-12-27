@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"strconv"
 
 	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/domain"
@@ -74,13 +75,21 @@ func WithSecurityWriter(next WriterStore, authorizer security.Authorizer) Writer
 }
 
 func (w securedWriter) CreateMemory(ctx context.Context, memory NewMemory) (Memory, bool, error) {
+	return createSecuredMemory(ctx, w.next, w.authorizer, memory)
+}
+
+type creator interface {
+	CreateMemory(context.Context, NewMemory) (Memory, bool, error)
+}
+
+func createSecuredMemory(ctx context.Context, next creator, authorizer security.Authorizer, memory NewMemory) (Memory, bool, error) {
 	caller, err := memoryCaller(ctx, memory.TenantID)
 	if err != nil {
 		return Memory{}, false, err
 	}
 	operation := security.MemoryWrite
 	risk := "R1"
-	if memory.Status == Approved {
+	if memory.Status == Approved && !(memory.Scope == "user" && memory.ScopeID == caller.Subject && memory.CreatedBy == caller.Subject) {
 		operation = security.MemoryPublish
 		risk = "R2"
 	}
@@ -93,10 +102,10 @@ func (w securedWriter) CreateMemory(ctx context.Context, memory NewMemory) (Memo
 		dataClass = "internal"
 	}
 	request := newMemoryRequest(caller, operation, "memory://write", artifact.Hash([]byte(content)), risk, dataClass)
-	if err := authorizeMemory(ctx, w.authorizer, request); err != nil {
+	if err := authorizeMemory(ctx, authorizer, request); err != nil {
 		return Memory{}, false, err
 	}
-	return w.next.CreateMemory(ctx, memory)
+	return next.CreateMemory(ctx, memory)
 }
 
 func (w securedWriter) TransitionMemory(ctx context.Context, tenantID, id, from, to, actor, reason string) (Memory, error) {
@@ -127,29 +136,27 @@ func WithSecurityConsolidationStore(next ConsolidationStore, authorizer security
 }
 
 func (s securedConsolidationStore) CreateMemory(ctx context.Context, memory NewMemory) (Memory, bool, error) {
-	writer, ok := s.ConsolidationStore.(WriterStore)
-	if ok {
-		return WithSecurityWriter(writer, s.authorizer).CreateMemory(ctx, memory)
-	}
-	caller, err := memoryCaller(ctx, memory.TenantID)
+	return createSecuredMemory(ctx, s.ConsolidationStore, s.authorizer, memory)
+}
+
+func AuthorizeReadRequest(ctx context.Context, authorizer security.Authorizer, tenant, resource, binding string) error {
+	caller, err := memoryCaller(ctx, tenant)
 	if err != nil {
-		return Memory{}, false, err
+		return err
 	}
-	operation := security.MemoryWrite
-	risk := "R1"
-	if memory.Status == Approved {
-		operation = security.MemoryPublish
-		risk = "R2"
+	return authorizeMemory(ctx, authorizer, newMemoryRequest(caller, security.MemoryRead, resource, artifact.Hash([]byte(binding)), "R0", "internal"))
+}
+
+func AuthorizeRevision(ctx context.Context, authorizer security.Authorizer, r Revision) error {
+	caller, err := memoryCaller(ctx, r.TenantID)
+	if err != nil {
+		return err
 	}
-	content := memory.ContentRef + "\x00" + memory.ContentHash
-	if content == "\x00" {
-		content = memory.Content
+	if r.Actor != caller.Subject {
+		return &security.Error{Code: security.InvalidRequest, Message: "revision actor does not match caller"}
 	}
-	request := newMemoryRequest(caller, operation, "memory://write", artifact.Hash([]byte(content)), risk, memory.Sensitivity)
-	if err := authorizeMemory(ctx, s.authorizer, request); err != nil {
-		return Memory{}, false, err
-	}
-	return s.ConsolidationStore.CreateMemory(ctx, memory)
+	binding := r.ID + "\x00" + strconv.FormatInt(r.ExpectedVersion, 10) + "\x00" + r.Prepared.Title + "\x00" + r.Prepared.ContentHash + "\x00" + r.Prepared.ContentRef + "\x00" + r.Prepared.Content
+	return authorizeMemory(ctx, authorizer, newMemoryRequest(caller, security.MemoryWrite, "memory://"+r.ID, artifact.Hash([]byte(binding)), "R1", r.Prepared.Sensitivity))
 }
 
 func memoryCaller(ctx context.Context, tenantID string) (security.Caller, error) {
@@ -181,6 +188,9 @@ func authorizeMemory(ctx context.Context, authorizer security.Authorizer, reques
 	switch decision.Effect {
 	case security.Allow:
 	case security.RequireApproval:
+		if request.Operation == security.MemoryPublish && request.Attributes["memory_workflow"] != "" {
+			break
+		}
 		return &security.Error{Code: security.ApprovalRequired, Message: "memory operation requires an administrative approval"}
 	default:
 		return &security.Error{Code: security.Denied, Message: "memory operation denied"}

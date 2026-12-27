@@ -17,7 +17,6 @@ import (
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/reasoning/improve"
 	"go-sre-harness/internal/runsearch"
-	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/store/pg"
 )
 
@@ -31,10 +30,10 @@ func init() {
 			// run record as ground truth. It only proposes; approvers decide.
 			cur := &curate.Curator{Memories: curatewire.Memories(h.Store), Store: h.Store,
 				History: &runsearch.Searcher{Runs: h.Store, Artifacts: h.Artifacts}}
-			var store api.MemoryStore = h.Store
-			if service, ok := h.Security.(*security.Service); ok && service.Mode != security.ModeLegacy {
-				store = api.WithMemorySecurity(store, h.Security)
+			if h.Security == nil {
+				return nil, errors.New("memory security authorizer is required")
 			}
+			store := api.WithMemorySecurity(h.Store, h.Security)
 			governance := &memory.GovernanceService{Store: store, Authority: h.MemoryAuthority}
 			return &api.MemoryAPI{Store: store, Writer: memory.Writer{Embedder: h.Embedder, Artifacts: h.Artifacts}, Server: h.Server,
 				Curator: cur, Governance: governance}, nil
