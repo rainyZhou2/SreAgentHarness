@@ -8,17 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go-sre-harness/internal/runsearch"
-	"go-sre-harness/internal/sandbox"
-	"go-sre-harness/internal/tools/memsearch"
-	runsearchtool "go-sre-harness/internal/tools/runsearch"
-	"go-sre-harness/internal/tools/sandboxexec"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"go-sre-harness/internal/api"
@@ -46,8 +43,13 @@ import (
 	"go-sre-harness/internal/reasoning"
 	"go-sre-harness/internal/reasoning/improve"
 	"go-sre-harness/internal/retention"
+	"go-sre-harness/internal/runsearch"
+	"go-sre-harness/internal/sandbox"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/tools/artifactq"
+	"go-sre-harness/internal/tools/memsearch"
+	runsearchtool "go-sre-harness/internal/tools/runsearch"
+	"go-sre-harness/internal/tools/sandboxexec"
 	"go-sre-harness/internal/trigger"
 	"go-sre-harness/internal/verify"
 	"go-sre-harness/internal/workengine"
@@ -80,15 +82,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.HTTPAddr = "127.0.0.1:0"
 	}
 	if cfg.DBPath == "" {
-		cfg.DBPath = cfg.DataDir + "/harness.db"
-	}
-	if cfg.TokenFile == "" {
-		// Standalone use (harness local): keep a token in the data directory.
-		tf, _, err := EnsureToken(cfg.DataDir)
-		if err != nil {
-			return fmt.Errorf("local token: %w", err)
-		}
-		cfg.TokenFile = tf
+		cfg.DBPath = kernelPath(cfg.DataDir)
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
@@ -117,6 +111,24 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		defer release()
 	}
+	if cfg.TokenFile == "" {
+		// Standalone use (harness local): keep a token in the data directory.
+		tf, _, err := EnsureToken(cfg.DataDir)
+		if err != nil {
+			return fmt.Errorf("local token: %w", err)
+		}
+		cfg.TokenFile = tf
+	}
+	if cfg.DBPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0700); err != nil {
+			return err
+		}
+		release, err := lockFile(cfg.DBPath + ".lock")
+		if err != nil {
+			return fmt.Errorf("lock local database: %w", err)
+		}
+		defer release()
+	}
 	store, err := localstore.Open(cfg.DBPath)
 	if err != nil {
 		return fmt.Errorf("open local store: %w", err)
@@ -129,7 +141,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	arts := &artifact.FS{Root: cfg.DataDir + "/artifacts"}
+	arts := &artifact.FS{Root: filepath.Join(cfg.DataDir, "artifacts"), MaxBytes: local.ArtifactMaxBytes}
 	modelGW, err := buildGateway(arts, store, cfg.Log)
 	if err != nil {
 		return err
@@ -309,12 +321,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := graphSvc.Sync(ctx, tenant); err != nil {
 		cfg.Log.Warn("initial graph sync", "err", err)
 	}
-	go func() {
-		if err := extRT.Run(ctx); err != nil && ctx.Err() == nil {
-			cfg.Log.Warn("extensions loop", "err", err)
-		}
-	}()
-
 	work, err := buildLocalWork(ctx, cfg, local, server, pol, metrics, embedder)
 	if err != nil {
 		return err
@@ -325,57 +331,76 @@ func Run(ctx context.Context, cfg Config) error {
 		work.engine.AttachContext(envGatherer)
 		retriever.Env = work.engine.MemoryEnv
 		defer work.close()
-		go func() {
-			if err := work.run(ctx); err != nil && ctx.Err() == nil {
-				cfg.Log.Error("work engine stopped", "err", err)
-			}
-		}()
 	}
+	ln, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var workers sync.WaitGroup
+	start := func(run func(context.Context) error) {
+		workers.Go(func() {
+			if err := run(ctx); err != nil && ctx.Err() == nil {
+				stop(err)
+			}
+		})
+	}
+	start(extRT.Run)
+	if work != nil {
+		start(work.run)
+	}
+	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	workers.Go(func() {
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			stop(err)
+		}
+	})
+	workers.Go(func() { runLoop(ctx, store, pool, cfg.Log) })
+	workers.Go(func() { reconcileLoop(ctx, store, graphSvc, cfg.Log) })
+	workers.Go(func() { curateLoop(ctx, curator, curateInterval(os.Getenv), cfg.Log.With("component", "curator")) })
+	start(consolidator.Run)
+	if triggers != nil {
+		start(triggers.RunSchedules)
+	}
+	cfg.Log.Info("local harness listening", "addr", ln.Addr(), "db", cfg.DBPath)
 	if cfg.OnReady != nil {
 		cfg.OnReady()
 	}
-	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		cfg.Log.Info("local harness listening", "addr", cfg.HTTPAddr, "db", cfg.DBPath)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			cfg.Log.Error("local http", "err", err)
-		}
-	}()
-	go runLoop(ctx, store, pool, cfg.Log)
-	go reconcileLoop(ctx, store, graphSvc, cfg.Log)
-	go curateLoop(ctx, curator, curateInterval(os.Getenv), cfg.Log.With("component", "curator"))
-	go func() {
-		if err := consolidator.Run(ctx); err != nil && ctx.Err() == nil {
-			cfg.Log.Warn("consolidator", "err", err)
-		}
-	}()
-	if triggers != nil {
-		go func() {
-			if err := triggers.RunSchedules(ctx); err != nil && ctx.Err() == nil {
-				cfg.Log.Warn("trigger schedules", "err", err)
-			}
-		}()
+	select {
+	case <-ctx.Done():
+	case err := <-store.Failures():
+		stop(err)
 	}
-
-	<-ctx.Done()
-	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutdown)
+	err = httpSrv.Shutdown(shutdown)
+	if err != nil {
+		err = errors.Join(err, httpSrv.Close())
+	}
+	workers.Wait()
 	pool.Wait()
-	return nil
+	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
+		err = errors.Join(err, cause)
+	}
+	return err
 }
 
 func runLoop(ctx context.Context, store *localstore.Store, pool *kernel.Pool, log *slog.Logger) {
-	t := time.NewTicker(100 * time.Millisecond)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			for _, id := range store.RunnableRuns() {
-				pool.Handle(ctx, id, func(bool, time.Duration) {})
+		case <-store.Wake():
+		}
+		for _, id := range store.RunnableRuns() {
+			if ctx.Err() != nil {
+				return
 			}
+			pool.Handle(ctx, id, func(bool, time.Duration) {})
 		}
 	}
 }

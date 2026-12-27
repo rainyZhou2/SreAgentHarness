@@ -32,13 +32,9 @@ func main() {
 	}
 	cfg := localapp.Config{
 		DataDir:   dataDir,
-		DBPath:    os.Getenv("HARNESS_LOCAL_DB"),
 		HTTPAddr:  os.Getenv("HARNESS_HTTP_ADDR"),
 		TokenFile: os.Getenv("HARNESS_AUTH_TOKENS_FILE"),
 		Log:       log,
-	}
-	if cfg.DBPath == "" {
-		cfg.DBPath = filepath.Join(dataDir, "harness.db")
 	}
 	if err := localapp.Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(os.Stderr, "harness-local:", err)

@@ -1,10 +1,12 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package localapp
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
-// AcquireLock is a no-op where flock is unavailable.
-func AcquireLock(dataDir string) (func(), error) {
-	return func() {}, os.MkdirAll(dataDir, 0o700)
+func lockExclusive(*os.File) error {
+	return errors.New("exclusive local storage locks are unsupported on this platform")
 }

@@ -84,7 +84,7 @@ func Doctor(ctx context.Context, o DoctorOptions) []Check {
 	}
 
 	// database
-	dbPath := filepath.Join(o.DataDir, "harness.db")
+	dbPath := kernelPath(o.DataDir)
 	if _, err := os.Stat(dbPath); err == nil {
 		add(databaseCheck(ctx, dbPath))
 	} else {

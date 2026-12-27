@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,23 +25,56 @@ import (
 // Files that never go into a backup: credentials and scratch space.
 var secretFiles = map[string]bool{"token": true, "token.json": true, "local.env": true, ".lock": true}
 
-const backupFormat = 1
+const backupFormat = 2
 
 // BackupManifest describes a backup archive.
 type BackupManifest struct {
-	Format          int       `json:"format"`
-	SchemaVersion   int       `json:"schema_version"`
-	CreatedAt       time.Time `json:"created_at"`
-	Files           int       `json:"files"`
-	Bytes           int64     `json:"bytes"`
-	HasControlPlane bool      `json:"has_control_plane,omitempty"`
+	BaseDigest           string    `json:"base_sha256,omitempty"`
+	Reused               int       `json:"reused_files,omitempty"`
+	Digest               string    `json:"sha256,omitempty"`
+	EmbeddedControlPlane bool      `json:"embedded_control_plane,omitempty"`
+	Format               int       `json:"format"`
+	SchemaVersion        int       `json:"schema_version"`
+	CreatedAt            time.Time `json:"created_at"`
+	Files                int       `json:"files"`
+	Bytes                int64     `json:"bytes"`
+	HasControlPlane      bool      `json:"has_control_plane,omitempty"`
 }
 
 // Backup snapshots SQLite databases before copying event archives and artifacts.
 // Installation credentials (token files and local.env) stay in the data directory.
 func Backup(dataDir, out string) (BackupManifest, error) {
+	return BackupWithBase(dataDir, out, "")
+}
+func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 	var m BackupManifest
-	dbPath := filepath.Join(dataDir, "harness.db")
+	base, err := openBase(baseArchive)
+	if err != nil {
+		return m, err
+	}
+	defer base.close()
+	root, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return m, err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(out))
+	if err != nil {
+		return m, err
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		return m, err
+	}
+	parent, err = filepath.Abs(parent)
+	if err != nil {
+		return m, err
+	}
+	for _, sub := range []string{"events", "artifacts"} {
+		if rel, err := filepath.Rel(filepath.Join(root, sub), parent); err == nil && filepath.IsLocal(rel) {
+			return m, errors.New("backup destination overlaps archived data")
+		}
+	}
+	dbPath := kernelPath(dataDir)
 	if _, err := os.Stat(dbPath); err != nil {
 		return m, fmt.Errorf("no harness database in %s", dataDir)
 	}
@@ -52,12 +87,12 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 	}
 	defer os.RemoveAll(tmpDir)
 	snap := filepath.Join(tmpDir, "harness.db")
-	cpSnap, err := snapshotDatabases(dataDir, snap)
+	cpSnap, err := snapshotDatabases(dataDir, dbPath, snap)
 	if err != nil {
 		return m, err
 	}
 
-	version, err := validateSnapshots(tmpDir, cpSnap != "")
+	version, embedded, err := validateSnapshots(tmpDir, cpSnap != "")
 	if err != nil {
 		return m, err
 	}
@@ -75,6 +110,7 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 	}()
 	gz := gzip.NewWriter(f)
 	tw := tar.NewWriter(gz)
+	hash := sha256.New()
 
 	add := func(name, src string) error {
 		st, err := os.Stat(src)
@@ -89,10 +125,26 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 		// Append-only logs can grow while we copy: take exactly the size
 		// seen now.
 		size := st.Size()
-		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: size, ModTime: st.ModTime(), Typeflag: tar.TypeReg}); err != nil {
+		h := &tar.Header{Name: name, Mode: 0600, Size: size, ModTime: st.ModTime(), Typeflag: tar.TypeReg}
+		var writer io.Writer = io.MultiWriter(tw, hash)
+		if base.root != "" && strings.HasPrefix(name, "artifacts/") {
+			same, err := base.unchanged(name, in, size)
+			if err != nil {
+				return err
+			}
+			if same {
+				h.Size = 0
+				h.PAXRecords = map[string]string{baseArtifact: base.digest}
+				writer = hash
+				m.Reused++
+				m.BaseDigest = base.digest
+			}
+		}
+		if err := tw.WriteHeader(h); err != nil {
 			return err
 		}
-		n, err := io.CopyN(tw, in, size)
+		fmt.Fprintf(hash, "%d/%s/%d/", len(name), name, size)
+		n, err := io.CopyN(writer, in, size)
 		m.Files++
 		m.Bytes += n
 		if errors.Is(err, io.EOF) { // shrank meanwhile: pad is impossible, fail
@@ -101,7 +153,7 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 		return err
 	}
 	m = BackupManifest{
-		Format:          backupFormat,
+		Format: backupFormat, EmbeddedControlPlane: embedded,
 		SchemaVersion:   version,
 		CreatedAt:       time.Now().UTC(),
 		HasControlPlane: cpSnap != "",
@@ -138,7 +190,11 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 			return m, err
 		}
 	}
-	mb, _ := json.Marshal(m)
+	m.Digest = hex.EncodeToString(hash.Sum(nil))
+	mb, err := json.Marshal(m)
+	if err != nil {
+		return m, err
+	}
 	if err := tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o600, Size: int64(len(mb)), ModTime: m.CreatedAt, Typeflag: tar.TypeReg}); err != nil {
 		return m, err
 	}
@@ -151,6 +207,9 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 	if err := gz.Close(); err != nil {
 		return m, err
 	}
+	if err := f.Sync(); err != nil {
+		return m, err
+	}
 	if err := f.Close(); err != nil {
 		return m, err
 	}
@@ -158,10 +217,10 @@ func Backup(dataDir, out string) (BackupManifest, error) {
 	return m, nil
 }
 
-func snapshotDatabases(dataDir, snap string) (string, error) {
+func snapshotDatabases(dataDir, dbPath, snap string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	db, err := sql.Open("sqlite", filepath.Join(dataDir, "harness.db")+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return "", err
 	}
@@ -179,9 +238,9 @@ func snapshotDatabases(dataDir, snap string) (string, error) {
 	if _, err := conn.ExecContext(ctx, "VACUUM INTO ?", snap); err != nil {
 		return "", fmt.Errorf("snapshot database: %w", err)
 	}
-	path := filepath.Join(dataDir, "controlplane.db")
+	path, custom := controlPath(dataDir)
 	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) && !custom {
 		return "", nil
 	}
 	if err != nil {
@@ -190,7 +249,7 @@ func snapshotDatabases(dataDir, snap string) (string, error) {
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", errors.New("invalid controlplane.db")
 	}
-	cp, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	cp, err := sql.Open("sqlite", path+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return "", err
 	}
@@ -208,22 +267,39 @@ func snapshotDatabases(dataDir, snap string) (string, error) {
 	return cpSnap, nil
 }
 
-func validateSnapshots(dir string, hasControlPlane bool) (int, error) {
+func validateSnapshots(dir string, hasControlPlane bool) (int, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	version, err := localstore.InspectSQLite(ctx, filepath.Join(dir, "harness.db"))
 	if err != nil {
-		return 0, fmt.Errorf("invalid harness.db: %w", err)
+		return 0, false, fmt.Errorf("invalid harness.db: %w", err)
 	}
 	if version > localstore.SchemaVersion {
-		return 0, fmt.Errorf("invalid harness.db: %w (schema v%d)", localstore.ErrNewerSchema, version)
+		return 0, false, fmt.Errorf("invalid harness.db: %w (schema v%d)", localstore.ErrNewerSchema, version)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "harness.db")+"?mode=ro")
+	if err != nil {
+		return 0, false, err
+	}
+	defer db.Close()
+	embedded, err := hasEmbeddedControl(ctx, db)
+	if err != nil {
+		return 0, false, err
+	}
+	if embedded {
+		if hasControlPlane {
+			return 0, false, errors.New("conflicting control plane snapshots")
+		}
+		if err := cpsql.ValidateSQLiteSnapshot(ctx, filepath.Join(dir, "harness.db")); err != nil {
+			return 0, false, fmt.Errorf("invalid embedded control plane: %w", err)
+		}
 	}
 	if hasControlPlane {
 		if err := cpsql.ValidateSQLiteSnapshot(ctx, filepath.Join(dir, "controlplane.db")); err != nil {
-			return 0, fmt.Errorf("invalid controlplane.db: %w", err)
+			return 0, false, fmt.Errorf("invalid controlplane.db: %w", err)
 		}
 	}
-	return version, nil
+	return version, embedded, nil
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -236,19 +312,37 @@ const maxRestoreBytes = 64 << 30
 // and its credentials (token files, local.env) are carried over so existing
 // clients keep working. It returns where the old data went ("" if there was none).
 func Restore(dataDir, archive string) (previous string, m BackupManifest, err error) {
+	return RestoreWithBase(dataDir, archive, "")
+}
+func RestoreWithBase(dataDir, archive, baseArchive string) (previous string, m BackupManifest, err error) {
+	if filepath.Clean(kernelPath(dataDir)) != filepath.Join(dataDir, "harness.db") {
+		return "", m, errors.New("unset HARNESS_LOCAL_DB before restore; kernel snapshots are restored as harness.db in the destination")
+	}
+	if _, custom := controlPath(dataDir); custom {
+		return "", m, errors.New("unset HARNESS_CONTROLPLANE_DB before restore; separate snapshots are restored inside the destination directory")
+	}
+	base, err := openBase(baseArchive)
+	if err != nil {
+		return "", m, err
+	}
+	defer base.close()
+	return restoreArchive(dataDir, archive, base)
+}
+
+func restoreArchive(dataDir, archive string, base backupBase) (previous string, m BackupManifest, err error) {
+	reused := 0
 	in, err := os.Open(archive)
 	if err != nil {
 		return "", m, err
 	}
 	defer in.Close()
-	created := !fileExists(dataDir) // the lock would create it
-	release, err := AcquireLock(dataDir)
+	release, existing, err := lockDirectory(dataDir, false)
 	if err != nil {
 		return "", m, err
 	}
 	defer release()
-
-	stamp := time.Now().UTC().Format("20060102T150405Z")
+	dataDir = filepath.Clean(dataDir)
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 	tmp, err := os.MkdirTemp(filepath.Dir(dataDir), ".restore-*")
 	if err != nil {
 		return "", m, err
@@ -257,9 +351,6 @@ func Restore(dataDir, archive string) (previous string, m BackupManifest, err er
 	defer func() {
 		if !committed {
 			os.RemoveAll(tmp)
-			if created {
-				os.RemoveAll(dataDir) // only the lock file is in it
-			}
 		}
 	}()
 	gz, err := gzip.NewReader(in)
@@ -268,6 +359,7 @@ func Restore(dataDir, archive string) (previous string, m BackupManifest, err er
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	hash := sha256.New()
 	var total int64
 	var files int
 	var hasControlPlane bool
@@ -283,7 +375,7 @@ func Restore(dataDir, archive string) (previous string, m BackupManifest, err er
 			continue
 		}
 		name := filepath.Clean(filepath.FromSlash(h.Name))
-		if filepath.IsAbs(name) || name == "." || strings.HasPrefix(name, "..") || secretFiles[name] {
+		if !filepath.IsLocal(name) || filepath.ToSlash(name) != h.Name || name == "." || strings.HasPrefix(name, "..") || secretFiles[name] {
 			return "", m, fmt.Errorf("backup holds an unsafe path %q", h.Name)
 		}
 		switch name {
@@ -298,24 +390,49 @@ func Restore(dataDir, archive string) (previous string, m BackupManifest, err er
 				return "", m, fmt.Errorf("unexpected database file %q", name)
 			}
 		}
-		if h.Size > maxRestoreBytes-total {
-			return "", m, errors.New("backup is implausibly large")
+		var source io.Reader = tr
+		if digest := h.PAXRecords[baseArtifact]; digest != "" {
+			if digest != base.digest || h.Size != 0 || !strings.HasPrefix(h.Name, "artifacts/") {
+				return "", m, errors.New("matching full backup required for incremental restore")
+			}
+			f, err := os.Open(base.file(h.Name))
+			if err != nil {
+				return "", m, err
+			}
+			st, err := f.Stat()
+			if err != nil || !st.Mode().IsRegular() {
+				f.Close()
+				return "", m, errors.New("invalid base artifact")
+			}
+			source = f
+			h.Size = st.Size()
+			reused++
 		}
-		total += h.Size
-		files++
-		dst := filepath.Join(tmp, name)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return "", m, err
-		}
-		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return "", m, err
-		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
-			return "", m, err
-		}
-		if err := out.Close(); err != nil {
+		if err := func() error {
+			if f, ok := source.(*os.File); ok {
+				defer f.Close()
+			}
+			if h.Size > maxRestoreBytes-total {
+				return errors.New("backup is implausibly large")
+			}
+			total += h.Size
+			files++
+			dst := filepath.Join(tmp, name)
+			if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+				return err
+			}
+			out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			var writer io.Writer = out
+			if name != "manifest.json" {
+				fmt.Fprintf(hash, "%d/%s/%d/", len(h.Name), h.Name, h.Size)
+				writer = io.MultiWriter(out, hash)
+			}
+			_, copyErr := io.CopyN(writer, source, h.Size)
+			return errors.Join(copyErr, out.Sync(), out.Close())
+		}(); err != nil {
 			return "", m, err
 		}
 	}
@@ -327,8 +444,11 @@ func Restore(dataDir, archive string) (previous string, m BackupManifest, err er
 	if err != nil {
 		return "", m, errors.New("not a harness backup: manifest.json is missing")
 	}
-	if err := json.Unmarshal(mb, &m); err != nil || m.Format != backupFormat {
+	if err := json.Unmarshal(mb, &m); err != nil || (m.Format != 1 && m.Format != backupFormat) {
 		return "", m, fmt.Errorf("unsupported backup format %d", m.Format)
+	}
+	if reused != m.Reused || reused > 0 && (m.Format != backupFormat || m.BaseDigest != base.digest) || reused == 0 && m.BaseDigest != "" {
+		return "", m, errors.New("inconsistent base backup manifest")
 	}
 	if m.SchemaVersion > localstore.SchemaVersion {
 		return "", m, fmt.Errorf("backup was made by a newer harness (schema v%d, this build reads v%d)", m.SchemaVersion, localstore.SchemaVersion)
@@ -342,19 +462,21 @@ func Restore(dataDir, archive string) (previous string, m BackupManifest, err er
 	if m.HasControlPlane != hasControlPlane {
 		return "", m, errors.New("controlplane.db does not match backup manifest")
 	}
-	if _, err := validateSnapshots(tmp, hasControlPlane); err != nil {
+	version, embedded, err := validateSnapshots(tmp, hasControlPlane)
+	if err != nil {
 		return "", m, err
+	}
+	if version != m.SchemaVersion || embedded != m.EmbeddedControlPlane {
+		return "", m, errors.New("database layout differs from backup manifest")
+	}
+	if m.Format >= 2 && m.Digest != hex.EncodeToString(hash.Sum(nil)) {
+		return "", m, errors.New("backup digest mismatch")
 	}
 	if err := os.Remove(filepath.Join(tmp, "manifest.json")); err != nil {
 		return "", m, err
 	}
 
-	if created {
-		// Nothing to keep (at most the lock file): replace it outright.
-		if err := os.RemoveAll(dataDir); err != nil {
-			return "", m, err
-		}
-	} else {
+	if existing {
 		previous = dataDir + ".before-restore-" + stamp
 		// Credentials stay with the installation, not the backup.
 		for n := range secretFiles {
@@ -415,15 +537,18 @@ func Prune(dataDir string, olderThan time.Duration, dryRun bool) (PruneReport, e
 	defer release()
 	cutoff := time.Now().Add(-olderThan)
 	for _, kind := range prunableKinds {
-		matches, _ := filepath.Glob(filepath.Join(dataDir, "artifacts", "*", kind))
+		matches, err := filepath.Glob(filepath.Join(dataDir, "artifacts", "*", kind))
+		if err != nil {
+			return r, err
+		}
 		for _, root := range matches {
 			err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 				if err != nil || d.IsDir() || !d.Type().IsRegular() {
-					return nil
+					return err
 				}
 				st, err := d.Info()
 				if err != nil || st.ModTime().After(cutoff) {
-					return nil
+					return err
 				}
 				r.Files++
 				r.Bytes += st.Size()
@@ -438,9 +563,23 @@ func Prune(dataDir string, olderThan time.Duration, dryRun bool) (PruneReport, e
 		}
 	}
 	if !dryRun {
-		if db, err := sql.Open("sqlite", filepath.Join(dataDir, "harness.db")+"?_pragma=busy_timeout(5000)"); err == nil {
-			_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-			db.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		path, custom := controlPath(dataDir)
+		dbPath := kernelPath(dataDir)
+		for _, file := range []string{dbPath, path} {
+			if _, err := os.Stat(file); os.IsNotExist(err) && (file == path && !custom || file == dbPath && dbPath == filepath.Join(dataDir, "harness.db")) {
+				continue
+			} else if err != nil {
+				return r, err
+			}
+			db, err := sql.Open("sqlite", file+"?mode=rw&_pragma=busy_timeout(5000)")
+			if err != nil {
+				return r, err
+			}
+			if err := errors.Join(localstore.CheckpointSQLite(ctx, db), db.Close()); err != nil {
+				return r, err
+			}
 		}
 	}
 	return r, nil
@@ -498,4 +637,15 @@ func areas(m map[string]int64) []string {
 	}
 	sort.Slice(ks, func(i, j int) bool { return m[ks[i]] > m[ks[j]] })
 	return ks
+}
+
+func hasEmbeddedControl(ctx context.Context, db *sql.DB) (bool, error) {
+	var n int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('agent_works','cp_schema_migrations')").Scan(&n); err != nil {
+		return false, err
+	}
+	if n == 1 {
+		return false, errors.New("incomplete embedded control plane")
+	}
+	return n == 2, nil
 }

@@ -22,6 +22,7 @@ import (
 // (HARNESS_LOCAL_CONFIG, default <data dir>/harness.local.json). Every
 // section is optional; an absent file keeps the built-in defaults.
 type LocalFile struct {
+	ArtifactMaxBytes int64 `json:"artifact_max_bytes,omitempty"`
 	// Policy replaces the default risk-class policy with rules. The
 	// framework floor (R2 approval, R3 deny) always applies.
 	Policy *policy.RuleConfig `json:"policy,omitempty"`
@@ -67,6 +68,9 @@ func loadLocalFile(path string, explicit bool) (LocalFile, error) {
 	if err := dec.Decode(&f); err != nil {
 		return f, fmt.Errorf("local config %s: %w", path, err)
 	}
+	if f.ArtifactMaxBytes < 0 {
+		return f, fmt.Errorf("local config: artifact_max_bytes must not be negative")
+	}
 	for i := range f.Triggers {
 		// The desktop runtime has one tenant; a trigger cannot name another.
 		if f.Triggers[i].Tenant != "" && f.Triggers[i].Tenant != tenant {
@@ -87,4 +91,11 @@ func loadLocalFile(path string, explicit bool) (LocalFile, error) {
 		}
 	}
 	return f, nil
+}
+
+func kernelPath(dir string) string {
+	if path := os.Getenv("HARNESS_LOCAL_DB"); path != "" {
+		return path
+	}
+	return filepath.Join(dir, "harness.db")
 }

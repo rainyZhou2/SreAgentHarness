@@ -2,10 +2,14 @@ package localapp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 
+	"golang.org/x/sync/errgroup"
+
 	"go-sre-harness/internal/api"
+	"go-sre-harness/internal/localstore"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/notify"
 	"go-sre-harness/internal/obs"
@@ -13,9 +17,8 @@ import (
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/scheduler"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workengine"
-
-	"golang.org/x/sync/errgroup"
 )
 
 type localWork struct {
@@ -35,22 +38,53 @@ func (w *localWork) run(ctx context.Context) error {
 	return g.Wait()
 }
 
-// buildLocalWork assembles the control plane on a separate SQLite file
-// (<data dir>/controlplane.db) when HARNESS_WORK_ENGINE_ENABLED is set.
+func controlPath(dir string) (string, bool) {
+	if path := os.Getenv("HARNESS_CONTROLPLANE_DB"); path != "" {
+		return path, true
+	}
+	return filepath.Join(dir, "controlplane.db"), false
+}
+
 func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *api.Server, pol policy.Gate,
 	metrics *obs.Metrics, embedder memory.Embedder) (*localWork, error) {
 	flags := workengine.FlagsFromEnv(os.Getenv)
 	if !flags.Engine {
 		return nil, nil
 	}
-	path := os.Getenv("HARNESS_CONTROLPLANE_DB")
-	if path == "" {
-		path = filepath.Join(cfg.DataDir, "controlplane.db")
+	kernel, ok := server.Store.(*localstore.Store)
+	if !ok {
+		return nil, errors.New("local kernel required")
 	}
-	store, err := cpsql.OpenSQLite(path)
+	path, custom := controlPath(cfg.DataDir)
+	_, statErr := os.Stat(path)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, statErr
+	}
+	embedded, err := hasEmbeddedControl(ctx, kernel.SQLite())
 	if err != nil {
 		return nil, err
 	}
+	var store *cpsql.Store
+	var activate func(context.Context, work.RunActivation) error
+	if custom || statErr == nil {
+		if embedded {
+			return nil, errors.New("conflicting embedded and separate control plane databases")
+		}
+		if cfg.DBPath != "" && filepath.Clean(path) == filepath.Clean(cfg.DBPath) {
+			return nil, errors.New("remove HARNESS_CONTROLPLANE_DB to share harness.db")
+		}
+		store, err = cpsql.OpenSQLite(path)
+	} else {
+		path = cfg.DBPath
+		store, err = cpsql.OpenSharedSQLite(ctx, kernel.SQLite())
+		if err == nil {
+			activate = kernel.AuthorizedActivation(store.CheckSharedActivation)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	store.Kernel = kernel
 	exts, err := plugin.BuildAll(ctx, plugin.WorkExt, plugin.NewHost("local", cfg.Log), local.WorkExtensions)
 	if err != nil {
 		store.Close()
@@ -58,7 +92,7 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 	}
 	broker := notify.NewLocal(1024)
 	broker.RegisterMetrics(metrics.Reg)
-	eng, err := workengine.New(workengine.Options{Store: store, Server: server, Policy: pol, Extensions: exts,
+	eng, err := workengine.New(workengine.Options{Store: store, SharedActivation: activate, Server: server, Policy: pol, Extensions: exts,
 		Config: local.Work, Flags: flags, Metrics: metrics.Reg, Log: cfg.Log, Owner: workengine.Owner("local"), Embedder: embedder,
 		WorkBroker: broker})
 	if err != nil {

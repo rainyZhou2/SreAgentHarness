@@ -19,8 +19,8 @@ import (
 const localSubUsage = `usage: harness local [flags]          run the local harness
        harness local init              set up a model provider (writes local.env, tests the key)
        harness local doctor            check the installation
-       harness local backup [-out F]   write a backup archive (no credentials inside)
-       harness local restore FILE      restore a backup (the old data is kept aside)
+       harness local backup [-out F] [-base FULL]   write a backup archive (no credentials inside)
+       harness local restore [-base FULL] FILE      restore a backup (the old data is kept aside)
        harness local prune             delete old replay-only artifacts (-older-than 30d, -yes to apply)
 `
 
@@ -43,6 +43,7 @@ func runLocalSub(ctx context.Context, sub string, args []string, getenv func(str
 		}
 		return localDoctor(ctx, *data, *addr, *offline, getenv, stdout)
 	case "backup":
+		base := fs.String("base", "", "full backup to reuse unchanged artifacts from")
 		out := fs.String("out", "", "archive path (default: ./harness-backup-<time>.tar.gz)")
 		if fs.Parse(args) != nil {
 			return 2
@@ -50,7 +51,7 @@ func runLocalSub(ctx context.Context, sub string, args []string, getenv func(str
 		if *out == "" {
 			*out = "harness-backup-" + time.Now().UTC().Format("20060102T150405Z") + ".tar.gz"
 		}
-		m, err := localapp.Backup(*data, *out)
+		m, err := localapp.BackupWithBase(*data, *out, *base)
 		if err != nil {
 			fmt.Fprintln(stderr, "harness local backup:", err)
 			return 1
@@ -58,11 +59,12 @@ func runLocalSub(ctx context.Context, sub string, args []string, getenv func(str
 		fmt.Fprintf(stdout, "backup written: %s (%d files, %s of data; no tokens or API keys inside)\n", *out, m.Files, localapp.FormatBytes(m.Bytes))
 		return 0
 	case "restore":
+		base := fs.String("base", "", "full backup required by an incremental archive")
 		if fs.Parse(args) != nil || fs.NArg() != 1 {
 			fmt.Fprintln(stderr, "usage: harness local restore [-data DIR] FILE")
 			return 2
 		}
-		prev, m, err := localapp.Restore(*data, fs.Arg(0))
+		prev, m, err := localapp.RestoreWithBase(*data, fs.Arg(0), *base)
 		if err != nil {
 			fmt.Fprintln(stderr, "harness local restore:", err)
 			return 1

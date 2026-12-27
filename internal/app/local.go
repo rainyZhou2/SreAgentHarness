@@ -62,7 +62,7 @@ func RunLocal(ctx context.Context, args []string, getenv func(string) string, st
 		fmt.Fprintln(stderr, "harness local:", err)
 		return 1
 	}
-	cfg := localapp.Config{DataDir: *data, DBPath: filepath.Join(*data, "harness.db"),
+	cfg := localapp.Config{DataDir: *data,
 		HTTPAddr: *addr, TokenFile: tokenFile, Log: log, LockHeld: true,
 		OnReady: func() { fmt.Fprint(stdout, localBanner(*addr, *data, getenv)) }}
 	if err := localapp.Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
