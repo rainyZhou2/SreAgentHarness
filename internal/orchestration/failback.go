@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -54,6 +55,13 @@ func FailbackFact(w work.Work, a action.Record, s FailbackSample, now time.Time)
 	if !s.matches(w, a) || !b.Valid() || !p.Valid() || !r.Valid() || b.Start.Before(a.UpdatedAt) || p.Start.Before(b.End) || r.Start.Before(p.End) || r.End.After(now) || now.Sub(b.Start) > 10*time.Minute {
 		return world.Fact{}, fmt.Errorf("%w: missing or inconsistent failback evidence", work.ErrInvalid)
 	}
+	var st stageState
+	if len(w.StageState) > 0 {
+		stage, ok := w.CurrentStage()
+		if !ok || stage.Type != work.StageVerify || json.Unmarshal(w.StageState, &st) != nil || st.StageID != stage.ID || st.Generation != w.Generation || st.StartedAt.IsZero() || (st.VerificationID != "" && b.Start.Before(st.StartedAt)) {
+			return world.Fact{}, fmt.Errorf("%w: failback evidence does not match current verification", work.ErrInvalid)
+		}
+	}
 	for _, o := range w.Goal.Success.AllOf {
 		if o.ID != work.FailbackObjectiveID || o.TargetRef != s.Subject || o.Optional || o.Kind != outcome.KindState || o.State == nil || !strings.HasPrefix(o.State.Predicate, "failback_") || o.State.Equals != "passed" || o.Freshness <= 0 || now.Sub(r.End) > o.Freshness.D() {
 			continue
@@ -66,7 +74,7 @@ func FailbackFact(w work.Work, a action.Record, s FailbackSample, now time.Time)
 		if b.PrimaryHealthy() && p.Protected() && r.PrimaryHealthy() {
 			value = "passed"
 		}
-		return world.Fact{TenantID: w.TenantID, SubjectRef: s.Subject, Predicate: receiptPredicate(o.State.Predicate, a), Value: value, Source: "failback-probe", TrustTier: world.TrustFirstParty, ObservedAt: r.End, ValidFrom: r.End, EvidenceRef: ref}, nil
+		return world.Fact{TenantID: w.TenantID, SubjectRef: s.Subject, Predicate: verificationPredicate(o.State.Predicate, a, st.VerificationID), Value: value, Source: "failback-probe", TrustTier: world.TrustFirstParty, ObservedAt: r.End, ValidFrom: r.End, EvidenceRef: ref}, nil
 	}
 	return world.Fact{}, fmt.Errorf("%w: missing or stale failback objective", work.ErrInvalid)
 }
@@ -113,21 +121,33 @@ func receiptPredicate(predicate string, a action.Record) string {
 	return receiptPrefix + cpkit.MustHash([]string{predicate, a.TenantID, a.WorkID, fmt.Sprint(a.Generation), a.ID, a.IntentHash})[7:]
 }
 
-type failbackFacts struct {
-	source outcome.StateSource
-	action action.Record
+func verificationPredicate(predicate string, a action.Record, id string) string {
+	if id != "" {
+		predicate = cpkit.MustHash([]string{predicate, id})
+	}
+	return receiptPredicate(predicate, a)
 }
 
-func (d *driver) failbackReader(ctx context.Context, source outcome.StateSource) (failbackFacts, error) {
+func verifiedCorrection(w work.Work, a action.Record) bool {
+	return w.ID == a.WorkID && w.TenantID == a.TenantID && a.Generation == w.Generation && a.State == action.StateVerified && !a.DryRun && a.CompensatesID == ""
+}
+
+type failbackFacts struct {
+	verificationID string
+	source         outcome.StateSource
+	action         action.Record
+}
+
+func (d *driver) failbackReader(ctx context.Context, source outcome.StateSource, verificationID string) (failbackFacts, error) {
 	w := d.w
 	a, err := d.o.Store.LatestWorkAction(ctx, w.TenantID, w.ID)
 	if err != nil && !errors.Is(err, action.ErrNotFound) {
 		return failbackFacts{}, err
 	}
-	if a.Generation != w.Generation || a.State != action.StateVerified || a.DryRun || a.CompensatesID != "" {
+	if !verifiedCorrection(w, a) {
 		a = action.Record{}
 	}
-	return failbackFacts{source: source, action: a}, nil
+	return failbackFacts{source: source, action: a, verificationID: verificationID}, nil
 }
 
 func (f failbackFacts) CurrentFact(ctx context.Context, tenant, subject, predicate string, at time.Time) (outcome.FactValue, bool, error) {
@@ -138,7 +158,7 @@ func (f failbackFacts) CurrentFact(ctx context.Context, tenant, subject, predica
 		if f.action.ID == "" || f.action.TenantID != tenant {
 			return outcome.FactValue{}, false, nil
 		}
-		predicate = receiptPredicate(predicate, f.action)
+		predicate = verificationPredicate(predicate, f.action, f.verificationID)
 	}
 	return f.source.CurrentFact(ctx, tenant, subject, predicate, at)
 }

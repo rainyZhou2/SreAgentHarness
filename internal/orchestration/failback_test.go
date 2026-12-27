@@ -34,6 +34,17 @@ func TestFailbackRequiresBoundSuccessfulRouteCycle(t *testing.T) {
 	if err != nil || f.Value != "passed" || f.ObservedAt != now {
 		t.Fatal(f, err)
 	}
+	retry := w
+	retry.Template.Stages = []work.Stage{{ID: "accept", Type: work.StageVerify}}
+	retry.StageState = mustJSON(stageState{StageID: "accept", Generation: w.Generation, StartedAt: v.Baseline.Start.Add(time.Second), VerificationID: "new"})
+	if _, err := FailbackFact(retry, a, v, now); err == nil {
+		t.Fatal("accepted a baseline from before the verification retry")
+	}
+	retry.StageState = mustJSON(stageState{StageID: "accept", Generation: w.Generation, StartedAt: v.Baseline.Start.Add(-time.Second), VerificationID: "new"})
+	fresh, err := FailbackFact(retry, a, v, now)
+	if err != nil || fresh.Predicate == f.Predicate || fresh.Value != "passed" {
+		t.Fatalf("retry is not isolated: %+v %v", fresh, err)
+	}
 	if _, err := RecheckFact(w, a, RecheckSample{}, now); err == nil {
 		t.Fatal("accepted a legacy check")
 	}

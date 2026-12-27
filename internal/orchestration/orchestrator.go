@@ -315,13 +315,14 @@ func (o *Orchestrator) process(ctx context.Context, w work.Work) {
 
 // stageState is the scratch of the current stage (Work.StageState).
 type stageState struct {
-	StageID    string     `json:"stage_id"`
-	Generation int        `json:"generation"`
-	StartedAt  time.Time  `json:"started_at"`
-	Runs       []stageRun `json:"runs,omitempty"`
-	WatchID    string     `json:"watch_id,omitempty"`
-	ActionID   string     `json:"action_id,omitempty"`
-	Verdict    string     `json:"verdict,omitempty"`
+	VerificationID string     `json:"verification_id,omitempty"`
+	StageID        string     `json:"stage_id"`
+	Generation     int        `json:"generation"`
+	StartedAt      time.Time  `json:"started_at"`
+	Runs           []stageRun `json:"runs,omitempty"`
+	WatchID        string     `json:"watch_id,omitempty"`
+	ActionID       string     `json:"action_id,omitempty"`
+	Verdict        string     `json:"verdict,omitempty"`
 	// Holds are the model-run reservations of a running stage.
 	Holds []quotaHold `json:"holds,omitempty"`
 	// Children are the child Works a children stage spawned.
@@ -1708,13 +1709,13 @@ func (d *driver) verifyStage(ctx context.Context, stage work.Stage, st stageStat
 		attribute.String("work.stage_id", stage.ID)))
 	evaluator := *d.o.Evaluator
 	if w.Template.RequireFailback {
-		reader, err := d.failbackReader(ectx, evaluator.States)
+		reader, err := d.failbackReader(ectx, evaluator.States, st.VerificationID)
 		if err != nil {
 			sp.End()
 			return step{}, err
 		}
 		evaluator.States = reader
-		if prev != nil && prev.EvaluatedAt.Before(reader.action.UpdatedAt) {
+		if prev != nil && (prev.EvaluatedAt.Before(reader.action.UpdatedAt) || prev.EvaluatedAt.Before(st.StartedAt)) {
 			prev = nil
 		}
 	}

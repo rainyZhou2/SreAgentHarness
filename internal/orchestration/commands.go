@@ -384,7 +384,19 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 		if cur.Status != work.StatusBlocked {
 			return work.Work{}, &work.TransitionError{From: cur.Status, To: work.StatusActive}
 		}
+		stage, ok := cur.CurrentStage()
 		switch {
+		case cur.Template.RequireFailback && p.Skip:
+			return work.Work{}, fmt.Errorf("%w: cannot skip a failback stage", work.ErrInvalid)
+		case p.Retry && cur.Template.RequireFailback && ok && cur.Stage == len(cur.Template.Stages)-1 && stage.Type == work.StageVerify:
+			a, err := s.Store.LatestWorkAction(ctx, cur.TenantID, cur.ID)
+			if err != nil {
+				return work.Work{}, err
+			}
+			if !verifiedCorrection(cur, a) {
+				return work.Work{}, fmt.Errorf("%w: verified correction required", work.ErrInvalid)
+			}
+			m.StageState = mustJSON(stageState{StageID: stage.ID, Generation: cur.Generation, StartedAt: now, VerificationID: cpkit.NewID()})
 		case p.Skip:
 			next := cur.Stage + 1
 			m.Stage, m.ClearState = &next, true
