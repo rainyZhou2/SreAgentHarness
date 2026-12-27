@@ -1,0 +1,30 @@
+# Offline rendering data. No registry, credentials or live cluster required.
+image: registry.example/observer@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+config:
+  tenant: example
+  actor: lab
+  subject: service://lab/api
+  target: deployment://lab/api
+  target_uid: test-uid
+  field: route
+  objective: errors
+  review_stage: apply
+  metrics: https://metrics.example.invalid
+  query: service_errors
+  canary: https://canary.example.invalid
+  path: /read
+  expected: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+  samples: 20
+variants:
+  original:
+    value: original
+    image: registry.example/unit@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+  mitigation:
+    value: mitigation
+    image: registry.example/unit@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    digest: sha256:2222222222222222222222222222222222222222222222222222222222222222
+  correction:
+    value: correction
+    image: registry.example/unit@sha256:3333333333333333333333333333333333333333333333333333333333333333
+    digest: sha256:3333333333333333333333333333333333333333333333333333333333333333

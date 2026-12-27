@@ -1,0 +1,8 @@
+# Supply the pinned observer image, full contract and all three variants at install.
+image: ""
+config: {}
+variants: {}
+existingClaim: ""
+storageSize: 1Gi
+# Empty means the release namespace.
+clientNamespace: ""

@@ -1,0 +1,152 @@
+{{- if or (gt (len .Release.Name) 45) (contains "." .Release.Name) -}}
+  {{- fail "Use a release name up to 45 characters without dots" -}}
+{{- end -}}
+{{- $base := printf "exp-%s" .Release.Name -}}
+{{- $observer := printf "%s-observer" $base -}}
+{{- $claim := default (printf "%s-receipts" $base) .Values.existingClaim -}}
+{{- $units := list (dict "name" $observer "role" "observer" "image" .Values.image) -}}
+{{- $variants := list -}}
+{{- $values := dict -}}
+{{- $digests := dict -}}
+{{- range $role := list "original" "mitigation" "correction" -}}
+  {{- $v := index $.Values.variants $role -}}
+  {{- if or (hasKey $values $v.value) (hasKey $digests $v.digest) -}}
+    {{- fail "Each variant needs a distinct value and digest" -}}
+  {{- end -}}
+  {{- $_ := set $values $v.value true -}}
+  {{- $_ := set $digests $v.digest true -}}
+  {{- $urls := list -}}
+  {{- range $index := list 1 2 -}}
+    {{- $name := printf "%s-%s-%d" $base $role $index -}}
+    {{- $urls = append $urls (printf "https://%s:8443" $name) -}}
+    {{- $units = append $units (dict "name" $name "role" "unit" "image" $v.image "value" $v.value "digest" $v.digest) -}}
+  {{- end -}}
+  {{- $variants = append $variants (dict "value" $v.value "digest" $v.digest "urls" $urls) -}}
+{{- end -}}
+{{- $config := mustToJson (set (deepCopy .Values.config) "variants" $variants) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $observer }}
+data:
+  config.json: {{ $config | quote }}
+{{- if not .Values.existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claim }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: {{ .Values.storageSize | quote }}
+{{- end }}
+{{- range $u := $units }}
+{{- $isObserver := eq $u.role "observer" }}
+{{- $labels := dict "app.kubernetes.io/instance" $.Release.Name "app.kubernetes.io/component" $u.role "app.kubernetes.io/name" $u.name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $u.name }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $u.name }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+      {{- if $isObserver }}
+      annotations:
+        checksum/config: {{ $config | sha256sum | quote }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: {{ $u.role }}
+          image: {{ $u.image | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          ports:
+            - {name: https, containerPort: 8443}
+          {{- if $isObserver }}
+          command: ["/harness-observer"]
+          livenessProbe:
+            httpGet: {scheme: HTTPS, path: /healthz, port: https}
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {scheme: HTTPS, path: /readyz, port: https}
+            timeoutSeconds: 3
+          {{- else }}
+          env:
+            - name: SRE_UNIT
+              valueFrom:
+                fieldRef: {fieldPath: metadata.uid}
+            - {name: SRE_VALUE, value: {{ $u.value | quote }}}
+            - {name: SRE_DIGEST, value: {{ $u.digest | quote }}}
+          readinessProbe:
+            tcpSocket: {port: https}
+          {{- end }}
+          volumeMounts:
+            - {name: tls, mountPath: /tls, readOnly: true}
+            {{- if $isObserver }}
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: auth, mountPath: /auth, readOnly: true}
+            - {name: trust, mountPath: /trust, readOnly: true}
+            - {name: receipts, mountPath: /data}
+            {{- end }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $u.name }}-tls
+            defaultMode: 288
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        {{- if $isObserver }}
+        - name: config
+          configMap: {name: {{ $observer }}}
+        - name: auth
+          secret:
+            secretName: {{ $base }}-auth
+            defaultMode: 288
+            items: [{key: token, path: token}]
+        - name: trust
+          secret:
+            secretName: {{ $base }}-trust
+            defaultMode: 288
+            items: [{key: ca.crt, path: ca.crt}]
+        - name: receipts
+          persistentVolumeClaim: {claimName: {{ $claim | quote }}}
+        {{- end }}
+{{- end }}
