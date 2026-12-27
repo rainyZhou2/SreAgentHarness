@@ -152,6 +152,11 @@ func TestLifecycleIgnoresForeignAndUnverifiedActions(t *testing.T) {
 func lifecycleIncident(t *testing.T, h *harness, g LifecycleGrant) work.Work {
 	t.Helper()
 	spec := &outcome.Spec{AllOf: []outcome.Objective{{ID: g.Objective, Kind: outcome.KindMetric, TargetRef: g.Subject, Window: cpkit.Duration(15 * time.Second), Metric: &outcome.MetricExpr{Source: "metrics", Query: "rate", Operator: outcome.OpLTE, Threshold: 0.01, Aggregate: outcome.AggAll}}}}
+	m := spec.AllOf[0].Metric
+	m.Experiment = g.Measure
+	if g.Measure == outcome.RequestsPerSecond {
+		m.Operator, m.Threshold = outcome.OpGTE, 20
+	}
 	w, _, err := h.svc.Create(h.ctx, CreateRequest{TenantID: "tenant", ActorID: "caller", Kind: work.KindIncident, Title: "incident", TemplateID: g.IncidentTemplate, IdempotencyKey: cpkit.NewID(), Goal: work.GoalSpec{Intent: "recover", SubjectRefs: []string{g.Subject, g.Target}, Success: spec, Constraints: work.Constraints{ProductionWrites: work.WritesApprovalRequired}}})
 	if err != nil {
 		t.Fatal(err)
@@ -485,4 +490,52 @@ func expireLifecycleClaim(t *testing.T, h *harness, w work.Work) {
 		t.Fatal(err)
 	}
 
+}
+
+func TestPerformanceLifecycle(t *testing.T) {
+	for _, measure := range []string{outcome.LatencyP95Seconds, outcome.RequestsPerSecond} {
+		t.Run(measure, func(t *testing.T) {
+			h, g := lifecycleFixture(t)
+			g.Measure = measure
+			w := lifecycleIncident(t, h, g)
+			bad, good := 0.3, 0.005
+			if measure == outcome.RequestsPerSecond {
+				bad, good = 10, 40
+			}
+			adapter := lifecycleProbe{
+				observe: func(_ context.Context, r LifecycleRequest) (BreachMeasurement, error) {
+					if r.Measure != measure {
+						t.Fatal("unbound measure")
+					}
+					return BreachMeasurement{ObservedAt: r.DispatchedAt, Value: &bad, Measure: measure}, nil
+				},
+				measure: func(_ context.Context, r LifecycleRequest, q TrialRequest) (TrialMeasurement, error) {
+					start := h.clock.Now()
+					h.clock.Add(time.Second)
+					arm := func(v string, m *float64) evidence.TrialArm {
+						return evidence.TrialArm{Value: v, Unit: cpkit.NewID(), Digest: cpkit.MustHash(v), Input: cpkit.MustHash("load"), Samples: 50, Measurement: m}
+					}
+					return TrialMeasurement{Context: cpkit.MustHash("test"), Trial: evidence.MatchedTrial{Start: start, End: h.clock.Now(), ControlFirst: q.ControlFirst, Candidate: arm(r.Diff.Before, &bad), Control: arm(r.Diff.After, &good)}}, nil
+				}}
+			l, err := NewLifecycle(h.svc, w.TenantID, "verifier", []LifecycleGrant{g}, adapter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = l.Advance(h.ctx, w.ID); err != nil {
+				t.Fatal(err)
+			}
+			hs, err := h.store.ListHypotheses(h.ctx, w.TenantID, w.ID)
+			if err != nil || len(hs) != 1 || hs[0].Decision == nil || hs[0].Decision.Verdict != evidence.DecisionConfirmed {
+				t.Fatal(hs, err)
+			}
+			a, err := h.store.LatestWorkAction(h.ctx, w.TenantID, w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.grants[0].Measure = ""
+			if _, ok := l.authorized(w, a); ok {
+				t.Fatal("performance accepted as error ratio")
+			}
+		})
+	}
 }

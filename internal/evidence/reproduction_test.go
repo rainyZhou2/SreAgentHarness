@@ -1,10 +1,12 @@
 package evidence
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/outcome"
 )
 
 func TestControlledReproduction(t *testing.T) {
@@ -53,6 +55,37 @@ func TestControlledReproduction(t *testing.T) {
 		mutate(&bad.Trials[1])
 		if _, err := bad.Evidence(change, at); err == nil {
 			t.Fatalf("invalid proof %+v", bad)
+		}
+	}
+}
+
+func TestPerformanceReproductionRejectsWeakContrasts(t *testing.T) {
+	now := time.Now()
+	c := Intervention{Scope: DecisionScope{"t", "w", 1}, ActionID: "id", Target: "app", Field: "cache", Before: "off", After: "on", VerifiedAt: now.Add(-time.Minute)}
+	bad, good := 0.2, 0.1
+	p := Reproduction{Objective: "latency", Performance: &outcome.Performance{Measure: outcome.LatencyP95Seconds, Operator: "lt", Threshold: bad, Observed: bad}, Context: cpkit.MustHash("context")}
+	arm := func(id, v string, n *float64) TrialArm {
+		return TrialArm{Unit: id, Value: v, Digest: cpkit.MustHash(v), Input: cpkit.MustHash("request"), Samples: 20, Measurement: n}
+	}
+	for i := range p.Trials {
+		start := now.Add(time.Duration(i-2) * time.Second)
+		p.Trials[i] = MatchedTrial{Start: start, End: start.Add(time.Second), ControlFirst: i == 1, Candidate: arm(cpkit.NewID(), "off", &bad), Control: arm(cpkit.NewID(), "on", &good)}
+	}
+	if _, err := p.Evidence(c, now); err != nil {
+		t.Fatal(err)
+	}
+	nan := math.NaN()
+	for _, change := range []func(*MatchedTrial){
+		func(t *MatchedTrial) { t.Control.Measurement = &bad },
+		func(t *MatchedTrial) { t.Candidate.Measurement = &good },
+		func(t *MatchedTrial) { t.Candidate.Measurement = &nan },
+		func(t *MatchedTrial) { t.Control.Measurement = nil },
+		func(t *MatchedTrial) { t.Candidate.Failures++ },
+	} {
+		x := p
+		change(&x.Trials[1])
+		if _, err := x.Evidence(c, now); err == nil {
+			t.Fatal("weak contrast accepted")
 		}
 	}
 }

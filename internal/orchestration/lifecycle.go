@@ -224,7 +224,7 @@ func (v *lifecycleVisit) request() LifecycleRequest {
 	a, w, g := v.a, v.w, v.grant
 	return LifecycleRequest{Tenant: w.TenantID, Actor: v.actor, Environment: g.Environment, WorkID: w.ID, Generation: w.Generation,
 		ActionID: a.ID, IntentHash: a.IntentHash, Subject: g.Subject, Target: a.TargetRef, TargetUID: a.TargetUID,
-		Version: a.Inspect.ObservedVersion, Objective: g.Objective, Diff: a.Preflight.Preview.Diffs[0],
+		Version: a.Inspect.ObservedVersion, Objective: g.Objective, Measure: g.Measure, Diff: a.Preflight.Preview.Diffs[0],
 		CreatedAt: w.CreatedAt, DispatchedAt: *a.DispatchedAt, VerifiedAt: a.UpdatedAt, IdempotencyKey: v.progress.Key, Fence: v.seq}
 }
 
@@ -236,7 +236,7 @@ func (v *lifecycleVisit) experiment(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, ok := breachedRatio(w, g.Objective, b.Ratio); !ok || b.ObservedAt.Before(r.CreatedAt) || b.ObservedAt.After(r.DispatchedAt) {
+		if _, ok := experimentBreach(w, g.Objective, b); !ok || b.Measure != g.Measure || b.ObservedAt.Before(r.CreatedAt) || b.ObservedAt.After(r.DispatchedAt) {
 			return evidence.ErrInvalid
 		}
 		p.Breach = &b
@@ -245,7 +245,7 @@ func (v *lifecycleVisit) experiment(ctx context.Context) error {
 		}
 	}
 	if p.Claim == "" {
-		h, err := v.service.RunExperiment(ctx, v.tenant, v.a.ID, g.Objective, p.Breach.Ratio, v.measure)
+		h, err := v.service.runExperiment(ctx, v.tenant, v.a.ID, g.Objective, *p.Breach, v.measure)
 		if err != nil {
 			return err
 		}

@@ -52,7 +52,12 @@ func (s *Service) RecordReproduction(ctx context.Context, tenant, actionID strin
 	if err != nil {
 		return zero, err
 	}
-	if !matchesFailureObjective(w, proof) {
+	if p := proof.Performance; p != nil {
+		bound, ok := experimentBreach(w, proof.Objective, BreachMeasurement{Measure: p.Measure, Value: &p.Observed, Ratio: proof.ObservedRatio})
+		if !ok || bound == nil || *bound != *p {
+			return zero, fmt.Errorf("%w: performance proof does not match objective", evidence.ErrInvalid)
+		}
+	} else if !matchesFailureObjective(w, proof) {
 		return zero, fmt.Errorf("%w: experiment must reproduce a breached error ratio objective", evidence.ErrInvalid)
 	}
 	now := s.Clock.Now().UTC()

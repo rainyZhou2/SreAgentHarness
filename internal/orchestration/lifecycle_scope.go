@@ -10,6 +10,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
 )
 
@@ -20,6 +21,7 @@ var (
 )
 
 type LifecycleGrant struct {
+	Measure            string         `json:"measure,omitempty"`
 	Environment        string         `json:"environment"`
 	IncidentTemplate   string         `json:"incident_template"`
 	IncidentVersion    int            `json:"incident_version"`
@@ -40,6 +42,7 @@ type LifecycleGrant struct {
 }
 
 type LifecycleRequest struct {
+	Measure           string            `json:"measure,omitempty"`
 	Tenant            string            `json:"tenant"`
 	Actor             string            `json:"actor"`
 	Environment       string            `json:"environment"`
@@ -63,6 +66,8 @@ type LifecycleRequest struct {
 }
 
 type BreachMeasurement struct {
+	Measure    string    `json:"measure,omitempty"`
+	Value      *float64  `json:"value,omitempty"`
 	ObservedAt time.Time `json:"observed_at"`
 	Ratio      float64   `json:"ratio"`
 }
@@ -107,7 +112,7 @@ func (g LifecycleGrant) valid(s *Service) bool {
 	if verify == nil || verify.RecheckEvery <= 0 || verify.RecheckEvery.D() >= min(g.StableFor.D()/2, time.Minute) {
 		return false
 	}
-	return ok && inc.Kind == work.KindIncident && inc.RequireMachineSuccess && inc.Version == g.IncidentVersion &&
+	return (g.Measure == "" || g.Measure == outcome.LatencyP95Seconds || g.Measure == outcome.RequestsPerSecond) && ok && inc.Kind == work.KindIncident && inc.RequireMachineSuccess && inc.Version == g.IncidentVersion &&
 		fix.Kind == work.KindRequest && fix.Version == g.CorrectionVersion &&
 		g.IncidentBefore != g.IncidentAfter && g.IncidentBefore != g.CorrectionAfter && g.IncidentAfter != g.CorrectionAfter &&
 		proposalAllowed(inc, "", g.Action) && proposalAllowed(fix, "", g.Action) &&
@@ -163,7 +168,7 @@ func (l *Lifecycle) authorized(w work.Work, a action.Record) (LifecycleGrant, bo
 			if d.Before != g.IncidentBefore || d.After != g.IncidentAfter || w.Template.ID != g.IncidentTemplate || w.Template.Version != g.IncidentVersion || w.Status != work.StatusSucceeded || w.ClosedAt == nil || !now.Before(w.ClosedAt.Add(g.DueAfter.D())) {
 				continue
 			}
-			if o, ok := ratioObjective(w, g.Objective); ok && o.TargetRef == g.Subject {
+			if o, ok := experimentObjective(w, g.Objective, g.Measure); ok && o.TargetRef == g.Subject {
 				return g, true
 			}
 		case work.KindRequest:

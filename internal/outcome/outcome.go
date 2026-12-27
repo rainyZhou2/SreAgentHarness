@@ -74,6 +74,7 @@ const (
 
 // MetricExpr compares a deterministic metric query over a window.
 type MetricExpr struct {
+	Experiment string `json:"experiment,omitempty"`
 	// Source names a registered metric source (e.g. "prometheus-prod").
 	Source string `json:"source"`
 	// Query is the source-specific query (or a query reference resolved by
@@ -212,6 +213,9 @@ func (o *Objective) normalize() error {
 			return invalid("objective %s: unknown operator %q", o.ID, m.Operator)
 		}
 		m.Operator = op
+		if m.Experiment != "" && !(Performance{Measure: m.Experiment, Operator: op, Threshold: m.Threshold}).Valid() {
+			return invalid("objective %s: experiment must match the metric direction and threshold", o.ID)
+		}
 		switch m.Aggregate {
 		case "":
 			m.Aggregate = AggAll

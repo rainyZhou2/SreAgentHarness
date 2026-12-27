@@ -48,6 +48,10 @@ func measureTrials(ctx context.Context, c evidence.Intervention, run MeasureTria
 }
 
 func (s *Service) RunExperiment(ctx context.Context, tenant, actionID, objective string, observed float64, run MeasureTrial) (evidence.Hypothesis, error) {
+	return s.runExperiment(ctx, tenant, actionID, objective, BreachMeasurement{Ratio: observed}, run)
+}
+
+func (s *Service) runExperiment(ctx context.Context, tenant, actionID, objective string, b BreachMeasurement, run MeasureTrial) (evidence.Hypothesis, error) {
 	var zero evidence.Hypothesis
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -63,32 +67,52 @@ func (s *Service) RunExperiment(ctx context.Context, tenant, actionID, objective
 	if err != nil {
 		return zero, err
 	}
-	if _, ok := breachedRatio(w, objective, observed); !ok {
-		return zero, fmt.Errorf("%w: experiment requires a breached ratio objective", evidence.ErrInvalid)
+	perf, ok := experimentBreach(w, objective, b)
+	if !ok {
+		return zero, fmt.Errorf("%w: experiment requires a breached objective", evidence.ErrInvalid)
 	}
 	p, err := measureTrials(ctx, c, run)
 	if err != nil {
 		return zero, err
 	}
-	p.Objective, p.ObservedRatio = objective, observed
+	p.Objective, p.ObservedRatio, p.Performance = objective, b.Ratio, perf
 	return s.RecordReproduction(ctx, tenant, actionID, p)
 }
 
 func breachedRatio(w work.Work, objective string, observed float64) (float64, bool) {
-	o, ok := ratioObjective(w, objective)
+	o, ok := experimentObjective(w, objective, "")
 	if !ok || !(observed > 0 && observed <= 1) {
 		return 0, false
 	}
 	return o.Metric.Threshold, observed > o.Metric.Threshold
 }
 
-func ratioObjective(w work.Work, objective string) (outcome.Objective, bool) {
+func experimentBreach(w work.Work, objective string, b BreachMeasurement) (*outcome.Performance, bool) {
+	if b.Measure == "" {
+		_, ok := breachedRatio(w, objective, b.Ratio)
+		return nil, ok && b.Value == nil
+	}
+	o, ok := experimentObjective(w, objective, b.Measure)
+	if !ok || b.Value == nil || b.Ratio != 0 {
+		return nil, false
+	}
+	p := &outcome.Performance{Measure: b.Measure, Operator: o.Metric.Operator, Threshold: o.Metric.Threshold, Observed: *b.Value}
+	return p, p.Breached()
+}
+
+func experimentObjective(w work.Work, objective, measure string) (outcome.Objective, bool) {
 	if w.Kind != work.KindIncident || w.Goal.Success == nil {
 		return outcome.Objective{}, false
 	}
 	for _, o := range w.Goal.Success.AllOf {
 		if o.ID == objective && o.Kind == outcome.KindMetric && o.Metric != nil && !o.Optional {
 			m := o.Metric
+			if m.Experiment != measure {
+				return o, false
+			}
+			if measure != "" {
+				return o, (outcome.Performance{Measure: measure, Operator: m.Operator, Threshold: m.Threshold}).Valid()
+			}
 			return o, m.Operator == outcome.OpLTE && m.Threshold >= 0 && m.Threshold < 1
 		}
 	}
