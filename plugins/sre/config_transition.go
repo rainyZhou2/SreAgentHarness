@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"go-sre-harness/internal/action"
@@ -91,7 +93,7 @@ func (s configChanges) collect(ctx context.Context, _ time.Time) (capability.Obs
 
 func (s configChanges) tool() tools.Tool {
 	return &tools.Func{Desc: tools.Descriptor{Name: "k8s.config_options", Version: "1", Risk: domain.RiskR0, Trust: "T2", Source: "native", TargetArg: "target",
-		Description: "List currently available config.transition changes for an authorized ConfigMap. Options are capabilities, not diagnoses. Propose only with supporting observations; args are key, from, to.",
+		Description: "List currently available config.transition changes for an authorized ConfigMap. Options are capabilities, not diagnoses. Propose only with supporting observations; copy key, from and to verbatim from a single option. The key is a literal ConfigMap key, without any added field path prefix.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"target":{"type":"string"}},"required":["target"],"additionalProperties":false}`)}, Fn: func(ctx context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
 		var arg struct{ Target string }
 		if len(args) > 1024 || domain.CheckDecisionJSON(args) != nil || json.Unmarshal(args, &arg) != nil {
@@ -118,6 +120,8 @@ func (s configChanges) Descriptor() action.Descriptor {
 		IdempotencyMode: action.IdemQueryBeforeRetry, SupportsDryRun: true, VersionFact: "resource_version", BlastRadius: "single_config_key", Timeout: 20 * time.Second}
 }
 
+var errConfigFieldPath = errors.New("proposal used a preview field path in place of a config key")
+
 func (s configChanges) transition(p action.Plan) (ConfigTransition, error) {
 	var args struct{ Key, From, To string }
 	d := json.NewDecoder(bytes.NewReader(p.Args))
@@ -126,7 +130,16 @@ func (s configChanges) transition(p action.Plan) (ConfigTransition, error) {
 		return ConfigTransition{}, capability.NotApplied("invalid config change")
 	}
 	v := ConfigTransition{p.TargetRef, args.Key, args.From, args.To}
-	if !slices.Contains(s.rules, v) || p.TargetUID == "" || p.TargetVersion == "" {
+	if p.TargetUID == "" || p.TargetVersion == "" {
+		return ConfigTransition{}, capability.NotApplied("missing config identity")
+	}
+	if !slices.Contains(s.rules, v) {
+		if key, ok := strings.CutPrefix(v.Key, "data."); ok && !slices.ContainsFunc(s.rules, func(r ConfigTransition) bool { return r.Target == v.Target && r.Key == v.Key }) {
+			v.Key = key
+			if slices.Contains(s.rules, v) {
+				return ConfigTransition{}, errConfigFieldPath
+			}
+		}
 		return ConfigTransition{}, capability.NotApplied("missing config authorization or pin")
 	}
 	return v, nil
@@ -150,6 +163,9 @@ func (s configChanges) check(ctx context.Context, p action.Plan) (ConfigTransiti
 func (s configChanges) Preflight(ctx context.Context, p action.Plan) (action.PreflightResult, error) {
 	a, _, err := s.check(ctx, p)
 	if err != nil {
+		if errors.Is(err, errConfigFieldPath) {
+			return action.PreflightResult{InvalidArguments: true, Reasons: []string{errConfigFieldPath.Error()}}, nil
+		}
 		return refused("config scope or current state could not be verified"), nil
 	}
 	return action.PreflightResult{

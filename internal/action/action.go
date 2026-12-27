@@ -135,6 +135,8 @@ type Descriptor struct {
 
 // PreflightResult is a read-only check of a plan.
 type PreflightResult struct {
+	InvalidArguments bool `json:"invalid_arguments,omitempty"`
+
 	// ResolvedEffectHash binds executor defaults that depend on mutable
 	// provider state. The executor must check it again before writing.
 	ResolvedEffectHash string `json:"resolved_effect_hash,omitempty"`

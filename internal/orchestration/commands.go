@@ -328,6 +328,20 @@ func (s *Service) Command(ctx context.Context, req CommandRequest) (work.Work, e
 		idx := cur.Stage
 		if req.Type == work.CmdReopen {
 			idx = 0
+		} else if p.Stage == "" && cur.Status == work.StatusBlocked && proposalSource(&cur, idx) {
+			records, err := s.Store.ListActions(ctx, cur.TenantID, cur.ID)
+			if err != nil {
+				return work.Work{}, err
+			}
+			for _, r := range records {
+				if r.Generation != cur.Generation || r.StageID != cur.Template.Stages[cur.Stage].ID {
+					continue
+				}
+				if !rejectedBeforeDispatch(&cur, r) {
+					return work.Work{}, fmt.Errorf("%w: action requires review before replanning", work.ErrInvalid)
+				}
+				idx = cur.Stage - 1
+			}
 		}
 		if p.Stage != "" {
 			i, ok := cur.Template.Index(p.Stage)

@@ -802,7 +802,7 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 			return d.block(fmt.Sprintf("cost budget exceeded (%.2f USD >= %.2f USD)", float64(w.CostMicros)/1e6, max)), nil
 		}
 		var prior []action.Record
-		if w.Replans > 0 && w.Generation > 1 && w.Kind == work.KindIncident {
+		if w.Replans > 0 && w.Generation > 1 && (w.Kind == work.KindIncident || proposalSource(w, w.Stage+1)) {
 			records, err := d.o.Store.ListActions(ctx, w.TenantID, w.ID)
 			if err != nil {
 				return step{}, err
@@ -1487,6 +1487,9 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 	ap := map[string]any{"action_id": rec.ID, "state": rec.State}
 	switch rec.State {
 	case action.StateRejected:
+		if canReassess(w, rec) {
+			return d.fail(stage, spec.FromProposal, "proposal arguments were invalid at preflight"), nil
+		}
 		return d.fail(stage, stage.OnFailure, "action rejected: "+rec.Reason), nil
 	case action.StateWaitingApproval:
 		deadline := rec.ExpiresAt

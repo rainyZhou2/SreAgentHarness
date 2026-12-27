@@ -104,12 +104,13 @@ type ActionSpec struct {
 	// Target is a resource ref template (default ${subject}).
 	Target string          `json:"target,omitempty"`
 	Args   json.RawMessage `json:"args,omitempty"`
-	// FromProposal names a run stage whose result may propose
-	// {"proposed_action":{"name","target","args"}}; the proposal is only
-	// used when its name is in Allowed and its target is a Work subject.
-	FromProposal   string                  `json:"from_proposal,omitempty"`
-	Allowed        []string                `json:"allowed,omitempty"`
-	TargetByAction map[string]ActionTarget `json:"target_by_action,omitempty"`
+	// Reassessment starts a new generation before dispatch. A rejected
+	// approval or an uncertain write must never trigger it. The proposal
+	// source must immediately precede this action.
+	ReassessInvalidProposal bool                    `json:"reassess_invalid_proposal,omitempty"`
+	FromProposal            string                  `json:"from_proposal,omitempty"`
+	Allowed                 []string                `json:"allowed,omitempty"`
+	TargetByAction          map[string]ActionTarget `json:"target_by_action,omitempty"`
 	// Effect verifies that the action took effect (separate from the Work
 	// outcome).
 	Effect *outcome.Spec `json:"effect,omitempty"`
@@ -446,6 +447,9 @@ func (t *Template) Normalize() error {
 			}
 		}
 		if s.Type == StageAction && s.Action.FromProposal != "" {
+			if s.Action.ReassessInvalidProposal && (i == 0 || t.Stages[i-1].ID != s.Action.FromProposal) {
+				return invalidf("stage %s: reassessment requires the immediately preceding proposal stage", s.ID)
+			}
 			if j, ok := index[s.Action.FromProposal]; !ok || j >= i || (t.Stages[j].Type != StageRun && t.Stages[j].Type != StageAgents) {
 				return invalidf("stage %s: from_proposal must name an earlier run or agents stage", s.ID)
 			}
@@ -537,6 +541,8 @@ func (s *Stage) normalize(l *Limits) error {
 	case StageAction:
 		a := s.Action
 		switch {
+		case a.ReassessInvalidProposal && (a.FromProposal == "" || len(a.Args) != 0):
+			return fmt.Errorf("reassessment requires arguments from a proposal")
 		case a.Name == "" && a.FromProposal == "":
 			return fmt.Errorf("action.name or action.from_proposal is required")
 		case a.FromProposal != "" && len(a.Allowed) == 0:

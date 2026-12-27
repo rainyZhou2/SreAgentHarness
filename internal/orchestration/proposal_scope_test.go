@@ -39,3 +39,33 @@ func TestReplanObservationScope(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestReassessmentRequiresUnexecutedInvalidProposal(t *testing.T) {
+	spec := &work.ActionSpec{FromProposal: "inspect", ReassessInvalidProposal: true}
+	w := work.Work{Stage: 1, Generation: 1, Template: work.Template{Stages: []work.Stage{{ID: "inspect", Type: work.StageAgents}, {ID: "apply", Type: work.StageAction, Action: spec}}}}
+	a := action.Record{State: action.StateRejected, Plan: action.Plan{Generation: 1, RunID: "run", StageID: "apply", TargetRef: "target"}, Preflight: &action.PreflightResult{InvalidArguments: true}}
+	if !canReassess(&w, a) {
+		t.Fatal("expected one fresh assessment")
+	}
+	for _, change := range []func(*work.Work, *action.Record){
+		func(w *work.Work, a *action.Record) { w.Replans = 1 },
+		func(w *work.Work, a *action.Record) { w.Stage = 0 },
+		func(w *work.Work, a *action.Record) { a.Generation = 2 },
+		func(w *work.Work, a *action.Record) { a.MayHaveDispatched = true },
+		func(w *work.Work, a *action.Record) { a.ApprovalLog = []action.Approval{{Decision: "rejected"}} },
+		func(w *work.Work, a *action.Record) { a.Preflight = nil },
+		func(w *work.Work, a *action.Record) { a.Preflight = &action.PreflightResult{Allowed: true} },
+		func(w *work.Work, a *action.Record) { a.Preflight = &action.PreflightResult{} },
+		func(w *work.Work, a *action.Record) { a.State = action.StateFailed },
+	} {
+		task, record := w, a
+		change(&task, &record)
+		if canReassess(&task, record) {
+			t.Error("unsafe reassessment")
+		}
+	}
+	spec.ReassessInvalidProposal = false
+	if canReassess(&w, a) {
+		t.Fatal("unexpected implicit retry")
+	}
+}

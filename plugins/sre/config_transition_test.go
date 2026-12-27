@@ -133,3 +133,26 @@ func TestConfigTransition(t *testing.T) {
 		t.Fatal("recreated")
 	}
 }
+
+func TestConfigProposalNeverRewritesFieldPaths(t *testing.T) {
+	const target = "configmap://ops/routing"
+	s := configChanges{rules: []ConfigTransition{{target, "mode", "a", "b"}}}
+	plan := action.Plan{TargetRef: target, TargetUID: "uid", TargetVersion: "2", Args: json.RawMessage(`{"key":"data.mode","from":"a","to":"b"}`)}
+	pf, err := s.Preflight(t.Context(), plan)
+	if err != nil || pf.Allowed || !pf.InvalidArguments {
+		t.Fatalf("expected a new proposal, got %+v %v", pf, err)
+	}
+	if _, err := s.transition(plan); err == nil {
+		t.Fatal("path bypassed authorization")
+	}
+	plan.Args = json.RawMessage(`{"key":"data.mode","from":"a","to":"x"}`)
+	pf, err = s.Preflight(t.Context(), plan)
+	if err != nil || pf.Allowed || pf.InvalidArguments {
+		t.Fatalf("out-of-policy change marked repairable: %+v %v", pf, err)
+	}
+	s.rules = append(s.rules, ConfigTransition{target, "data.mode", "a", "x"})
+	got, err := s.transition(plan)
+	if err != nil || got.Key != "data.mode" {
+		t.Fatalf("altered literal key: %+v %v", got, err)
+	}
+}

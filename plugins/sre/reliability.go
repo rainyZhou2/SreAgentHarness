@@ -10,6 +10,7 @@ import (
 func DependencyIncidentTemplate() work.Template {
 	t := ServiceReleaseIncidentTemplate()
 	t.ID = "service-dependency-incident"
+	t.Stages[1].Action.ReassessInvalidProposal = true
 	t.Stages[1].Action.Allowed = append(t.Stages[1].Action.Allowed, "config.transition")
 	for i := range t.Stages[0].Agents {
 		a := &t.Stages[0].Agents[i]
@@ -49,9 +50,9 @@ Use the controlled finding and current configuration.
 Investigate fresh evidence.
 Propose only a justified preventive change within authorization, or abstain if the cause, safety, or verification plan is uncertain.
 State residual risks and cite observations.
-For config.transition choose exact key, from and to from k8s.config_options.
+For config.transition copy key, from and to verbatim from one current k8s.config_options result. Do not add a field path prefix to the key.
 Never perform a direct write.`}}}},
-			{ID: "correct", Phase: "mitigate", Type: work.StageAction, Action: &work.ActionSpec{FromProposal: "assess", Allowed: []string{"config.transition"}}},
+			{ID: "correct", Phase: "mitigate", Type: work.StageAction, Action: &work.ActionSpec{FromProposal: "assess", ReassessInvalidProposal: true, Allowed: []string{"config.transition"}}},
 			{ID: "accept", Phase: "verify", Type: work.StageVerify, Verify: &work.VerifySpec{RecheckEvery: cpkit.Duration(15 * time.Second), Timeout: cpkit.Duration(30 * time.Minute)}},
 		}}
 }

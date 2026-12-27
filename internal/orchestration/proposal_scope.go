@@ -42,8 +42,12 @@ func priorMitigations(generation int, records []action.Record, scope []string) s
 		State  action.State `json:"state"`
 	}
 	var prior []mitigation
+	var invalid bool
 	for _, r := range records {
 		if r.Generation == generation-1 && slices.Contains(scope, r.TargetRef) {
+			if r.State == action.StateRejected && r.Preflight != nil && r.Preflight.InvalidArguments {
+				invalid = true
+			}
 			prior = append(prior, mitigation{r.ActionName, r.TargetRef, r.State})
 		}
 	}
@@ -54,5 +58,30 @@ func priorMitigations(generation int, records []action.Record, scope []string) s
 	if err != nil {
 		return ""
 	}
-	return "\nThis investigation was reopened. Check current impact and competing explanations before proposing another change. An applied change alone does not establish recovery. Prior actions follow.\n" + untrusted.Wrap("source=work.prior_actions trust=T4", string(data)).Text
+	hint := ""
+	if invalid {
+		hint = "\nPreflight refused malformed proposal arguments. Inspect current options again. Copy the exact argument names and values from one authorized option or abstain. A field path in a change preview may differ from the input key."
+	}
+	return hint + "\nThis investigation was reopened. Check current impact and competing explanations before proposing another change. An applied change alone does not establish recovery. Prior actions follow.\n" + untrusted.Wrap("source=work.prior_actions trust=T4", string(data)).Text
+}
+
+func proposalSource(w *work.Work, stage int) bool {
+	if stage <= 0 || stage >= len(w.Template.Stages) {
+		return false
+	}
+	current := w.Template.Stages[stage]
+	a := current.Action
+	return current.Type == work.StageAction && a != nil && a.FromProposal != "" && len(a.Args) == 0 && a.FromProposal == w.Template.Stages[stage-1].ID
+}
+
+func rejectedBeforeDispatch(w *work.Work, r action.Record) bool {
+	return proposalSource(w, w.Stage) && w.Template.Stages[w.Stage].ID == r.StageID &&
+		r.State == action.StateRejected && r.Generation == w.Generation && r.RunID != "" &&
+		r.CompensatesID == "" && !r.MayHaveDispatched && r.DispatchedAt == nil &&
+		len(r.ApprovalLog) == 0 && r.Preflight != nil && !r.Preflight.Allowed
+}
+
+func canReassess(w *work.Work, r action.Record) bool {
+	return w.Replans == 0 && rejectedBeforeDispatch(w, r) && r.Preflight.InvalidArguments &&
+		w.Template.Stages[w.Stage].Action.ReassessInvalidProposal
 }

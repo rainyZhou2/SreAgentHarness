@@ -380,6 +380,7 @@ func (rt *Runtime) Propose(ctx context.Context, req ProposeRequest) (out Record,
 		case err != nil:
 			reasons = append(reasons, "preflight failed: "+cpkit.Truncate(err.Error(), 300))
 		case !xp.Allowed:
+			pf.InvalidArguments = xp.InvalidArguments
 			reasons = append(reasons, xp.Reasons...)
 			if len(xp.Reasons) == 0 {
 				reasons = append(reasons, "preflight refused")
