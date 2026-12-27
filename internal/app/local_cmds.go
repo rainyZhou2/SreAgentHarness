@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/localapp"
+	"go-sre-harness/internal/localcli"
 )
 
 const localSubUsage = `usage: harness local [flags]          run the local harness
@@ -21,6 +22,7 @@ const localSubUsage = `usage: harness local [flags]          run the local harne
        harness local doctor            check the installation
        harness local backup [-out F] [-base FULL]   write a backup archive (no credentials inside)
        harness local restore [-base FULL] FILE      restore a backup (the old data is kept aside)
+       harness local merge -out NEW_DIR   combine offline databases in a new directory without credentials
        harness local prune             delete old replay-only artifacts (-older-than 30d, -yes to apply)
 `
 
@@ -42,6 +44,8 @@ func runLocalSub(ctx context.Context, sub string, args []string, getenv func(str
 			return 2
 		}
 		return localDoctor(ctx, *data, *addr, *offline, getenv, stdout)
+	case "merge":
+		return localcli.Merge(ctx, args, *data, stdout, stderr)
 	case "backup":
 		base := fs.String("base", "", "full backup to reuse unchanged artifacts from")
 		out := fs.String("out", "", "archive path (default: ./harness-backup-<time>.tar.gz)")

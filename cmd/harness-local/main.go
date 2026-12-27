@@ -10,10 +10,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
+
 	"syscall"
 
 	"go-sre-harness/internal/localapp"
+	"go-sre-harness/internal/localcli"
 	// The v2 simulator (work_extensions: ["sre-sim"]); no external services.
 	_ "go-sre-harness/plugins/srework"
 )
@@ -22,13 +23,11 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	dataDir := os.Getenv("HARNESS_LOCAL_DATA")
-	if dataDir == "" {
-		if dir, err := os.UserConfigDir(); err == nil {
-			dataDir = filepath.Join(dir, "sre-harness-desktop", "local")
-		} else {
-			dataDir = filepath.Join(os.TempDir(), "sre-harness-local")
-		}
+	dataDir := localapp.DataDirFromEnv(os.Getenv)
+	if len(os.Args) > 1 && os.Args[1] == "merge" {
+		code := localcli.Merge(ctx, os.Args[2:], dataDir, os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
 	}
 	cfg := localapp.Config{
 		DataDir:   dataDir,
