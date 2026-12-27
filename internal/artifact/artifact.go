@@ -48,16 +48,76 @@ func parseRef(scheme, tenantID, ref string) (string, error) {
 
 // FS is a filesystem-backed store suitable for single-node deployments and
 // development; production uses S3/MinIO behind the same interface.
-type FS struct{ Root string }
+type FS struct {
+	Root     string
+	MaxBytes int64
+	quotaMu  sync.Mutex
+	measured bool
+	used     int64
+}
 
-func (s *FS) Put(_ context.Context, tenantID, kind string, data []byte) (string, string, error) {
+var ErrCapacity = errors.New("artifact capacity exhausted")
+
+func (s *FS) account(ctx context.Context) error {
+	if s.measured {
+		return nil
+	}
+	var used int64
+	err := filepath.WalkDir(s.Root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			if path == s.Root && errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			st, err := d.Info()
+			if err != nil {
+				return err
+			}
+			used += st.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.used = used
+	s.measured = true
+	return nil
+}
+
+func (s *FS) Put(ctx context.Context, tenantID, kind string, data []byte) (string, string, error) {
 	key, h, err := objectKey(tenantID, kind, data)
 	if err != nil {
 		return "", "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	if s.MaxBytes > 0 {
+		s.quotaMu.Lock()
+		defer s.quotaMu.Unlock()
+	}
 	path := filepath.Join(s.Root, filepath.FromSlash(key))
-	if _, err := os.Stat(path); err == nil {
+	if st, err := os.Lstat(path); err == nil {
+		if !st.Mode().IsRegular() || st.Size() != int64(len(data)) {
+			return "", "", errors.New("invalid existing artifact")
+		}
 		return "fs://" + key, h, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", err
+	}
+	if s.MaxBytes > 0 {
+		if err := s.account(ctx); err != nil {
+			return "", "", err
+		}
+		if int64(len(data)) > s.MaxBytes-s.used {
+			return "", "", ErrCapacity
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", "", err
@@ -83,6 +143,9 @@ func (s *FS) Put(_ context.Context, tenantID, kind string, data []byte) (string,
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		os.Remove(tmp.Name())
 		return "", "", err
+	}
+	if s.MaxBytes > 0 {
+		s.used += int64(len(data))
 	}
 	return "fs://" + key, h, nil
 }
@@ -152,6 +215,11 @@ func (s *FS) Delete(_ context.Context, tenantID, ref string) error {
 	key, err := parseRef("fs", tenantID, ref)
 	if err != nil {
 		return err
+	}
+	if s.MaxBytes > 0 {
+		s.quotaMu.Lock()
+		defer s.quotaMu.Unlock()
+		s.measured = false
 	}
 	err = os.Remove(filepath.Join(s.Root, filepath.FromSlash(key)))
 	if errors.Is(err, os.ErrNotExist) {
