@@ -29,6 +29,7 @@ import (
 	"go-sre-harness/internal/eval"
 	"go-sre-harness/internal/extensions"
 	"go-sre-harness/internal/gateway"
+	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/graph"
 	"go-sre-harness/internal/kernel"
 	"go-sre-harness/internal/localstore"
@@ -77,6 +78,9 @@ type Config struct {
 
 // Run starts the local harness and blocks until ctx is cancelled.
 func Run(ctx context.Context, cfg Config) error {
+	if _, err := governance.ResolveTier(os.Getenv); err != nil {
+		return err
+	}
 	if err := workengine.ValidateEventMode(os.Getenv); err != nil {
 		return err
 	}

@@ -35,10 +35,20 @@ type WireEnvelope struct {
 	Confidence     float64           `json:"confidence,omitempty"`
 }
 
-func upcastWire(raw []byte) (Envelope, error) {
+func (e Envelope) Wire() WireEnvelope {
+	return WireEnvelope{SchemaVersion: WireSchemaVersion, EventID: e.ID, SourceID: e.Source, Type: e.Type, SubjectRef: e.SubjectRef,
+		OccurredAt: e.OccurredAt, ObservedAt: e.ObservedAt, ReceivedAt: e.ReceivedAt, ExpiresAt: e.ExpiresAt, TraceID: e.TraceID,
+		DedupKey: e.DedupKey, CorrelationKey: e.CorrelationKey, CorrelationID: e.CorrelationID, CausationID: e.CausationID,
+		PayloadRef: e.PayloadRef, PayloadDigest: e.PayloadHash, Payload: e.Payload, Labels: e.Labels, Confidence: e.Confidence}
+}
+
+func DecodeWire(raw []byte) (Envelope, error) {
 	var v WireEnvelope
 	if err := decodeStrict(raw, &v); err != nil {
 		return Envelope{}, err
+	}
+	if v.SchemaVersion != WireSchemaVersion {
+		return Envelope{}, invalid("expected schema_version %d", WireSchemaVersion)
 	}
 	if v.PayloadDigest != "" && len(v.Payload) > 0 && cpkit.HashBytes(v.Payload) != v.PayloadDigest {
 		return Envelope{}, invalid("payload does not match payload_digest")

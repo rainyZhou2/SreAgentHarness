@@ -189,7 +189,7 @@ func TestServicePrincipalScope(t *testing.T) {
 	svc := caller{user: "alertmanager-prod", roles: "service",
 		scope: `{"event_sources":["alertmanager"],"event_types":["alert.*"],"resources":["service://prod/*"]}`}
 	ev := func(source, typ, subject string) map[string]any {
-		return map[string]any{"event_id": cpkit.NewID(), "source": source, "type": typ, "subject_ref": subject,
+		return map[string]any{"schema_version": 2, "event_id": cpkit.NewID(), "source_id": source, "type": typ, "subject_ref": subject,
 			"dedup_key": "k-" + subject, "occurred_at": e.now}
 	}
 	if c, out := e.do(svc, "POST", "/api/events", ev("alertmanager", "alert.firing", "service://prod/checkout")); c != http.StatusAccepted {

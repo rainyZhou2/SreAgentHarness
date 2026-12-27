@@ -8,7 +8,7 @@
 
 ## 本地命令
 
-运行时首次启动会创建数据目录和私有 token，并打印 API 调用方式。未设置 `ANTHROPIC_API_KEY`、`GEMINI_API_KEY` 或 `HARNESS_OPENAI_BASE_URL` 时使用内置规则模型。可设置 `HARNESS_LOCAL_WEB=off` 关闭默认的 `web.fetch` 工具，或设置 `HARNESS_LOCAL_PROMETHEUS_URL` 加入只读的 `prom.query` 和 `prom.alerts`。使用 `-data DIR` 和 `-addr HOST:PORT` 可覆盖本地默认值。监听非回环地址需设置 `HARNESS_LOCAL_ALLOW_REMOTE=true`。
+运行时首次启动会创建数据目录和私有 token，并打印 API 调用方式。推理需要配置模型。可以运行 `harness local init`，设置 `ANTHROPIC_API_KEY` 或 `GEMINI_API_KEY`，或同时设置 `HARNESS_OPENAI_BASE_URL` 和 `HARNESS_OPENAI_MODEL`。可设置 `HARNESS_LOCAL_WEB=off` 关闭默认的 `web.fetch` 工具，或设置 `HARNESS_LOCAL_PROMETHEUS_URL` 加入只读的 `prom.query` 和 `prom.alerts`。使用 `-data DIR` 和 `-addr HOST:PORT` 可覆盖本地默认值。监听非回环地址需设置 `HARNESS_LOCAL_ALLOW_REMOTE=true`。
 
 | 命令 | 作用 |
 |---|---|
@@ -57,7 +57,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_REQUIRE_DISTINCT_APPROVER` | 审批人不能是发起人 |
 | `HARNESS_AUTO_PROFILE` / `_VERSION` | 自动会话的运行 Profile，默认 `sre-diagnosis` / `10` |
 | `HARNESS_PLANNER_MODEL_ALIAS` / `_EFFORT` | Planner 使用的模型与 effort |
-| `HARNESS_PLANNER_FALLBACK_PROFILE` / `_VERSION` | Planner 失败时回退的 flow Profile，默认 `sre-diagnosis` / `8` |
+| `HARNESS_PLANNER_FALLBACK_PROFILE` / `_VERSION` | Planner 失败时回退的 flow Profile，默认不指定回退版本，使用 ReAct |
 | `HARNESS_PLANNER_MAX_REPAIRS` / `_MAX_NODES` | 计划修复次数与计划节点上限 |
 | `HARNESS_PLAN_APPROVAL` | `auto`（默认）/ `always` / `never`；`auto` 对含写操作的生成计划要求审批 |
 | `HARNESS_PLAN_APPROVERS` | 计划审批人数；R3 计划至少 2 人 |
@@ -144,7 +144,7 @@ docker compose -f deploy/docker-compose.yml up --build
 - **数据迁移**：采用 Expand → Migrate → Verify → Contract，迁移前备份数据库并停止写入与 Artifact 清理器；使用同一版本的程序升级和校验。LocalStore 沿用独立的 SQLite 升级路径。
 - **插件治理**：配置在启动时加载，配置变更通过滚动重启应用；可观测数据源使用带版本的目录并支持 API 在线变更与回滚。Descriptor、健康检查、任务监管、公平并发和 Drain／Stop 由 Host 统一管理。
 - **评估隔离**：离线评估使用独立内存账本，与生产租户预算隔离；计划回放使用录制节点结果驱动 Flow 状态机，并对有限循环执行编译与安全检查。
-- **安全发布**：通过部署层级、只读调查、Shadow、DryRun、审批、限定 Scope 和金丝雀逐步扩大自动化范围；回滚切换启用路径并保留已提交事实与兼容读取能力。
+- **安全发布**：通过部署层级、只读调查、DryRun、审批、限定 Scope 和金丝雀逐步扩大自动化范围；回滚切换启用路径并保留已提交事实与兼容读取能力。
 
 ### PostgreSQL 运行时回滚
 
@@ -162,9 +162,11 @@ docker compose -f deploy/docker-compose.yml up --build
 
 ## 生产控制平面
 
-Work 引擎与 Action Runtime 默认启用，事件 Shadow 模式默认关闭。Work 引擎在可恢复的 run 内核之上运行长生命周期目标；`HARNESS_WORK_ENGINE_ENABLED=false` 可用于回滚，关闭时下面的能力都不会运行，run API 保持不变。`HARNESS_EVENT_SHADOW_MODE=true` 可显式切回只记录路由、不创建 Work 的灰度路径。`HARNESS_ACTIONS_ENABLED` 控制 Action Runtime。生产真实派发仍必须通过治理门、策略、审批、目标校验、白名单与范围检查。本节列出生产使用所提供的能力。
+事件统一通过持久化收件箱创建 Work。HTTP 接入使用 `schema_version=2` 和 `source_id`。升级前先更新发送方。移除 `HARNESS_WORK_ENGINE_ENABLED`、`HARNESS_EVENT_SHADOW_MODE`、`HARNESS_TRIGGER_MIRROR`，旧的被动配置会阻止启动。只读部署设置 `HARNESS_ACTIONS_ENABLED=false`，生产派发仍需满足策略、审批和范围限制。安全模式默认 `enforce`，`shadow` 也会执行拒绝决定。
 
-- **部署门禁。** `HARNESS_DEPLOYMENT_TIER=local|staging|production`。`harness validate-config --tier production` 不连接任何外部系统，只按层级评估各开关，并推导出发布阶段（G0 旧路径、G1 影子、G2 只读、G3 演练、G4 受限生产、G5 范围内自动化）。生产部署缺少任一保护（自定义策略、审计汇、已知目标与不同审批人检查、动作白名单与范围、健康的必需数据源）时会被拒绝启动，或以*调查模式*运行（动作被保留）。`harness doctor` 检查运行中的部署；`harness release-gate` 对比两份证明；`GET /api/governance/attestation` 返回当前证明，其中的整包 `release_version` 与 `GET /api/service` 一致。
+旧双库先停写并验证备份，执行 `harness local merge -out NEW_DIR`，清除 `HARNESS_CONTROLPLANE_DB` 后从新目录启动。保留原目录和对应版本的二进制以便回退。
+
+- **部署门禁。** `HARNESS_DEPLOYMENT_TIER=local|staging|production`。`harness validate-config --tier production` 不连接任何外部系统，只按层级评估各开关，并推导出发布阶段（G0 拒绝部署、G2 只读、G3 演练、G4 受限生产、G5 范围内自动化）。生产部署缺少任一保护（自定义策略、审计汇、已知目标与不同审批人检查、动作白名单与范围、健康的必需数据源）时会被拒绝启动，或以*调查模式*运行（动作被保留）。`harness doctor` 检查运行中的部署；`harness release-gate` 对比两份证明；`GET /api/governance/attestation` 返回当前证明，其中的整包 `release_version` 与 `GET /api/service` 一致。
 - **集群级准入。** 模型 run 预算是事务化预约，多个副本不会超配；预约带 fence、按阶段幂等，并会被回收（run 仍在进行时续期而不是释放）。支持租户加权公平、优先级老化、为紧急止损保留容量、准入期限，以及对 batch 队列的过载拒绝。run 终态事件会立即唤醒所属 Work；轮询和 reconciler 仍是兜底。
 - **可观测查询代理（Query Broker）。** 按租户隔离的数据源目录（地址与凭据只是运维配置的引用）；Prometheus/VictoriaMetrics/Mimir、Loki、Tempo、Jaeger 与变更账本 provider；范围与预算检查、熔断、缓存、脱敏、提示注入标记、制品存储和审计。结果状态为 `ok|partial|empty|stale|unavailable|unauthorized|denied`，只有完整的证据包才能支撑“健康”的结论。语义工具：`sre.service_health`、`sre.latency_diagnose`、`sre.error_diagnose`、`sre.dependency_health`、`sre.gpu_health`、`sre.inference_health`、`sre.change_correlation`。
 - **动作安全。** 资源身份（别名共享同一把锁，重建的资源使旧审批失效）、descriptor 契约哈希、未知效果会阻断对同一目标的后续写入、演练 / 白名单 / 范围 / 严格预授权、带事件号并需第二人复核的 break-glass，以及用于执行器契约的 `actiontest.Certify`。
@@ -224,11 +226,11 @@ flow:
       output: "${nodes.triage.output}"
 ```
 
-节点类型：`agent` / `tool` / `subflow` / `parallel` / `join` / `approval` / `input` / `loop` / `end`。`GET /api/runs/{id}/flow` 返回节点和子 Run 状态；`provide_input` 命令用于回答 `input` 节点。内置示例：`sre-diagnosis@8`（并行诊断 + 审批）与 `@9`（人工输入 + 子流程）。
+节点类型：`agent` / `tool` / `subflow` / `parallel` / `join` / `approval` / `input` / `loop` / `end`。`GET /api/runs/{id}/flow` 返回节点和子 Run 状态；`provide_input` 命令用于回答 `input` 节点。
 
 ### 自动生成计划
 
-桌面端不需要手动选择 Profile。自动会话以一个持久的 **plan step** 启动：Planner LLM 通过 `submit_flow` 提交 flow DSL，服务端用 `flow.Compile` 校验、做静态安全与预算分析、按错误自动修复，并把计划固定为 artifact。含副作用或 R2/R3 工具的生成计划会先进入 **plan review** 审批步骤，审批绑定 plan hash；图、输入或工具集变化都会让审批失效。审批通过后才追加 flow step 并执行。模型无法生成合法计划时，回退到配置的 runbook（默认 `sre-diagnosis@8`）或 ReAct。运行中展示生成计划、节点和子 Run 状态，并内联处理计划审批、flow 审批与 `input` 输入门。
+桌面端不需要手动选择 Profile。自动会话以一个持久的 **plan step** 启动：Planner LLM 通过 `submit_flow` 提交 flow DSL，服务端用 `flow.Compile` 校验、做静态安全与预算分析、按错误自动修复，并把计划固定为 artifact。含副作用或 R2/R3 工具的生成计划会先进入 **plan review** 审批步骤，审批绑定 plan hash；图、输入或工具集变化都会让审批失效。审批通过后才追加 flow step 并执行。模型无法生成合法计划时，回退到显式配置的 runbook 或 ReAct。运行中展示生成计划、节点和子 Run 状态，并内联处理计划审批、flow 审批与 `input` 输入门。
 
 Planner 把自己的输入也视为不可信：目标、会话历史、capability 描述以及失败尝试的节点输出都包在 `<<<DATA>>>` 边界内，并中和聊天模板控制符；工具描述来自插件和租户 MCP，看起来像注入指令的描述会同时从 prompt 和工具 schema 中移除。只要发现可疑输入，就记录在计划上，并强制生成的 flow 走计划审批，即使 `HARNESS_PLAN_APPROVAL=never`。生成的 flow 失败时不会立刻让 Run 失败：最多 `HARNESS_PLAN_MAX_REPLANS` 次，Planner 会拿到失败原因、已执行节点和已完成的副作用重新规划，新计划作为新的 flow generation 执行（全新状态与子 Run；失败的 generation 保留用于审计；plan hash 绑定 generation，旧审批不能复用）。
 

@@ -8,7 +8,7 @@ Run commands from the repository root. To use `harness` without installing it, r
 
 ## Local CLI
 
-On first run, the runtime creates its data directory and a private token, prints how to call the API, and uses the built-in rule-based model unless `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `HARNESS_OPENAI_BASE_URL` is set. Set `HARNESS_LOCAL_WEB=off` to disable the default `web.fetch` tool, or set `HARNESS_LOCAL_PROMETHEUS_URL` to add read-only `prom.query` and `prom.alerts`. Use `-data DIR` and `-addr HOST:PORT` to override local defaults. Binding outside loopback requires `HARNESS_LOCAL_ALLOW_REMOTE=true`.
+On first run, the runtime creates its data directory and a private token and prints how to call the API. Model-backed requests require a configured provider. Use `harness local init`, set `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`, or configure both `HARNESS_OPENAI_BASE_URL` and `HARNESS_OPENAI_MODEL`. Set `HARNESS_LOCAL_WEB=off` to disable the default `web.fetch` tool, or set `HARNESS_LOCAL_PROMETHEUS_URL` to add read-only `prom.query` and `prom.alerts`. Use `-data DIR` and `-addr HOST:PORT` to override local defaults. Binding outside loopback requires `HARNESS_LOCAL_ALLOW_REMOTE=true`.
 
 | Command | What it does |
 |---|---|
@@ -56,7 +56,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_REQUIRE_DISTINCT_APPROVER` | the approver cannot be the initiator |
 | `HARNESS_AUTO_PROFILE` / `_VERSION` | run profile for auto sessions; defaults to `sre-diagnosis` / `10` |
 | `HARNESS_PLANNER_MODEL_ALIAS` / `_EFFORT` | model and effort used by the planner |
-| `HARNESS_PLANNER_FALLBACK_PROFILE` / `_VERSION` | runbook used when planning fails; defaults to `sre-diagnosis` / `8` |
+| `HARNESS_PLANNER_FALLBACK_PROFILE` / `_VERSION` | runbook used when planning fails; defaults to ReAct without a pinned fallback |
 | `HARNESS_PLANNER_MAX_REPAIRS` / `_MAX_NODES` | plan repair attempts and generated node limit |
 | `HARNESS_PLAN_APPROVAL` | `auto` (default), `always` or `never`; `auto` reviews generated plans with writes |
 | `HARNESS_PLAN_APPROVERS` | required plan approvals; R3 plans always require at least two |
@@ -152,7 +152,7 @@ Preselect at least two representative strata covering workload mix, region, vers
 - **Data migration**: follow Expand → Migrate → Verify → Contract. Back up the database and stop writes and artifact cleaners before migration. Upgrade and verify with binaries from the same release. LocalStore has an independent SQLite upgrade path.
 - **Plugin governance**: configuration loads at startup and configuration changes roll out through restarts. Observability sources use a versioned catalog with online API changes and rollback. The host centrally manages descriptors, health checks, task supervision, fair concurrency and Drain/Stop.
 - **Evaluation isolation**: offline evaluation uses an independent in-memory ledger, isolated from production tenant budgets. Plan replay drives the flow state machine with recorded node results, with compilation and safety checks for bounded loops.
-- **Safe rollout**: progressively expand automation through deployment tiers, read-only investigation, Shadow, DryRun, approvals, bounded scopes and canaries. Rollback switches activation paths while preserving committed facts and compatible reads.
+- **Safe rollout**: progressively expand automation through deployment tiers, read-only investigation, DryRun, approvals, bounded scopes and canaries. Rollback switches activation paths while preserving committed facts and compatible reads.
 
 
 ### PostgreSQL runtime rollback
@@ -179,12 +179,14 @@ The gate covers Kubernetes admission for voluntary scale-down, deletion, evictio
 
 ## Production control plane
 
-The Work engine and Action Runtime are enabled by default; event Shadow mode is off by default. The Work engine runs long-lived goals on the durable run kernel. `HARNESS_WORK_ENGINE_ENABLED=false` disables the capabilities below without changing the run API. `HARNESS_EVENT_SHADOW_MODE=true` explicitly restores the rollout path that records routing without creating Works, and `HARNESS_ACTIONS_ENABLED` controls Action Runtime availability. Production dispatch still requires the governance gate, policy, approvals, target checks, allow-lists and scope checks.
+All triggers enter the durable event inbox before Work creation. Update HTTP producers to `schema_version=2` and `source_id` before cutover. Remove `HARNESS_WORK_ENGINE_ENABLED`, `HARNESS_EVENT_SHADOW_MODE` and `HARNESS_TRIGGER_MIRROR`. Old passive settings prevent startup. For read-only rollout set `HARNESS_ACTIONS_ENABLED=false`. Production dispatch still requires policy, approvals and scope checks. Security defaults to `enforce`. The `shadow` setting also enforces denials.
+
+For separate local databases, stop writes, verify backups and run `harness local merge -out NEW_DIR`. Unset `HARNESS_CONTROLPLANE_DB` before starting from the new directory. Retain the original directory and matching binary for rollback.
 
 - **Deployment gate.** `HARNESS_DEPLOYMENT_TIER=local|staging|production`.
   `harness validate-config --tier production` evaluates the flags against the
   tier without connecting to anything and derives the rollout stage
-  (G0 legacy, G1 shadow, G2 read-only, G3 dry-run, G4 bounded production,
+  (G0 refused, G2 read-only, G3 dry-run, G4 bounded production,
   G5 scoped automation). A production deployment missing a safeguard (custom
   policy, audit sink, known-target and distinct-approver checks, an action
   allow-list and scope, healthy required sources) is refused or runs in
@@ -318,11 +320,11 @@ flow:
       output: "${nodes.triage.output}"
 ```
 
-Node types: `agent` / `tool` / `subflow` / `parallel` / `join` / `approval` / `input` / `loop` / `end`. `GET /api/runs/{id}/flow` returns node and child-run state; the `provide_input` command answers an `input` node. Built-in examples: `sre-diagnosis@8` (parallel diagnosis + approval) and `@9` (human input + subflow).
+Node types: `agent` / `tool` / `subflow` / `parallel` / `join` / `approval` / `input` / `loop` / `end`. `GET /api/runs/{id}/flow` returns node and child-run state; the `provide_input` command answers an `input` node.
 
 ### Generated plans
 
-The desktop client does not ask you to choose a profile. An auto session starts with a durable **plan step**: the planner LLM submits a flow DSL through `submit_flow`; the server compiles it, runs a static safety/budget analysis, repairs malformed plans, and pins the plan as an artifact. A generated plan with side effects (or an R2/R3 tool) gets a **plan review** step whose approval binds the plan hash; changing the graph, inputs or tool set invalidates the approval. Only then is the flow step appended. If the model cannot produce a valid plan, the runtime falls back to the configured runbook (default `sre-diagnosis@8`) or ReAct. Generated plans, flow nodes, child runs, approvals and input gates are rendered in the conversation.
+The desktop client does not ask you to choose a profile. An auto session starts with a durable **plan step**: the planner LLM submits a flow DSL through `submit_flow`; the server compiles it, runs a static safety/budget analysis, repairs malformed plans, and pins the plan as an artifact. A generated plan with side effects (or an R2/R3 tool) gets a **plan review** step whose approval binds the plan hash; changing the graph, inputs or tool set invalidates the approval. Only then is the flow step appended. If the model cannot produce a valid plan, the runtime falls back to an explicitly configured runbook or ReAct. Generated plans, flow nodes, child runs, approvals and input gates are rendered in the conversation.
 
 The planner treats its own inputs as untrusted: the goal, session history, capability lines and a failed attempt's node outputs are enclosed in `<<<DATA>>>` boundaries with chat-template tokens neutralized, and tool descriptions (which come from plugins and tenant MCP servers) that look like injected instructions are withheld from both the prompt and the tool schemas. Any such finding is recorded on the plan and forces a plan review of a generated flow, even with `HARNESS_PLAN_APPROVAL=never`. When a generated flow fails, the run is not failed straight away: up to `HARNESS_PLAN_MAX_REPLANS` times the planner is called again with the failure, the nodes that ran and the side effects that completed, and the new plan runs as a new flow generation (fresh state and child runs; the failed generation stays for audit, and its approvals do not carry over because the plan hash binds the generation).
 
@@ -436,7 +438,7 @@ The desktop runtime reads the same sections (`policy`, `triggers`, `context_prov
 
 ## Continuous Works
 
-The Work Engine and Action Runtime are enabled by default, and event Shadow mode is off by default. A **Work** is a durable goal that spans many runs: events are deduplicated and correlated into Works, durable watches wait for events and timers, actions are planned against a bitemporal world state, held for approval bound to an intent hash, dispatched ledger-first and never replayed blindly, and a Work only succeeds with a verified outcome (metrics, world state, events or a human). `HARNESS_WORK_ENGINE_ENABLED=false` is the engine rollback control; `HARNESS_EVENT_SHADOW_MODE=true` records routing without creating Works. `HARNESS_ACTIONS_ENABLED` controls Action Runtime availability. Production dispatch still requires the governance gate, policy, approvals, target checks, allowlist and scope. Templates and correlation rules live under `work:` in the config file (`harness.local.json` on the desktop); `work_extension` plugins add action executors and metric sources. Run `scripts/work/demo.sh` for an offline end-to-end incident on the built-in simulator, or `scripts/work/demo-pg.sh` for the same on `harness all` + PostgreSQL with change/alert correlation, idempotent replay, `kill -9` crash recovery and pod topology checks.
+A **Work** is a durable goal that spans many runs: events are deduplicated and correlated into Works, durable watches wait for events and timers, actions are planned against a bitemporal world state, held for approval bound to an intent hash, dispatched ledger-first and never replayed blindly, and a Work only succeeds with a verified outcome (metrics, world state, events or a human). `HARNESS_ACTIONS_ENABLED` controls Action Runtime availability. Production dispatch still requires the governance gate, policy, approvals, target checks, allowlist and scope. Templates and correlation rules live under `work:` in the config file (`harness.local.json` on the desktop); `work_extension` plugins add action executors and metric sources. Run `scripts/work/demo.sh` for an offline end-to-end incident on the built-in simulator, or `scripts/work/demo-pg.sh` for the same on `harness all` + PostgreSQL with change/alert correlation, idempotent replay, `kill -9` crash recovery and pod topology checks.
 
 - **Queues and resource pools**: five scheduling queues (`critical-mitigation`, `incident-investigate`, `routine-work`, `batch-evaluation`, `background-improvement`), each with its own claim loop and concurrency, plus pools for model runs (per tenant, across replicas), production actions and world snapshots. A full pool defers a step instead of failing it; queues never relax approval or risk rules.
 - **Bounds**: besides runs, replans, duration, agents and actions, a template caps the total model spend of a Work (`max_cost_usd`), its active watches (`max_watches`, default 8), its evidence (`max_evidence` 500 / `max_evidence_bytes` 4 MiB) and the correlated events per minute that reach it (`max_event_rate`, default 120: past it, events stay linked in the inbox but neither grow the timeline nor wake the Work). A step refused by a bound blocks the Work with the reason; hits are counted in `harness_work_limit_total{limit}`. Per-run tokens, cost and parallel read-only tools are bounded by the run profile; snapshot depth and size by the world service.

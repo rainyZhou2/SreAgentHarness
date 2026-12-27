@@ -336,8 +336,7 @@ func (e Env) bool(k string, def bool) bool {
 
 func one(name string, cfg any) plugin.Specs { return plugin.Specs{plugin.NewSpec(name, cfg)} }
 
-// FromEnv derives the plugin configuration from the legacy environment
-// variables, so existing deployments keep working without a config file.
+// FromEnv resolves runtime settings without a configuration file.
 func FromEnv(e Env) (File, error) {
 	return loadConfig(e, "")
 }
@@ -355,9 +354,11 @@ func loadConfig(e Env, path string) (File, error) {
 		return File{}, err
 	}
 	// A file replaces the entire authenticator chain, including the dev default.
-	legacy := strings.ToLower(strings.TrimSpace(e("HARNESS_ENV")))
-	if workengine.FlagsFromEnv(e).Tier == governance.TierProduction ||
-		((legacy == "production" || legacy == "prod") && !e.bool("HARNESS_ALLOW_DEV_AUTH", false)) {
+	tier, err := governance.ResolveTier(e)
+	if err != nil {
+		return File{}, err
+	}
+	if tier == governance.TierProduction {
 		for _, spec := range cfg.Plugins["authenticator"].Enabled() {
 			if spec.Name == "dev" {
 				return File{}, fmt.Errorf("dev auth mode is forbidden in production")

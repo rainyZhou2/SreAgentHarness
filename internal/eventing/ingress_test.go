@@ -67,3 +67,11 @@ func TestUpcastRejectsInvalidCurrentInput(t *testing.T) {
 		})
 	}
 }
+
+func TestWireRejectsStoredAndInternalFields(t *testing.T) {
+	for _, raw := range []string{`{"schema_version":1,"source":"monitor"}`, `{"source":"monitor"}`, `{"schema_version":3,"source_id":"monitor"}`, `{"schema_version":2,"trigger":true}`, `{"schema_version":2,"source_id":"monitor"}{}`} {
+		if _, err := DecodeWire([]byte(raw)); err == nil {
+			t.Fatalf("accepted %s", raw)
+		}
+	}
+}

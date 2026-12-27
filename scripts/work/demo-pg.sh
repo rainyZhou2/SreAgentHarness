@@ -83,7 +83,7 @@ echo "server: $BASE_URL (harness all, pid $SERVER)"
 echo
 echo "1. change + alert correlation"
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-CHANGE="{\"source\":\"argocd\",\"type\":\"change.deployed\",\"subject_ref\":\"deployment://prod/checkout\",\"dedup_key\":\"sync-42\",\"event_id\":\"argocd-sync-42\",\"occurred_at\":\"$NOW\",\"labels\":{\"image\":\"checkout:v2\"}}"
+CHANGE="{\"schema_version\":2,\"source_id\":\"argocd\",\"type\":\"change.deployed\",\"subject_ref\":\"deployment://prod/checkout\",\"dedup_key\":\"sync-42\",\"event_id\":\"argocd-sync-42\",\"occurred_at\":\"$NOW\",\"labels\":{\"image\":\"checkout:v2\"}}"
 R1=$(post /api/events "$CHANGE")
 INBOX=$(echo "$R1" | json 'd["inbox_id"]')
 echo "  deploy event accepted: $(echo "$R1" | json 'd["decision"] or d["state"]')"

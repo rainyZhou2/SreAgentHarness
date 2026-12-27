@@ -3,11 +3,10 @@ package eventing
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 )
 
-// Upcast decodes a legacy or current wire envelope into the normalized
-// Envelope. The tenant is never read from the body: the caller sets it from
-// the authenticated principal. Unknown fields are rejected in every format.
+// Upcast is for restoring stored events, including pre-versioned inbox records.
 func Upcast(raw []byte) (Envelope, error) {
 	var probe struct {
 		V int `json:"schema_version"`
@@ -24,7 +23,7 @@ func Upcast(raw []byte) (Envelope, error) {
 		e.SchemaVersion = StoredSchemaVersion
 		return e, nil
 	case WireSchemaVersion:
-		return upcastWire(raw)
+		return DecodeWire(raw)
 	default:
 		return Envelope{}, invalid("unsupported schema_version %d", probe.V)
 	}
@@ -35,6 +34,9 @@ func decodeStrict(raw []byte, v any) error {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return invalid("%v", err)
+	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return invalid("expected one event object")
 	}
 	return nil
 }

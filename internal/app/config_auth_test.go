@@ -23,8 +23,8 @@ func TestFromEnvRejectsDevAuthInProduction(t *testing.T) {
 	if _, err := FromEnv(env(map[string]string{
 		"HARNESS_ENV":            "production",
 		"HARNESS_ALLOW_DEV_AUTH": "true",
-	})); err != nil {
-		t.Fatalf("explicit override should succeed, got %v", err)
+	})); err == nil {
+		t.Fatal("legacy override allowed dev auth in production")
 	}
 }
 

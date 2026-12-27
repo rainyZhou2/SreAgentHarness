@@ -335,7 +335,7 @@ func ingestSignedBreach(t *testing.T, api *workapi.API, s *cpsql.Store, ev event
 	t.Helper()
 	mux := http.NewServeMux()
 	api.Register(mux)
-	data, err := json.Marshal(ev)
+	data, err := json.Marshal(ev.Wire())
 	if err != nil {
 		t.Fatal(err)
 	}

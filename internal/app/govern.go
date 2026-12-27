@@ -262,7 +262,7 @@ func Govern(ctx context.Context, cmd string, args []string, getenv func(string) 
 		}
 		return 0
 	}
-	if _, err := governance.ParseTier(e("HARNESS_DEPLOYMENT_TIER")); err != nil {
+	if _, err := governance.ResolveTier(e); err != nil {
 		fmt.Fprintln(stderr, cmd+":", err)
 		return 2
 	}

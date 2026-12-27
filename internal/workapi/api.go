@@ -830,17 +830,19 @@ func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
 		return
 	}
-	// The legacy stored schema and current wire envelope are both accepted.
-	env, err := eventing.Upcast(body)
+	var scope struct {
+		TenantID json.RawMessage `json:"tenant_id"`
+	}
+	if json.Unmarshal(body, &scope) == nil && len(scope.TenantID) != 0 {
+		writeErr(w, http.StatusForbidden, "forbidden", "event tenant is determined by authentication")
+		return
+	}
+	env, err := eventing.DecodeWire(body)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
 	if !a.verifySource(w, r, p, env.Source, body) {
-		return
-	}
-	if env.TenantID != "" && env.TenantID != p.Tenant {
-		writeErr(w, http.StatusForbidden, "forbidden", "tenant_id does not match the caller")
 		return
 	}
 	env.TenantID = p.Tenant

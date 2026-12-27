@@ -152,7 +152,7 @@ func TestWorkAPI(t *testing.T) {
 	}
 
 	// Events: tenant is forced; redelivery is a duplicate.
-	ev := map[string]any{"event_id": "a1", "source": "am", "type": "alert.firing", "subject_ref": "service://prod/checkout",
+	ev := map[string]any{"schema_version": 2, "event_id": "a1", "source_id": "am", "type": "alert.firing", "subject_ref": "service://prod/checkout",
 		"dedup_key": "fp"}
 	code, r1, _ := e.do("POST", "/api/events", "t1", "operator", ev, nil)
 	if code != http.StatusAccepted || r1["decision"] != "created" {
@@ -491,14 +491,15 @@ func TestEventIngressSourcePolicy(t *testing.T) {
 		return []eventing.Envelope{item}, nil
 	}}
 	t.Setenv("TEST_AM_SECRET", "test-key")
-	raw, err := json.Marshal(ev)
+	wire := ev.Wire()
+	raw, err := json.Marshal(wire)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sig := map[string]string{eventing.SignatureHeader: eventing.Sign([]byte("test-key"), raw)}
 	for _, path := range []string{"/api/events", "/api/sources/am/events"} {
 		e.api.Ingestor.Sources = nil
-		if code, _, _ := e.do("POST", path, "t1", "operator,service", ev, nil); code != http.StatusForbidden {
+		if code, _, _ := e.do("POST", path, "t1", "operator,service", wire, nil); code != http.StatusForbidden {
 			t.Errorf("%s unregistered: %d", path, code)
 		}
 		e.api.Ingestor.Sources = map[string]eventing.SourcePolicy{"am": {RequireSigned: true, SecretEnv: "TEST_AM_SECRET", Tenants: []string{"t1"}}}
@@ -506,16 +507,16 @@ func TestEventIngressSourcePolicy(t *testing.T) {
 			tenant  string
 			headers map[string]string
 		}{{"t1", nil}, {"t1", map[string]string{eventing.SignatureHeader: "invalid"}}, {"t2", sig}} {
-			if code, _, _ := e.do("POST", path, tc.tenant, "operator,service", ev, tc.headers); code != http.StatusForbidden {
+			if code, _, _ := e.do("POST", path, tc.tenant, "operator,service", wire, tc.headers); code != http.StatusForbidden {
 				t.Errorf("%s invalid credentials: %d", path, code)
 			}
 		}
-		if code, _, _ := e.do("POST", path, "t1", "operator,service", ev, sig); code != http.StatusAccepted {
+		if code, _, _ := e.do("POST", path, "t1", "operator,service", wire, sig); code != http.StatusAccepted {
 			t.Errorf("%s signed: %d", path, code)
 		}
 	}
 	source = "another"
-	if code, _, _ := e.do("POST", "/api/sources/am/events", "t1", "operator,service", ev, sig); code != http.StatusForbidden {
+	if code, _, _ := e.do("POST", "/api/sources/am/events", "t1", "operator,service", wire, sig); code != http.StatusForbidden {
 		t.Errorf("unexpected normalized source: %d", code)
 	}
 }

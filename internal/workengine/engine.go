@@ -168,12 +168,9 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 	}
 	f.ModelMaxDataClass = strings.TrimSpace(getenv("HARNESS_MODEL_MAX_DATA_CLASS"))
 	// An unknown tier is treated as production: a typo must not relax the gate.
-	if t, err := governance.ParseTier(getenv("HARNESS_DEPLOYMENT_TIER")); err == nil {
+	if t, err := governance.ResolveTier(getenv); err == nil {
 		f.Tier = t
 	} else {
-		f.Tier = governance.TierProduction
-	}
-	if strings.EqualFold(strings.TrimSpace(getenv("HARNESS_ENVIRONMENT")), string(governance.TierProduction)) {
 		f.Tier = governance.TierProduction
 	}
 	f.InlineTemplates = b("HARNESS_WORK_INLINE_TEMPLATES", f.Tier != governance.TierProduction)

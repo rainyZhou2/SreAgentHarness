@@ -274,7 +274,10 @@ type IngestResult struct {
 // IngestEvent submits an event (deduplicated on source + event_id).
 func (c *Client) IngestEvent(ctx context.Context, e Envelope) (IngestResult, error) {
 	var out IngestResult
-	_, err := c.do(ctx, http.MethodPost, "/api/events", nil, e, &out)
+	if e.Trigger || e.SchemaVersion != 0 && e.SchemaVersion != eventing.StoredSchemaVersion && e.SchemaVersion != eventing.WireSchemaVersion {
+		return out, errors.New("unsupported event contract")
+	}
+	_, err := c.do(ctx, http.MethodPost, "/api/events", nil, e.Wire(), &out)
 	return out, err
 }
 
