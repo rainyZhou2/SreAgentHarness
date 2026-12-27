@@ -65,7 +65,8 @@ func TestIncidentDutyCommands(t *testing.T) {
 		t.Fatal(state, err)
 	}
 	cancelled := work.StatusCancelled
-	closed, err := e.store.ApplyWork(t.Context(), work.Mutation{TenantID: "t", WorkID: id, ActorType: "user", ActorID: "alice", Status: &cancelled, ExpectedVersion: current.Version})
+	closeTime := current.UpdatedAt.Truncate(time.Microsecond).Add(987 * time.Nanosecond)
+	closed, err := e.store.ApplyWork(t.Context(), work.Mutation{TenantID: "t", WorkID: id, ActorType: "user", ActorID: "alice", Status: &cancelled, ExpectedVersion: current.Version, Now: closeTime})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,10 @@ func TestIncidentDutyCommands(t *testing.T) {
 	cmd("bob", "operator,approver", "confirm", ver, resolve, 200)
 	cmd("bob", "operator,approver", "confirm", ver, resolve, 200)
 	after, err := e.store.GetWork(t.Context(), "t", id)
-	if err != nil || checks() || after.Status != work.StatusCancelled || after.Version != closed.Version+1 || !after.ClosedAt.Equal(*closed.ClosedAt) {
-		t.Fatal(after, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checks() || after.Status != work.StatusCancelled || after.Version != closed.Version+1 || closed.ClosedAt == nil || after.ClosedAt == nil || !after.ClosedAt.Equal(*closed.ClosedAt) {
+		t.Fatalf("notice reconciliation: status=%s version=%d -> %d closed_at=%v -> %v", after.Status, closed.Version, after.Version, closed.ClosedAt, after.ClosedAt)
 	}
 }

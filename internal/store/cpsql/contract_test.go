@@ -145,6 +145,51 @@ func TestIdempotentCreate(t *testing.T) {
 	})
 }
 
+func TestWorkTimestampRoundTrip(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx := t.Context()
+		n := newWork(tenant(), "create")
+		n.Now = t0.Add(123456789 * time.Nanosecond)
+		w, created, err := s.CreateWork(ctx, n)
+		if err != nil || !created {
+			t.Fatalf("create: created=%t err=%v", created, err)
+		}
+		duplicate, created, err := s.CreateWork(ctx, n)
+		if err != nil || created || duplicate.ID != w.ID {
+			t.Fatalf("duplicate: created=%t err=%v", created, err)
+		}
+		if !w.CreatedAt.Equal(duplicate.CreatedAt) || !w.UpdatedAt.Equal(duplicate.UpdatedAt) || w.WakeAt == nil || duplicate.WakeAt == nil || !w.WakeAt.Equal(*duplicate.WakeAt) {
+			t.Errorf("create returned %v, persisted %v", w.CreatedAt, duplicate.CreatedAt)
+		}
+		wake := n.Now.Add(time.Minute)
+		scheduled, err := s.ApplyWork(ctx, work.Mutation{ActorType: "system", ActorID: "scheduler", TenantID: w.TenantID, WorkID: w.ID,
+			ExpectedVersion: w.Version, Now: n.Now.Add(time.Millisecond), WakeAt: &wake})
+		if err != nil || scheduled.WakeAt == nil || !scheduled.WakeAt.Equal(wake.Truncate(time.Microsecond)) {
+			t.Fatalf("schedule: wake_at=%v err=%v", scheduled.WakeAt, err)
+		}
+		s.Clock = func() time.Time { return n.Now.Add(time.Second) }
+		m := work.Mutation{ActorType: "user", ActorID: "operator", TenantID: w.TenantID, WorkID: w.ID, ExpectedVersion: scheduled.Version,
+			Status: st(work.StatusCancelled), Command: &work.CommandRecord{Key: "close", Type: "cancel", RequestHash: cpkit.MustHash("close")}}
+		closed, applied, err := s.ApplyCommand(ctx, m)
+		if err != nil || !applied {
+			t.Fatalf("cancel: applied=%t err=%v", applied, err)
+		}
+		replayed, applied, err := s.ApplyCommand(ctx, m)
+		if err != nil || applied {
+			t.Fatalf("replay: applied=%t err=%v", applied, err)
+		}
+		stored, err := s.GetWork(ctx, w.TenantID, w.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range []work.Work{closed, replayed} {
+			if got.ClosedAt == nil || stored.ClosedAt == nil || !got.ClosedAt.Equal(*stored.ClosedAt) || !got.UpdatedAt.Equal(stored.UpdatedAt) {
+				t.Errorf("cancel returned %v, persisted %v", got.ClosedAt, stored.ClosedAt)
+			}
+		}
+	})
+}
+
 // T02: version CAS, gap-free sequence and transition validation.
 func TestApplyWorkCAS(t *testing.T) {
 	forEachStore(t, func(t *testing.T, s *Store) {

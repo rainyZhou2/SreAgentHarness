@@ -22,6 +22,11 @@ const workCols = `id, tenant_id, kind, status, title, goal, goal_hash, template,
 	replans, runs_started, cost_micros, reason, priority, owner_actor, source_event, version, last_event_seq,
 	wake_at, lease_owner, lease_until, created_at, updated_at, closed_at, queue, parent_work_id, root_work_id, depth`
 
+// Work rows use microseconds in both stores. Command snapshots must round-trip at the same precision.
+func workTimestamp(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Microsecond)
+}
+
 func scanWork(r rowScanner) (work.Work, error) {
 	var w work.Work
 	var goal, tpl, state jb
@@ -472,14 +477,15 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			w.WakeAt = nil
 		}
 		if m.WakeAt != nil {
-			t := m.WakeAt.UTC()
+			t := workTimestamp(*m.WakeAt)
 			w.WakeAt = &t
 		}
 		if m.ReleaseLease {
 			w.LeaseOwner, w.LeaseUntil = "", nil
 		}
+		updatedAt := workTimestamp(now)
 		if w.Status.Terminal() && w.ClosedAt == nil {
-			w.ClosedAt = &now
+			w.ClosedAt = &updatedAt
 		}
 		if !w.Status.Terminal() {
 			w.ClosedAt = nil
@@ -594,7 +600,7 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			return err
 		}
 		w.Version++
-		w.UpdatedAt = now
+		w.UpdatedAt = updatedAt
 		var state any
 		if len(w.StageState) > 0 {
 			state = string(w.StageState)
@@ -603,7 +609,7 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			replans=?, runs_started=?, cost_micros=?, wake_at=?, lease_owner=?, lease_until=?, version=?,
 			last_event_seq=?, updated_at=?, closed_at=?, goal=?, goal_hash=?, queue=? WHERE tenant_id=? AND id=? AND version=?`),
 			string(w.Status), nullStr(w.Reason), w.Stage, state, w.Generation, w.Replans, w.RunsStarted, w.CostMicros,
-			s.tp(w.WakeAt), nullStr(w.LeaseOwner), s.tp(w.LeaseUntil), w.Version, w.LastSeq, s.t(now), s.tp(w.ClosedAt),
+			s.tp(w.WakeAt), nullStr(w.LeaseOwner), s.tp(w.LeaseUntil), w.Version, w.LastSeq, s.t(w.UpdatedAt), s.tp(w.ClosedAt),
 			js(w.Goal), w.GoalHash, string(w.Queue), w.TenantID, w.ID, w.Version-1)
 		if err != nil {
 			return err

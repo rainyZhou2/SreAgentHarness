@@ -352,7 +352,7 @@ func (s *Store) createWorkTx(ctx context.Context, tx *sql.Tx, n work.NewWork) (w
 	if err := n.Prepare(); err != nil {
 		return work.Work{}, err
 	}
-	now := n.Now
+	now := workTimestamp(n.Now)
 	w := work.Work{ID: cpkit.NewID(), TenantID: n.TenantID, Kind: n.Kind, Status: work.StatusNew, Title: n.Title,
 		Goal: n.Goal, GoalHash: cpkit.MustHash(n.Goal), Template: n.Template, Generation: 1, Priority: n.Priority,
 		Queue: n.ResolvedQueue(), OwnerActor: n.ActorID, SourceEvent: n.SourceEvent, Version: 1, CreatedAt: now, UpdatedAt: now, WakeAt: &now}
