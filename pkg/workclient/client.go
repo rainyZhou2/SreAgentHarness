@@ -167,7 +167,7 @@ func esc(s string) string { return url.PathEscape(s) }
 // CreateWork creates a Work (idempotent on key).
 func (c *Client) CreateWork(ctx context.Context, key string, req CreateWork) (Work, error) {
 	var w Work
-	_, err := c.do(ctx, http.MethodPost, "/api/works", map[string]string{"Idempotency-Key": key}, req, &w)
+	err := c.admit(ctx, "/api/works", map[string]string{"Idempotency-Key": key}, req, &w, strings.TrimSpace(key) != "")
 	return w, err
 }
 
@@ -277,7 +277,7 @@ func (c *Client) IngestEvent(ctx context.Context, e Envelope) (IngestResult, err
 	if e.Trigger || e.SchemaVersion != 0 && e.SchemaVersion != eventing.StoredSchemaVersion && e.SchemaVersion != eventing.WireSchemaVersion {
 		return out, errors.New("unsupported event contract")
 	}
-	_, err := c.do(ctx, http.MethodPost, "/api/events", nil, e.Wire(), &out)
+	err := c.admit(ctx, "/api/events", nil, e.Wire(), &out, strings.TrimSpace(e.Source) != "" && strings.TrimSpace(e.ID) != "")
 	return out, err
 }
 

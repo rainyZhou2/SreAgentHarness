@@ -730,6 +730,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			PollInterval:   e.dur("HARNESS_SSE_POLL", 500*time.Millisecond),
 			ResolveProfile: h.Eval.ResolveProfile, Rules: rules.Rules, Auth: &auth.Chain{Authenticators: authns, Roles: store},
 			AuthConfig: authConfigFor(e),
+			Admission:  db.admission(metrics.Reg),
 			ReadyCheck: a.readyCheck,
 			Audit:      store, Admin: store, Metrics: metrics, Plugins: func() any { return a.PluginReport() }}
 		h.Server = srv

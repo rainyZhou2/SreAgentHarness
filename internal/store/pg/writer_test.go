@@ -56,3 +56,22 @@ func TestWriterPreservesConnectionConstraints(t *testing.T) {
 		t.Fatal("lost failover connection settings")
 	}
 }
+
+func TestWriterBoundsIdleConnectionPing(t *testing.T) {
+	for _, tc := range []struct {
+		dsn  string
+		want time.Duration
+	}{
+		{"postgres://localhost/h", 2 * time.Second},
+		{"postgres://localhost/h?pool_ping_timeout=450ms", 450 * time.Millisecond},
+	} {
+		cfg, err := pgxpool.ParseConfig(tc.dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ConfigureWriter(cfg)
+		if cfg.PingTimeout != tc.want {
+			t.Errorf("stale writer ping bound = %v, want %v", cfg.PingTimeout, tc.want)
+		}
+	}
+}

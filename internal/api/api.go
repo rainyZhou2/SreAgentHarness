@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/domain"
@@ -112,6 +113,8 @@ type Server struct {
 
 	// Auth authenticates requests; nil means development header mode.
 	Auth *auth.Chain
+	// Admission bounds team-mode role reads and idempotent intake writes.
+	Admission *admission.Policy
 	// Audit records security-relevant decisions (optional).
 	Audit Auditor
 	// Metrics, when set, is exposed on GET /metrics.

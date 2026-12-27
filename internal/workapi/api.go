@@ -49,6 +49,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
@@ -218,6 +219,9 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, orchestration.ErrOverloaded):
 		w.Header().Set("Retry-After", "30")
 		writeErr(w, http.StatusTooManyRequests, "overloaded", err.Error())
+	case errors.Is(err, admission.ErrUnavailable):
+		w.Header().Set("Retry-After", "1")
+		writeErr(w, http.StatusServiceUnavailable, "admission_unavailable", "retry with the same idempotency key or event id")
 	case errors.Is(err, observability.ErrNotFound), errors.Is(err, runbook.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "not found")
 	case errors.Is(err, observability.ErrVersionConflict), errors.Is(err, runbook.ErrVersionConflict):
@@ -801,16 +805,29 @@ func (a *API) sourceEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]item, 0, len(envs))
 	failed := 0
+	code := http.StatusAccepted
 	for _, env := range envs {
 		rec, created, err := a.Ingestor.Ingest(r.Context(), env)
 		it := item{ID: env.ID, InboxID: rec.InboxID, Created: created, Decision: rec.Decision}
 		if err != nil {
-			it.Error, failed = cpkit.Truncate(err.Error(), 300), failed+1
+			failed++
+			switch {
+			case errors.Is(err, eventing.ErrInvalid):
+				it.Error = cpkit.Truncate(err.Error(), 300)
+			case errors.Is(err, admission.ErrUnavailable), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+				it.Error, code = "event admission unavailable", http.StatusServiceUnavailable
+			default:
+				it.Error = "internal error"
+				if code == http.StatusAccepted {
+					code = http.StatusInternalServerError
+				}
+			}
 		}
 		out = append(out, it)
 	}
-	code := http.StatusAccepted
-	if failed > 0 && failed == len(envs) {
+	if code == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "1")
+	} else if code == http.StatusAccepted && failed > 0 && failed == len(envs) {
 		code = http.StatusBadRequest
 	}
 	writeJSON(w, code, map[string]any{"source": source, "events": out, "failed": failed})

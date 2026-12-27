@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/cpsql/pgdriver"
@@ -22,10 +23,26 @@ import (
 type databaseSettings struct {
 	idle, lock, statement time.Duration
 	retries, maxRunning   int
+	admissionTimeout      time.Duration
+	admissionLimit        int
 }
 
 func databaseConfig(e Env) (databaseSettings, error) {
-	cfg := databaseSettings{idle: time.Minute, retries: pg.DefaultTxRetries}
+	cfg := databaseSettings{idle: time.Minute, retries: pg.DefaultTxRetries, admissionTimeout: 45 * time.Second, admissionLimit: 128}
+	if raw := e("HARNESS_DB_ADMISSION_TIMEOUT"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 || d > 5*time.Minute || d > 0 && d < time.Millisecond {
+			return databaseSettings{}, errors.New("HARNESS_DB_ADMISSION_TIMEOUT must be 0 or between 1ms and 5m")
+		}
+		cfg.admissionTimeout = d
+	}
+	if raw := e("HARNESS_DB_ADMISSION_LIMIT"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 4096 {
+			return databaseSettings{}, errors.New("HARNESS_DB_ADMISSION_LIMIT must be between 1 and 4096")
+		}
+		cfg.admissionLimit = n
+	}
 	for _, setting := range []struct {
 		name   string
 		target *time.Duration
@@ -61,6 +78,16 @@ func databaseConfig(e Env) (databaseSettings, error) {
 		cfg.maxRunning = int(n)
 	}
 	return cfg, nil
+}
+
+func (d databaseSettings) admission(reg *obs.Registry) *admission.Policy {
+	if d.admissionTimeout == 0 {
+		return nil
+	}
+	counter := reg.Counter("harness_db_admission_total", "Durable intake retry and capacity events.", "operation", "result")
+	return admission.New(d.admissionTimeout, d.admissionLimit, pg.WriterUnavailable, func(operation, result string) {
+		counter.Inc(operation, result)
+	})
 }
 
 func (d databaseSettings) writer(url string) (*pgxpool.Config, error) {

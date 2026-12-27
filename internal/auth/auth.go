@@ -18,6 +18,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"go-sre-harness/internal/admission"
 )
 
 type Role string
@@ -150,6 +152,7 @@ func (p Principal) Has(r Role) bool {
 var (
 	ErrUnauthenticated = errors.New("unauthenticated")
 	ErrForbidden       = errors.New("forbidden")
+	ErrRoleLookup      = errors.New("role lookup unavailable")
 )
 
 type Authenticator interface {
@@ -187,9 +190,14 @@ func (c *Chain) Authenticate(r *http.Request) (Principal, error) {
 			return Principal{}, fmt.Errorf("%w: credential is not valid for tenant %q", ErrForbidden, h)
 		}
 		if c.Roles != nil && p.Method != "dev" {
-			extra, err := c.Roles.RolesFor(r.Context(), p.Tenant, p.Subject)
+			var extra []Role
+			err := admission.Run(r.Context(), admission.Roles, func(ctx context.Context) error {
+				var err error
+				extra, err = c.Roles.RolesFor(ctx, p.Tenant, p.Subject)
+				return err
+			})
 			if err != nil {
-				return Principal{}, err
+				return Principal{}, fmt.Errorf("%w: %w", ErrRoleLookup, err)
 			}
 			p.Roles = mergeRoles(p.Roles, extra)
 		}

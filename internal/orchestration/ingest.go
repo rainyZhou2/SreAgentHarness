@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/alerting"
 	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
@@ -129,9 +130,15 @@ func (in *Ingestor) ingest(ctx context.Context, env eventing.Envelope) (eventing
 	if err := env.Normalize(now); err != nil {
 		return eventing.Record{}, false, err
 	}
-	rec, created, err := in.Store.InsertEvent(ctx, env, now)
+	var rec eventing.Record
+	var created bool
+	err := admission.Run(ctx, admission.Event, func(ctx context.Context) error {
+		var err error
+		rec, created, err = in.Store.InsertEvent(ctx, env, now)
+		return err
+	})
 	if err != nil {
-		return rec, false, err
+		return eventing.Record{}, false, err
 	}
 	if !created {
 		in.Metrics.event("duplicate")

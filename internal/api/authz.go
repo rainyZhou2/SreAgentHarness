@@ -97,19 +97,36 @@ func (s *Server) authMiddleware(mux *http.ServeMux) http.Handler {
 			mux.ServeHTTP(rec, r)
 			return
 		}
+		if s.Admission != nil {
+			switch pattern {
+			case "POST /api/works", "POST /api/events", "POST /api/sources/{source}/events":
+				ctx, cancel := s.Admission.Begin(r.Context())
+				defer cancel()
+				deadline, _ := ctx.Deadline()
+				if err := intakeDeadlines(w, deadline); err != nil {
+					writeErr(rec, http.StatusServiceUnavailable, "admission_unavailable", "request deadline unavailable")
+					return
+				}
+				r = r.WithContext(ctx)
+			}
+		}
 		p, err := chain.Authenticate(r)
 		if err != nil {
-			code, kind := http.StatusUnauthorized, "unauthenticated"
-			if errors.Is(err, auth.ErrForbidden) {
+			code, kind, message := http.StatusUnauthorized, "unauthenticated", err.Error()
+			switch {
+			case errors.Is(err, auth.ErrRoleLookup):
+				code, kind, message = http.StatusServiceUnavailable, "authorization_unavailable", "role lookup unavailable"
+				w.Header().Set("Retry-After", "1")
+			case errors.Is(err, auth.ErrForbidden):
 				code, kind = http.StatusForbidden, "forbidden"
 			}
 			s.audit(r.Context(), contracts.AuditEntry{TenantID: orDash(r.Header.Get("X-Tenant-ID")), ActorType: "user",
 				ActorID: "anonymous", Action: "authenticate", ResourceType: "api", ResourceID: pattern, Outcome: "denied",
-				Details: map[string]any{"reason": err.Error(), "remote": r.RemoteAddr}})
+				Details: map[string]any{"reason": message, "remote": r.RemoteAddr}})
 			if code == http.StatusUnauthorized {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="sre-harness"`)
 			}
-			writeErr(rec, code, kind, err.Error())
+			writeErr(rec, code, kind, message)
 			return
 		}
 		if !known || !p.Has(role) {
@@ -128,6 +145,18 @@ func (s *Server) authMiddleware(mux *http.ServeMux) http.Handler {
 		ctx = security.WithCaller(ctx, security.Caller{TenantID: p.Tenant, Subject: p.Subject, RunID: runID})
 		withMemoryAccess(scoped.ServeHTTP).ServeHTTP(rec, r.WithContext(ctx))
 	})
+}
+
+func intakeDeadlines(w http.ResponseWriter, deadline time.Time) error {
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	// Leave time for the bounded denial audit and a timeout response.
+	if err := controller.SetWriteDeadline(deadline.Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 func orDash(s string) string {

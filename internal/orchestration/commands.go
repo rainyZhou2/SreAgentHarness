@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/outcome"
@@ -68,11 +69,20 @@ type CreateRequest struct {
 // Create creates a Work (idempotent on the key; a different body under the
 // same key is ErrIdempotencyConflict).
 func (s *Service) Create(ctx context.Context, req CreateRequest) (work.Work, bool, error) {
-	n, err := s.prepareCreate(ctx, req)
+	var w work.Work
+	var created bool
+	err := admission.Run(ctx, admission.Work, func(ctx context.Context) error {
+		n, err := s.prepareCreate(ctx, req)
+		if err != nil {
+			return err
+		}
+		w, created, err = s.Store.CreateWork(ctx, n)
+		return err
+	})
 	if err != nil {
 		return work.Work{}, false, err
 	}
-	return s.Store.CreateWork(ctx, n)
+	return w, created, nil
 }
 
 func (s *Service) prepareCreate(ctx context.Context, req CreateRequest) (work.NewWork, error) {
