@@ -46,7 +46,7 @@ func topologyReadError(err error) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
 	default:
-		return errors.New("Kubernetes list request or response decoding failed")
+		return errors.New("the Kubernetes list request or response decoding failed")
 	}
 }
 

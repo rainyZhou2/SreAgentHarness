@@ -306,7 +306,7 @@ func readKubeList[T any](ctx context.Context, k *kube, path string, q url.Values
 	var version string
 	for page := 0; ; page++ {
 		if page >= 100 {
-			return nil, errors.New("Kubernetes list exceeded 100 pages")
+			return nil, errors.New("the Kubernetes list exceeded 100 pages")
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -324,7 +324,7 @@ func readKubeList[T any](ctx context.Context, k *kube, path string, q url.Values
 			}
 			version = l.Metadata.ResourceVersion
 			if n := len(out) + len(l.Items); n > max || n == max && l.Metadata.Continue != "" {
-				return nil, fmt.Errorf("Kubernetes list exceeds %d items", max)
+				return nil, fmt.Errorf("the Kubernetes list exceeds %d items", max)
 			}
 		}
 		out = append(out, l.Items...)
