@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
 )
@@ -17,7 +19,7 @@ func TestUpgradeRecoversCancelledGenerationAfterReopen(t *testing.T) {
 	if err := migrations.ApplyUntil(ctx, pool, "0038_event_recovery"); err != nil {
 		t.Fatal(err)
 	}
-	store := cpsql.OpenPostgres(pool)
+	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { _ = store.Close() })
 	tenant := uuid.NewString()
 	start := time.Now().Add(-time.Hour).UTC()

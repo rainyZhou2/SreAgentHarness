@@ -30,6 +30,7 @@ import (
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/world"
 	"go-sre-harness/migrations"
@@ -132,7 +133,7 @@ func chaosStores(t *testing.T) map[string]*cpsql.Store {
 		if err := migrations.Apply(context.Background(), pool); err != nil {
 			t.Fatal(err)
 		}
-		out["postgres"] = cpsql.OpenPostgres(pool)
+		out["postgres"] = cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	}
 	return out
 }

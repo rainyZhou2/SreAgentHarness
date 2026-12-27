@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/migrations"
 )
 
@@ -29,7 +30,7 @@ func TestLoadSmoke(t *testing.T) {
 		if err := migrations.Apply(context.Background(), pool); err != nil {
 			t.Fatal(err)
 		}
-		stores["postgres"] = cpsql.OpenPostgres(pool)
+		stores["postgres"] = cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	}
 	opt := LoadOptions{Works: 30, Events: 60, Subjects: 10, FactsPerSubject: 4, Snapshots: 20, Concurrency: 4, Replicas: 2}
 	for name, s := range stores {

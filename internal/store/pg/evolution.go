@@ -14,6 +14,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eval"
 	"go-sre-harness/internal/reasoning"
+	contracts "go-sre-harness/internal/store"
 )
 
 var _ eval.Store = (*Store)(nil)
@@ -74,14 +75,7 @@ func (s *Store) ActiveVersion(ctx context.Context, tenantID, profileID string) (
 	return v, err
 }
 
-type ProfileVersion struct {
-	ProfileID string          `json:"profile_id"`
-	Version   int64           `json:"version"`
-	Status    string          `json:"status"`
-	SpecHash  string          `json:"spec_hash"`
-	Spec      json.RawMessage `json:"spec"`
-	CreatedAt time.Time       `json:"created_at"`
-}
+type ProfileVersion = contracts.ProfileVersion
 
 func (s *Store) ListProfileVersions(ctx context.Context, tenantID, profileID string) ([]ProfileVersion, error) {
 	rows, err := s.pool.Query(ctx, `SELECT profile_id, version, status, spec_hash, spec, created_at FROM agent_profiles

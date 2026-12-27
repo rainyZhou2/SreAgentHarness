@@ -7,7 +7,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/profile"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 	"go-sre-harness/internal/tools"
 )
 
@@ -134,7 +134,7 @@ func (s *Server) forkRun(w http.ResponseWriter, r *http.Request) {
 		ProfileVersion int64  `json:"profile_version"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body)
-	run, created, err := s.Store.ForkRun(r.Context(), pg.ForkRunRequest{TenantID: id.tenant, SourceRunID: r.PathValue("run_id"),
+	run, created, err := s.Store.ForkRun(r.Context(), contracts.ForkRunRequest{TenantID: id.tenant, SourceRunID: r.PathValue("run_id"),
 		CheckpointID: body.CheckpointID, IdempotencyKey: key, ActorID: id.actor, ProfileVersion: body.ProfileVersion})
 	if err != nil {
 		s.domainErr(w, err)

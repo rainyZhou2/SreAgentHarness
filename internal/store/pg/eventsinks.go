@@ -10,6 +10,7 @@ import (
 
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventsink"
+	contracts "go-sre-harness/internal/store"
 )
 
 var _ eventsink.Store = (*Store)(nil)
@@ -85,14 +86,7 @@ func (s *Store) AdvanceEventSink(ctx context.Context, sinkID, owner string, c ev
 }
 
 // EventSinkStatus is a sink's cursor state (admin API).
-type EventSinkStatus struct {
-	SinkID     string     `json:"sink_id"`
-	Owner      *string    `json:"owner,omitempty"`
-	LeaseUntil *time.Time `json:"lease_until,omitempty"`
-	Delivered  int64      `json:"delivered"`
-	Skipped    int64      `json:"skipped"`
-	UpdatedAt  time.Time  `json:"updated_at"`
-}
+type EventSinkStatus = contracts.EventSinkStatus
 
 func (s *Store) EventSinkStatuses(ctx context.Context) ([]EventSinkStatus, error) {
 	rows, err := s.pool.Query(ctx, `SELECT sink_id, owner, lease_until, delivered, skipped, updated_at

@@ -5,29 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/kernel"
+	contracts "go-sre-harness/internal/store"
 )
 
-type Checkpoint struct {
-	ID                   string    `json:"id"`
-	RunID                string    `json:"run_id"`
-	LastCommittedStepSeq int64     `json:"last_committed_step_seq"`
-	LastEventSeq         int64     `json:"last_event_seq"`
-	ProfileID            string    `json:"profile_id"`
-	ProfileVersion       int64     `json:"profile_version"`
-	ContextSnapshotID    *string   `json:"context_snapshot_id,omitempty"`
-	MessageCursor        *int64    `json:"message_cursor,omitempty"`
-	CompactionEpoch      int64     `json:"compaction_epoch"`
-	ManifestRef          string    `json:"manifest_ref"`
-	ManifestHash         string    `json:"manifest_hash"`
-	Replayable           bool      `json:"replayable"`
-	CreatedAt            time.Time `json:"created_at"`
-}
+type Checkpoint = contracts.Checkpoint
 
 const checkpointCols = `id, run_id, last_committed_step_seq, last_event_seq, profile_id, profile_version,
 	context_snapshot_id, message_cursor, compaction_epoch, manifest_ref, manifest_hash, replayable, created_at`
@@ -61,14 +47,7 @@ func (s *Store) GetCheckpoint(ctx context.Context, tenantID, id string) (Checkpo
 
 // ---------- fork (§29.4) ----------
 
-type ForkRunRequest struct {
-	TenantID       string
-	SourceRunID    string
-	CheckpointID   string // empty = latest checkpoint of the source run
-	IdempotencyKey string
-	ActorID        string
-	ProfileVersion int64 // 0 = checkpoint's version
-}
+type ForkRunRequest = contracts.ForkRunRequest
 
 // ForkRun creates a new run that continues from a committed checkpoint of
 // another run. The source run is not affected. The new run's history is the

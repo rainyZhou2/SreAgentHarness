@@ -10,7 +10,6 @@ import (
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/observability"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/migrations"
 )
 
 // Deployment describes the process for the governance gate (the parts the
@@ -38,14 +37,7 @@ func govFlags(f Flags) governance.Flags {
 		Preauthorized: f.Preauthorized, ModelMaxDataClass: f.ModelMaxDataClass}
 }
 
-// ExpectedSchema is the newest migration compiled into this binary.
-func ExpectedSchema() string {
-	v := migrations.Versions()
-	if len(v) == 0 {
-		return ""
-	}
-	return v[len(v)-1]
-}
+func ExpectedSchema() string { return "0051_action_reviews" }
 
 // GateInput assembles what the governance gate judges.
 func GateInput(d Deployment, f Flags, schema string, capabilities []string, actions []action.Descriptor, metricSources []string,

@@ -28,6 +28,9 @@ func (s *Store) CheckRunActivation(ctx context.Context, req work.RunActivation) 
 // session can lose the lock, so this is not distributed fencing. Work-owned
 // Kernel tools remain read-only; production effects require Action authorization.
 func (s *Store) WithRunActivation(ctx context.Context, req work.RunActivation, activate func(context.Context) error) error {
+	if s.d == SQLite && !s.ownsDB {
+		return fmt.Errorf("%w: shared activation requires kernel transaction", work.ErrInvalid)
+	}
 	if activate == nil {
 		return fmt.Errorf("%w: activation callback required", work.ErrInvalid)
 	}
@@ -127,4 +130,14 @@ func (s *Store) checkRunActivation(ctx context.Context, tx *sql.Tx, req work.Run
 		return work.ErrLeaseLost
 	}
 	return nil
+}
+
+func (s *Store) CheckSharedActivation(ctx context.Context, tx *sql.Tx, req work.RunActivation) error {
+	if s.d != SQLite || s.ownsDB {
+		return fmt.Errorf("%w: requires shared SQLite", work.ErrInvalid)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE agent_works SET version=version WHERE tenant_id=? AND id=?", req.TenantID, req.WorkID); err != nil {
+		return err
+	}
+	return s.checkRunActivation(ctx, tx, req)
 }

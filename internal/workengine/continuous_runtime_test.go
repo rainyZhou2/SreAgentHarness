@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/api"
 	"go-sre-harness/internal/artifact"
@@ -34,6 +35,7 @@ import (
 	"go-sre-harness/internal/postmortem"
 	"go-sre-harness/internal/protocol"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/work"
@@ -205,7 +207,7 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 				if err := migrations.Apply(ctx, pool); err != nil {
 					t.Fatal(err)
 				}
-				cp, ks = cpsql.OpenPostgres(pool), pg.New(pool, pg.Config{MemoryRetrieval: true})
+				cp, ks = cpsql.OpenPostgres(pgdriver.Wrap(pool)), pg.New(pool, pg.Config{MemoryRetrieval: true})
 			}
 			t.Cleanup(func() { _ = cp.Close() })
 			now := time.Now().UTC()

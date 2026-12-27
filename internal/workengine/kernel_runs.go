@@ -16,8 +16,9 @@ var _ orchestration.Runs = KernelRuns{}
 
 // KernelRuns adapts the kernel run API (api.Server) to Runs.
 type KernelRuns struct {
-	Server        *api.Server
-	WorkAuthority interface {
+	SharedActivation func(context.Context, work.RunActivation) error
+	Server           *api.Server
+	WorkAuthority    interface {
 		WithRunActivation(context.Context, work.RunActivation, func(context.Context) error) error
 	}
 	// MaxResultBytes bounds the result read from the artifact store.
@@ -52,6 +53,9 @@ func (k KernelRuns) ActivateRun(ctx context.Context, req work.RunActivation) err
 	store, ok := k.Server.Store.(workRunStore)
 	if !ok || k.WorkAuthority == nil {
 		return errors.New("work run activation is unsupported")
+	}
+	if k.SharedActivation != nil {
+		return k.SharedActivation(ctx, req)
 	}
 	if err := k.WorkAuthority.WithRunActivation(ctx, req, func(activationCtx context.Context) error {
 		return store.ActivateWorkRun(activationCtx, req.TenantID, req.RunID, domain.WorkRunOwner{WorkID: req.WorkID, Generation: req.Generation, StageID: req.StageID})

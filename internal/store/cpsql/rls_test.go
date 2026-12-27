@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
@@ -60,7 +61,7 @@ func TestRowLevelSecurity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	s := OpenPostgres(pool)
+	s := OpenPostgres(pgdriver.Wrap(pool))
 	defer s.Close()
 	s.Clock = func() time.Time { return t0 }
 

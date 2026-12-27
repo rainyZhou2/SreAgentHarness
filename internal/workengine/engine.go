@@ -192,10 +192,11 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 
 // Options assemble an engine.
 type Options struct {
-	Store          *cpsql.Store
-	Server         *api.Server // kernel run API used by run stages
-	Policy         policy.Gate // nil = policy.Default()
-	ActionSecurity security.Authorizer
+	SharedActivation func(context.Context, work.RunActivation) error
+	Store            *cpsql.Store
+	Server           *api.Server // kernel run API used by run stages
+	Policy           policy.Gate // nil = policy.Default()
+	ActionSecurity   security.Authorizer
 	// Extensions contribute action executors and metric sources.
 	Extensions []plugin.WorkExtension
 	Config     Config
@@ -409,7 +410,7 @@ func New(o Options) (*Engine, error) {
 		}
 		o.Store = o.Store.WithIncidentPolicies(policies)
 	}
-	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store}
+	runs := KernelRuns{Server: o.Server, WorkAuthority: o.Store, SharedActivation: o.SharedActivation}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Shadow: o.Flags.Shadow, Clock: clock,
 		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws)}
 	svc := &orchestration.Service{Store: o.Store, Runs: runs, Actions: recovery, Catalog: cat, Clock: clock, Log: log,

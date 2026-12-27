@@ -10,12 +10,12 @@ import (
 	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/security"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 // Auditor writes security_audit_log entries.
 type Auditor interface {
-	Audit(ctx context.Context, e pg.AuditEntry) error
+	Audit(ctx context.Context, e contracts.AuditEntry) error
 }
 
 // routeRoles maps "METHOD pattern" to the minimum role. GET routes default to
@@ -103,7 +103,7 @@ func (s *Server) authMiddleware(mux *http.ServeMux) http.Handler {
 			if errors.Is(err, auth.ErrForbidden) {
 				code, kind = http.StatusForbidden, "forbidden"
 			}
-			s.audit(r.Context(), pg.AuditEntry{TenantID: orDash(r.Header.Get("X-Tenant-ID")), ActorType: "user",
+			s.audit(r.Context(), contracts.AuditEntry{TenantID: orDash(r.Header.Get("X-Tenant-ID")), ActorType: "user",
 				ActorID: "anonymous", Action: "authenticate", ResourceType: "api", ResourceID: pattern, Outcome: "denied",
 				Details: map[string]any{"reason": err.Error(), "remote": r.RemoteAddr}})
 			if code == http.StatusUnauthorized {
@@ -113,14 +113,14 @@ func (s *Server) authMiddleware(mux *http.ServeMux) http.Handler {
 			return
 		}
 		if !known || !p.Has(role) {
-			s.audit(r.Context(), pg.AuditEntry{TenantID: p.Tenant, ActorType: "user", ActorID: p.Subject,
+			s.audit(r.Context(), contracts.AuditEntry{TenantID: p.Tenant, ActorType: "user", ActorID: p.Subject,
 				Action: "authorize", ResourceType: "api", ResourceID: pattern, Outcome: "denied",
 				Details: map[string]any{"required_role": role, "roles": p.Roles}})
 			writeErr(rec, http.StatusForbidden, "forbidden", "role "+string(role)+" required")
 			return
 		}
 		ctx := auth.WithPrincipal(r.Context(), p)
-		ctx = pg.WithTenant(ctx, p.Tenant)
+		ctx = contracts.WithTenant(ctx, p.Tenant)
 		ctx = security.WithCaller(ctx, security.Caller{TenantID: p.Tenant, Subject: p.Subject, RunID: r.PathValue("run_id")})
 		withMemoryAccess(scoped.ServeHTTP).ServeHTTP(rec, r.WithContext(ctx))
 	})
@@ -133,14 +133,14 @@ func orDash(s string) string {
 	return s
 }
 
-func (s *Server) audit(ctx context.Context, e pg.AuditEntry) {
+func (s *Server) audit(ctx context.Context, e contracts.AuditEntry) {
 	if s.Audit == nil {
 		return
 	}
 	// The audit write must not depend on the request's tenant scoping or cancellation.
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if err := s.Audit.Audit(pg.WithTenant(actx, e.TenantID), e); err != nil && s.Log != nil {
+	if err := s.Audit.Audit(contracts.WithTenant(actx, e.TenantID), e); err != nil && s.Log != nil {
 		s.Log.Error("audit write failed", "err", err, "action", e.Action)
 	}
 }
@@ -153,7 +153,7 @@ func (s *Server) requireCommandRole(w http.ResponseWriter, r *http.Request, id i
 	}
 	p, _ := auth.FromContext(r.Context())
 	if approverOnly(r.Context()) && !approvalCommand(t) {
-		s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: "command." + string(t),
+		s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: "command." + string(t),
 			ResourceType: "run", ResourceID: r.PathValue("run_id"), Outcome: "denied", Details: map[string]any{"reason": "approver_scope"}})
 		writeErr(w, http.StatusForbidden, "approver_scope", "approvers may decide this run's approvals; command "+string(t)+" belongs to its owner")
 		return false
@@ -161,7 +161,7 @@ func (s *Server) requireCommandRole(w http.ResponseWriter, r *http.Request, id i
 	if p.Has(need) {
 		return true
 	}
-	s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: "command." + string(t),
+	s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: "command." + string(t),
 		ResourceType: "run", ResourceID: r.PathValue("run_id"), Outcome: "denied", Details: map[string]any{"required_role": need}})
 	writeErr(w, http.StatusForbidden, "forbidden", "command "+string(t)+" requires role "+string(need))
 	return false

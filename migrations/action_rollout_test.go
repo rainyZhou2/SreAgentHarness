@@ -11,6 +11,7 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
 )
@@ -21,7 +22,7 @@ func TestActionRecoveryPreservesCompensationAcrossReplicaVersions(t *testing.T) 
 	if err := migrations.ApplyUntil(ctx, pool, "0042_event_source_coverage"); err != nil {
 		t.Fatal(err)
 	}
-	store := cpsql.OpenPostgres(pool)
+	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { _ = store.Close() })
 	var template work.Template
 	for _, candidate := range work.Builtin() {

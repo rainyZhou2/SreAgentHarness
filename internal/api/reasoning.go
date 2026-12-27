@@ -13,14 +13,14 @@ import (
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/reasoning"
 	"go-sre-harness/internal/reasoning/improve"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 // ReasoningStore backs the /api/reasoning routes.
 type ReasoningStore interface {
 	improve.Store
 	ReasoningScore(ctx context.Context, tenantID, runID string) (reasoning.RunScore, error)
-	ListMemories(ctx context.Context, tenantID string, f pg.MemoryFilter) ([]memory.Memory, error)
+	ListMemories(ctx context.Context, tenantID string, f contracts.MemoryFilter) ([]memory.Memory, error)
 }
 
 // ReasoningAPI exposes reasoning-quality metrics, the reasoning-pattern
@@ -120,7 +120,7 @@ func (a *ReasoningAPI) patterns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mf := pg.MemoryFilter{Scope: "service", ScopeID: f.Service, Status: r.URL.Query().Get("status"), Limit: 500}
+	mf := contracts.MemoryFilter{Scope: "service", ScopeID: f.Service, Status: r.URL.Query().Get("status"), Limit: 500}
 	ms, err := a.Store.ListMemories(r.Context(), id.tenant, mf)
 	if err != nil {
 		a.Server.domainErr(w, err)
@@ -232,7 +232,7 @@ func (a *ReasoningAPI) improve(w http.ResponseWriter, r *http.Request) {
 	if o.Candidate != nil {
 		resID = o.Candidate.ID
 	}
-	a.Server.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
+	a.Server.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
 		Action: "reasoning.improve", ResourceType: "profile_candidate", ResourceID: resID, Outcome: o.Status,
 		Details: map[string]any{"profile_id": cfg.ProfileID, "reason": o.Reason}})
 	writeJSON(w, http.StatusOK, o)
@@ -281,7 +281,7 @@ func (a *ReasoningAPI) exclusion(exclude bool) http.HandlerFunc {
 		if err != nil {
 			outcome = "rejected"
 		}
-		a.Server.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: action,
+		a.Server.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: action,
 			ResourceType: "memory", ResourceID: memID, Outcome: outcome,
 			Details: map[string]any{"profile_id": b.ProfileID, "candidate_id": c.ID}})
 		if err != nil {

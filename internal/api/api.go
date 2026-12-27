@@ -24,7 +24,7 @@ import (
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/profile"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 	"go-sre-harness/internal/stream"
 	"go-sre-harness/internal/tools"
 )
@@ -46,9 +46,9 @@ type Store interface {
 	// Conversation (§29).
 	CreateSession(ctx context.Context, req domain.CreateSessionRequest) (domain.Session, bool, error)
 	GetSession(ctx context.Context, tenantID, sessionID string) (domain.Session, error)
-	ListSessions(ctx context.Context, tenantID string, f pg.SessionFilter) ([]pg.SessionSummary, error)
+	ListSessions(ctx context.Context, tenantID string, f contracts.SessionFilter) ([]contracts.SessionSummary, error)
 	UpdateSession(ctx context.Context, tenantID, id string, title, status *string) (domain.Session, error)
-	ListPendingApprovals(ctx context.Context, tenantID string, limit int) ([]pg.PendingApproval, error)
+	ListPendingApprovals(ctx context.Context, tenantID string, limit int) ([]contracts.PendingApproval, error)
 	ResumeSession(ctx context.Context, tenantID, sessionID string) (domain.SessionView, error)
 	SubmitTurn(ctx context.Context, req domain.SubmitTurnRequest, policy domain.BranchPolicy, maxPending int) (domain.SubmittedTurn, error)
 	ListTurns(ctx context.Context, tenantID, sessionID, branchID string) ([]domain.Turn, error)
@@ -57,15 +57,15 @@ type Store interface {
 	BranchMessages(ctx context.Context, tenantID, branchID string, upTo int64) ([]domain.Message, error)
 
 	// Model usage and cost (§34, §36).
-	ListModelRequests(ctx context.Context, tenantID, runID string) ([]pg.ModelRequestView, error)
-	RunCost(ctx context.Context, tenantID, runID string) (pg.CostSummary, error)
-	TenantCost(ctx context.Context, tenantID string, since time.Time) (pg.CostSummary, error)
-	ListStreamSegments(ctx context.Context, tenantID, runID string) ([]pg.SegmentView, error)
+	ListModelRequests(ctx context.Context, tenantID, runID string) ([]contracts.ModelRequestView, error)
+	RunCost(ctx context.Context, tenantID, runID string) (contracts.CostSummary, error)
+	TenantCost(ctx context.Context, tenantID string, since time.Time) (contracts.CostSummary, error)
+	ListStreamSegments(ctx context.Context, tenantID, runID string) ([]contracts.SegmentView, error)
 
 	// Checkpoints and fork (§29.4).
-	ListCheckpoints(ctx context.Context, tenantID, runID string) ([]pg.Checkpoint, error)
-	ForkRun(ctx context.Context, req pg.ForkRunRequest) (domain.Run, bool, error)
-	StepOutputRevisions(ctx context.Context, tenantID, stepID string) ([]pg.OutputRevision, error)
+	ListCheckpoints(ctx context.Context, tenantID, runID string) ([]contracts.Checkpoint, error)
+	ForkRun(ctx context.Context, req contracts.ForkRunRequest) (domain.Run, bool, error)
+	StepOutputRevisions(ctx context.Context, tenantID, stepID string) ([]contracts.OutputRevision, error)
 }
 
 type Server struct {
@@ -142,9 +142,9 @@ type Extension interface {
 type AdminStore interface {
 	BindRole(ctx context.Context, tenantID, principalID string, role auth.Role, actor string) error
 	UnbindRole(ctx context.Context, tenantID, principalID string, role auth.Role) error
-	ListAudit(ctx context.Context, tenantID string, limit int) ([]pg.AuditEntry, error)
-	ListRoleBindings(ctx context.Context, tenantID string) ([]pg.RoleBinding, error)
-	ListRevocations(ctx context.Context, tenantID string, limit int) ([]pg.RevocationEvent, error)
+	ListAudit(ctx context.Context, tenantID string, limit int) ([]contracts.AuditEntry, error)
+	ListRoleBindings(ctx context.Context, tenantID string) ([]contracts.RoleBinding, error)
+	ListRevocations(ctx context.Context, tenantID string, limit int) ([]contracts.RevocationEvent, error)
 }
 
 // Extend adds an API extension (memory, evaluation, plugins, ...).
@@ -568,7 +568,7 @@ func (s *Server) postCommand(w http.ResponseWriter, r *http.Request) {
 		} else if err != nil {
 			outcome, details["error"] = "rejected", err.Error()
 		}
-		s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
+		s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
 			Action: "command." + string(req.Type), ResourceType: "run", ResourceID: r.PathValue("run_id"),
 			Outcome: outcome, Details: details, TraceID: obs.TraceID(r.Context())})
 	}

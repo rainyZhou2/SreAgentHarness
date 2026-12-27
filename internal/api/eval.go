@@ -4,17 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"go-sre-harness/internal/domain"
 	"net/http"
 
 	"go-sre-harness/internal/auth"
+	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eval"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 type EvalStore interface {
 	ListDatasets(ctx context.Context, tenantID string) ([]eval.Dataset, error)
-	ListProfileVersions(ctx context.Context, tenantID, profileID string) ([]pg.ProfileVersion, error)
+	ListProfileVersions(ctx context.Context, tenantID, profileID string) ([]contracts.ProfileVersion, error)
 	ListCandidates(ctx context.Context, tenantID, profileID string) ([]eval.Candidate, error)
 	ListRollouts(ctx context.Context, tenantID, profileID string) ([]eval.Rollout, error)
 }
@@ -81,7 +81,7 @@ func (e *EvalAPI) auditAction(r *http.Request, id identity, action, resType, res
 		}
 		details["error"] = err.Error()
 	}
-	e.Server.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: action,
+	e.Server.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: action,
 		ResourceType: resType, ResourceID: resID, Outcome: outcome, Details: details})
 }
 

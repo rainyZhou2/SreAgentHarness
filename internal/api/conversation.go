@@ -4,14 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go-sre-harness/internal/auth"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 // ---------- sessions and turns (§29) ----------
@@ -71,7 +71,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	f := pg.SessionFilter{Limit: 50, Query: strings.TrimSpace(q.Get("q"))}
+	f := contracts.SessionFilter{Limit: 50, Query: strings.TrimSpace(q.Get("q"))}
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 200 {
@@ -101,7 +101,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if list == nil {
-		list = []pg.SessionSummary{}
+		list = []contracts.SessionSummary{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 }
@@ -152,7 +152,7 @@ func (s *Server) updateSession(w http.ResponseWriter, r *http.Request) {
 	if body.Title != nil {
 		details["title"] = *body.Title
 	}
-	s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: "session.update",
+	s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: "session.update",
 		ResourceType: "session", ResourceID: sid, Outcome: "applied", Details: details})
 	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
 }
@@ -178,7 +178,7 @@ func (s *Server) listPendingApprovals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p, _ := auth.FromContext(r.Context()); !p.Has(auth.Approver) {
-		own := make([]pg.PendingApproval, 0, len(list))
+		own := make([]contracts.PendingApproval, 0, len(list))
 		for _, a := range list {
 			if a.InitiatorID != nil && *a.InitiatorID == id.actor {
 				own = append(own, a)
@@ -187,7 +187,7 @@ func (s *Server) listPendingApprovals(w http.ResponseWriter, r *http.Request) {
 		list = own
 	}
 	if list == nil {
-		list = []pg.PendingApproval{}
+		list = []contracts.PendingApproval{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"approvals": list})
 }

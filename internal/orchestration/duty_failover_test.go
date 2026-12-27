@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
 )
@@ -81,7 +83,7 @@ func TestIncidentPostgresPromotion(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	service := func(pool *pgxpool.Pool) *Service {
-		s := cpsql.OpenPostgres(pool)
+		s := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 		t.Cleanup(func() {
 			if err := s.Close(); err != nil {
 				t.Error(err)

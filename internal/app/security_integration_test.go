@@ -15,6 +15,7 @@ import (
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/security/revocation"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/migrations"
 )
 
@@ -62,7 +63,7 @@ func newPostgresSecurityStore(t *testing.T) *cpsql.Store {
 	if err := migrations.Apply(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	store := cpsql.OpenPostgres(pool)
+	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { _ = store.Close() })
 	return store
 }

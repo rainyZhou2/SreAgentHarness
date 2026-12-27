@@ -7,7 +7,7 @@ import (
 
 	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/obs"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Server) whoami(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +49,7 @@ func (s *Server) roleBinding(w http.ResponseWriter, r *http.Request, bind bool) 
 	if err != nil {
 		outcome = "rejected"
 	}
-	s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: action,
+	s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor, Action: action,
 		ResourceType: "principal", ResourceID: b.PrincipalID, Outcome: outcome, Details: map[string]any{"role": b.Role},
 		TraceID: obs.TraceID(r.Context())})
 	if err != nil {
@@ -87,7 +87,7 @@ func (s *Server) listRoleBindings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bindings == nil {
-		bindings = []pg.RoleBinding{}
+		bindings = []contracts.RoleBinding{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"bindings": bindings})
 }
@@ -104,7 +104,7 @@ func (s *Server) listRevocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if events == nil {
-		events = []pg.RevocationEvent{}
+		events = []contracts.RevocationEvent{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"revocations": events})
 }

@@ -13,6 +13,8 @@ import (
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/security/revocation"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
+	"go-sre-harness/internal/store/cpsql/pglisten"
 	"go-sre-harness/internal/store/pg"
 )
 
@@ -74,7 +76,7 @@ func buildSecurity(pool *pgxpool.Pool, cfg SecurityConfig, mode security.Mode, m
 	if err != nil {
 		return nil, fmt.Errorf("security constraints: %w", err)
 	}
-	store := cpsql.OpenPostgres(pool)
+	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	cache := revocation.NewCache(store, time.Now)
 	observer := newSecurityObserver(metrics)
 	service := &security.Service{
@@ -99,8 +101,8 @@ func (s *securityRuntime) setPolicyGate(gate policy.Gate) {
 	s.Service.Evaluator = evaluator
 }
 
-func (s *securityRuntime) listener() *cpsql.SecurityListener {
-	return &cpsql.SecurityListener{
+func (s *securityRuntime) listener() *pglisten.SecurityListener {
+	return &pglisten.SecurityListener{
 		Config: s.pool.Config().ConnConfig.Copy(),
 		Invalidate: func(event cpsql.SecurityNotification) {
 			s.cache.Invalidate(event.TenantID, event.ScopeID)

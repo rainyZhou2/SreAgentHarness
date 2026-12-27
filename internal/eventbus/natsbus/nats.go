@@ -1,4 +1,4 @@
-package eventbus
+package natsbus
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/eventbus"
 	"go-sre-harness/internal/eventlog"
 )
 
@@ -84,7 +85,7 @@ func (b *NATS) Shared() bool { return true }
 
 func (b *NATS) Publish(ctx context.Context, e domain.Event) error {
 	if b.closed.Load() {
-		return ErrClosed
+		return eventbus.ErrClosed
 	}
 	data, err := json.Marshal(e)
 	if err != nil {
@@ -96,7 +97,7 @@ func (b *NATS) Publish(ctx context.Context, e domain.Event) error {
 
 func (b *NATS) Subscribe(ctx context.Context, tenantID, runID string) (<-chan domain.Event, func(), error) {
 	if b.closed.Load() {
-		return nil, nil, ErrClosed
+		return nil, nil, eventbus.ErrClosed
 	}
 	cons, err := b.js.OrderedConsumer(ctx, b.stream, jetstream.OrderedConsumerConfig{
 		FilterSubjects:    []string{eventlog.Subject(tenantID, runID)},

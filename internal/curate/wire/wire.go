@@ -9,12 +9,12 @@ import (
 
 	"go-sre-harness/internal/curate"
 	"go-sre-harness/internal/memory"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 // MemoryStore is what both stores provide.
 type MemoryStore interface {
-	ListMemories(ctx context.Context, tenantID string, f pg.MemoryFilter) ([]memory.Memory, error)
+	ListMemories(ctx context.Context, tenantID string, f contracts.MemoryFilter) ([]memory.Memory, error)
 	GetMemory(ctx context.Context, tenantID, id string) (memory.Memory, error)
 	TransitionMemory(ctx context.Context, tenantID, id, from, to, actor, reason string) (memory.Memory, error)
 	MemoryLastHits(ctx context.Context, tenantID string, ids []string) (map[string]time.Time, error)
@@ -28,7 +28,7 @@ func Memories(s MemoryStore) curate.Memories { return adapter{s} }
 func (a adapter) ActiveMemories(ctx context.Context, tenantID string, limit int) ([]memory.Memory, error) {
 	var out []memory.Memory
 	for _, status := range []string{memory.Verified, memory.Approved} {
-		items, err := a.ListMemories(ctx, tenantID, pg.MemoryFilter{Status: status, Limit: limit})
+		items, err := a.ListMemories(ctx, tenantID, contracts.MemoryFilter{Status: status, Limit: limit})
 		if err != nil {
 			return nil, err
 		}

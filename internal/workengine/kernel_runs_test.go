@@ -18,6 +18,7 @@ import (
 	"go-sre-harness/internal/localstore"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
@@ -85,7 +86,7 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 					if err := migrations.Apply(ctx, pool); err != nil {
 						t.Fatal(err)
 					}
-					cp, ks = cpsql.OpenPostgres(pool), pg.New(pool, pg.Config{})
+					cp, ks = cpsql.OpenPostgres(pgdriver.Wrap(pool)), pg.New(pool, pg.Config{})
 				}
 				t.Cleanup(func() { _ = cp.Close() })
 				tenant := uuid.NewString()

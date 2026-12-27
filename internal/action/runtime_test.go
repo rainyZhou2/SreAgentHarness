@@ -33,6 +33,7 @@ import (
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/world"
 	"go-sre-harness/migrations"
@@ -185,7 +186,7 @@ func forEachStore(t *testing.T, fn func(t *testing.T, e *env)) {
 		if err := migrations.Apply(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
-		s := cpsql.OpenPostgres(pool)
+		s := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 		defer s.Close()
 		run(t, s)
 	})

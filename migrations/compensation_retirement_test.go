@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
 )
@@ -21,7 +22,7 @@ func TestCompensationRetirementSerializesWithNewActions(t *testing.T) {
 	if err := migrations.Apply(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	store := cpsql.OpenPostgres(pool)
+	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { _ = store.Close() })
 	template := work.Builtin()[0]
 	w, _, err := store.CreateWork(ctx, work.NewWork{TenantID: uuid.NewString(), Kind: template.Kind,

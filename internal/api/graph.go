@@ -2,14 +2,14 @@ package api
 
 import (
 	"encoding/json"
-	"go-sre-harness/internal/auth"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Server) graphSearch(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +144,7 @@ func (s *Server) graphRelate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "invalid_relation", err.Error())
 		return
 	}
-	s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
+	s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
 		Action: "graph.relate", ResourceType: "graph_relation", ResourceID: body.SrcRef,
 		Outcome: "applied", Details: map[string]any{"dst_ref": body.DstRef, "relation": body.Relation}})
 	writeJSON(w, http.StatusOK, rel)
@@ -165,7 +165,7 @@ func (s *Server) graphUnrelate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_relation", err.Error())
 		return
 	}
-	s.audit(r.Context(), pg.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
+	s.audit(r.Context(), contracts.AuditEntry{TenantID: id.tenant, ActorType: "user", ActorID: id.actor,
 		Action: "graph.unrelate", ResourceType: "graph_relation", ResourceID: src,
 		Outcome: "applied", Details: map[string]any{"dst_ref": dst, "relation": relation}})
 	w.WriteHeader(http.StatusNoContent)

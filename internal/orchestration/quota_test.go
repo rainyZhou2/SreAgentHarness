@@ -14,6 +14,7 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
 )
@@ -97,7 +98,7 @@ func quotaStores(t *testing.T, fn func(t *testing.T, s *cpsql.Store)) {
 		if err := migrations.Apply(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
-		s := cpsql.OpenPostgres(pool)
+		s := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 		defer s.Close()
 		fn(t, s)
 	})

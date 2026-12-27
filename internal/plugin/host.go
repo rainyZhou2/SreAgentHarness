@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,16 +12,24 @@ import (
 
 	"go-sre-harness/internal/api"
 	"go-sre-harness/internal/artifact"
+	"go-sre-harness/internal/curate"
+	curatewire "go-sre-harness/internal/curate/wire"
+	"go-sre-harness/internal/envctx"
 	"go-sre-harness/internal/eval"
 	"go-sre-harness/internal/eventbus"
+	"go-sre-harness/internal/eventlog"
 	"go-sre-harness/internal/extensions"
 	gw "go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/netguard"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/policy"
+	"go-sre-harness/internal/reasoning"
+	"go-sre-harness/internal/reasoning/improve"
+	"go-sre-harness/internal/retention"
+	"go-sre-harness/internal/runsearch"
 	"go-sre-harness/internal/security"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 	"go-sre-harness/internal/stream"
 	"go-sre-harness/internal/tools"
 )
@@ -36,12 +45,33 @@ var (
 	ErrHealthFailed      = errors.New("plugin health failed")
 )
 
+type RuntimeStore interface {
+	RegisterProfile(ctx context.Context, tenantID, profileID string, version int64, spec json.RawMessage) (bool, error)
+	reasoning.RecorderStore
+	api.EvalStore
+	api.MemoryStore
+	api.ReasoningStore
+	curate.Store
+	curatewire.MemoryStore
+	runsearch.Source
+	eventlog.Store
+	retention.Store
+	envctx.DependencyStore
+	improve.Store
+	policy.ActionCounter
+	extensions.ToolToggles
+	memory.ConsolidationStore
+	memory.IndexStore
+	memory.Store
+	Audit(context.Context, contracts.AuditEntry) error
+}
+
 type Host struct {
 	Mode        string
 	CoreVersion string
 	HTTPAddr    string
 	Log         *slog.Logger
-	Store       *pg.Store
+	Store       RuntimeStore
 	Metrics     *obs.Metrics
 
 	Artifacts artifact.Store

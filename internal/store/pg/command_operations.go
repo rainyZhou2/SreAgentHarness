@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"go-sre-harness/internal/domain"
+	contracts "go-sre-harness/internal/store"
 )
 
 // Extended run commands (§29.5, §35.6). All run inside ApplyCommand's transaction with
@@ -250,14 +251,7 @@ func (s *Store) migrateProfile(ctx context.Context, r *runTx, cmd *domain.Comman
 }
 
 // StepOutputRevisions lists the revision history of a step's output.
-type OutputRevision struct {
-	Revision            int     `json:"revision"`
-	OutputRef           string  `json:"output_ref"`
-	Source              string  `json:"source"`
-	CommandID           *string `json:"command_id,omitempty"`
-	Reason              *string `json:"reason,omitempty"`
-	SideEffectsReverted bool    `json:"side_effects_reverted"`
-}
+type OutputRevision = contracts.OutputRevision
 
 func (s *Store) StepOutputRevisions(ctx context.Context, tenantID, stepID string) ([]OutputRevision, error) {
 	rows, err := s.pool.Query(ctx, `SELECT revision, output_ref, source, command_id, reason, side_effects_reverted

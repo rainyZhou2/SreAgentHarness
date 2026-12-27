@@ -36,7 +36,7 @@ func TestLocalWorkWakeUsesIndependentConsumer(t *testing.T) {
 
 func TestWorkPayloadRequiresWorkID(t *testing.T) {
 	for _, payload := range [][]byte{nil, []byte(`{"run_id":"run-1"}`), []byte(`{"work_id":""}`)} {
-		if _, err := workIDOf(payload); err == nil {
+		if _, err := WorkIDOf(payload); err == nil {
 			t.Fatalf("accepted payload %s", payload)
 		}
 	}

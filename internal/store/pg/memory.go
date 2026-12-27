@@ -14,6 +14,7 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/memorycontext"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Store) KnownServices(ctx context.Context, tenantID string, limit int) ([]string, error) {
@@ -590,13 +591,7 @@ func (s *Store) GetMemory(ctx context.Context, tenantID, id string) (memory.Memo
 		memoryACLPredicate(3), tenantID, id, memorySubjects(ctx)))
 }
 
-type MemoryFilter struct {
-	Status  string
-	Scope   string
-	ScopeID string
-	Query   string
-	Limit   int
-}
+type MemoryFilter = contracts.MemoryFilter
 
 func (s *Store) ListMemories(ctx context.Context, tenantID string, f MemoryFilter) ([]memory.Memory, error) {
 	if f.Limit <= 0 || f.Limit > 500 {
@@ -793,14 +788,7 @@ func (s *Store) InsertExperience(ctx context.Context, e memory.Experience) (bool
 	return err == nil && tag.RowsAffected() > 0, err
 }
 
-type ExperienceView struct {
-	ID           string    `json:"id"`
-	RunID        string    `json:"run_id"`
-	Outcome      string    `json:"outcome"`
-	LessonsRef   string    `json:"lessons_ref"`
-	QualityState string    `json:"quality_state"`
-	CreatedAt    time.Time `json:"created_at"`
-}
+type ExperienceView = contracts.ExperienceView
 
 func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]ExperienceView, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, run_id, outcome, lessons_ref, quality_state, created_at FROM experiences
@@ -868,17 +856,7 @@ func (s *Store) ListFeedback(ctx context.Context, tenantID, runID string) ([]mem
 
 // ---------- incident shared working memory (§8.1) ----------
 
-type IncidentEvent struct {
-	Version   int64           `json:"version"`
-	EventType string          `json:"event_type"`
-	RunID     *string         `json:"run_id,omitempty"`
-	StepID    *string         `json:"step_id,omitempty"`
-	ActorType string          `json:"actor_type"`
-	ActorID   *string         `json:"actor_id,omitempty"`
-	Payload   json.RawMessage `json:"payload"`
-	Trust     string          `json:"trust"`
-	CreatedAt time.Time       `json:"created_at"`
-}
+type IncidentEvent = contracts.IncidentEvent
 
 // AppendIncidentEvent appends to the incident's ordered working memory. The
 // incident's memory_version is what new context snapshots pin.

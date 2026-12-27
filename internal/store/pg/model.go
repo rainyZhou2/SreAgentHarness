@@ -10,6 +10,7 @@ import (
 	"go-sre-harness/internal/domain"
 	gw "go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/retention"
+	contracts "go-sre-harness/internal/store"
 	"go-sre-harness/internal/stream"
 )
 
@@ -147,35 +148,9 @@ func (s *Store) SpentMicros(ctx context.Context, tenantID string, since time.Tim
 
 // ---------- cost / usage views (P1-A, §36.3) ----------
 
-type ModelRequestView struct {
-	ID          string             `json:"id"`
-	StepID      string             `json:"step_id"`
-	ModelAlias  string             `json:"model_alias"`
-	Status      string             `json:"status"`
-	ErrorCode   *string            `json:"error_code,omitempty"`
-	ManifestRef string             `json:"manifest_ref"`
-	RequestHash string             `json:"request_hash"`
-	ResponseRef *string            `json:"response_ref,omitempty"`
-	CreatedAt   time.Time          `json:"created_at"`
-	FinishedAt  *time.Time         `json:"finished_at,omitempty"`
-	Attempts    []ModelAttemptView `json:"attempts"`
-}
+type ModelRequestView = contracts.ModelRequestView
 
-type ModelAttemptView struct {
-	ID           string  `json:"id"`
-	AttemptNo    int     `json:"attempt_no"`
-	EndpointID   string  `json:"endpoint_id"`
-	Model        string  `json:"model"`
-	Status       string  `json:"status"`
-	FinishReason *string `json:"finish_reason,omitempty"`
-	ErrorCode    *string `json:"error_code,omitempty"`
-	TTFTms       *int64  `json:"ttft_ms,omitempty"`
-	UsageState   *string `json:"usage_state,omitempty"`
-	InputTokens  *int64  `json:"input_tokens,omitempty"`
-	OutputTokens *int64  `json:"output_tokens,omitempty"`
-	CachedTokens *int64  `json:"cached_input_tokens,omitempty"`
-	CostMicros   *int64  `json:"cost_micros,omitempty"`
-}
+type ModelAttemptView = contracts.ModelAttemptView
 
 func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) ([]ModelRequestView, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, step_id, model_alias, status, error_code, manifest_ref, request_hash,
@@ -222,17 +197,7 @@ func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) (
 	return reqs, rows.Err()
 }
 
-type CostSummary struct {
-	Requests          int64            `json:"model_requests"`
-	Attempts          int64            `json:"attempts"`
-	InputTokens       int64            `json:"input_tokens"`
-	OutputTokens      int64            `json:"output_tokens"`
-	CachedInputTokens int64            `json:"cached_input_tokens"`
-	CostMicros        int64            `json:"cost_micros"`
-	CostUSD           float64          `json:"cost_usd"`
-	UnknownUsage      int64            `json:"attempts_with_unknown_usage"`
-	ByModel           map[string]int64 `json:"cost_micros_by_model"`
-}
+type CostSummary = contracts.CostSummary
 
 // RunCost aggregates the effective usage of every attempt of a run.
 func (s *Store) RunCost(ctx context.Context, tenantID, runID string) (CostSummary, error) {
@@ -292,14 +257,7 @@ func (s *Store) InsertStreamSegment(ctx context.Context, seg stream.Segment) err
 	})
 }
 
-type SegmentView struct {
-	ModelRequestID string    `json:"model_request_id"`
-	No             int       `json:"segment_no"`
-	FirstSeq       int64     `json:"first_delta_seq"`
-	LastSeq        int64     `json:"last_delta_seq"`
-	Ref            string    `json:"segment_ref"`
-	ExpiresAt      time.Time `json:"expires_at"`
-}
+type SegmentView = contracts.SegmentView
 
 func (s *Store) ListStreamSegments(ctx context.Context, tenantID, runID string) ([]SegmentView, error) {
 	rows, err := s.pool.Query(ctx, `SELECT model_request_id, segment_no, first_delta_seq, last_delta_seq, segment_ref, expires_at

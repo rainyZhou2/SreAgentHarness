@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"go-sre-harness/internal/domain"
+	contracts "go-sre-harness/internal/store"
 )
 
 // Conversation persistence (§29.3). Ordering is enforced by locking the
@@ -584,22 +584,10 @@ func (s *Store) RunConversation(ctx context.Context, tenantID, runID string) ([]
 }
 
 // SessionSummary is a session with its latest activity, for listings.
-type SessionSummary struct {
-	domain.Session
-	LastActivityAt time.Time `json:"last_activity_at"`
-	Turns          int64     `json:"turns"`
-	ActiveTurns    int64     `json:"active_turns"`
-	LatestRunID    string    `json:"latest_run_id,omitempty"`
-}
+type SessionSummary = contracts.SessionSummary
 
 // SessionFilter selects sessions for ListSessions.
-type SessionFilter struct {
-	Status string // ACTIVE (default) or ARCHIVED
-	Query  string // case-insensitive substring of the title
-	Limit  int
-	// CreatedBy limits the list to one user's sessions ("" lists the tenant's).
-	CreatedBy string
-}
+type SessionFilter = contracts.SessionFilter
 
 // ListSessions returns the tenant's sessions in one status (ACTIVE by
 // default), most recently used first, optionally filtered by title.
@@ -660,13 +648,7 @@ func (s *Store) UpdateSession(ctx context.Context, tenantID, id string, title, s
 
 // PendingApproval is an approval waiting for a decision, with where it
 // came from.
-type PendingApproval struct {
-	domain.ApprovalRequest
-	RunID        string  `json:"run_id"`
-	SessionID    *string `json:"session_id,omitempty"`
-	SessionTitle *string `json:"session_title,omitempty"`
-	InitiatorID  *string `json:"initiator_id,omitempty"`
-}
+type PendingApproval = contracts.PendingApproval
 
 // ListPendingApprovals returns the tenant's unexpired pending approvals,
 // newest first.

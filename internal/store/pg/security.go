@@ -9,22 +9,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/auth"
+	contracts "go-sre-harness/internal/store"
 )
 
 // ---------- security audit (§19.3) ----------
 
-type AuditEntry struct {
-	TenantID     string         `json:"tenant_id"`
-	ActorType    string         `json:"actor_type"` // user | service | system
-	ActorID      string         `json:"actor_id"`
-	Action       string         `json:"action"`
-	ResourceType string         `json:"resource_type"`
-	ResourceID   string         `json:"resource_id,omitempty"`
-	Outcome      string         `json:"outcome"` // allowed | denied | applied | rejected
-	Details      map[string]any `json:"details,omitempty"`
-	TraceID      string         `json:"trace_id,omitempty"`
-	OccurredAt   time.Time      `json:"occurred_at"`
-}
+type AuditEntry = contracts.AuditEntry
 
 func (s *Store) Audit(ctx context.Context, e AuditEntry) error {
 	var rid, trace *string
@@ -101,14 +91,12 @@ func (s *Store) UnbindRole(ctx context.Context, tenantID, principalID string, ro
 
 // ---------- row level security (§13.7) ----------
 
-type tenantKey struct{}
-
 // WithTenant scopes every query made with ctx to one tenant: the pool hook
 // sets app.tenant_id on the connection, and the RLS policies hide other
 // tenants' rows. Background roles (workers, reconciler) leave it unset.
 // RLS only binds roles without BYPASSRLS (i.e. not superusers).
 func WithTenant(ctx context.Context, tenantID string) context.Context {
-	return context.WithValue(ctx, tenantKey{}, tenantID)
+	return contracts.WithTenant(ctx, tenantID)
 }
 
 // ConfigureRLS installs the pool hooks that apply WithTenant.
@@ -142,7 +130,7 @@ func configureSessions(cfg *pgxpool.Config, writer bool) {
 	cfg.PrepareConn = func(ctx context.Context, c *pgx.Conn) (bool, error) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		t, _ := ctx.Value(tenantKey{}).(string)
+		t := contracts.Tenant(ctx)
 		tag, err := c.Exec(ctx, query, t)
 		return err == nil && tag.RowsAffected() == 1, nil
 	}
@@ -155,12 +143,7 @@ func configureSessions(cfg *pgxpool.Config, writer bool) {
 }
 
 // RoleBinding is one principal-role grant.
-type RoleBinding struct {
-	PrincipalID string    `json:"principal_id"`
-	Role        auth.Role `json:"role"`
-	CreatedBy   string    `json:"created_by"`
-	CreatedAt   time.Time `json:"created_at"`
-}
+type RoleBinding = contracts.RoleBinding
 
 // ListRoleBindings returns the tenant's grants, stable by principal and role.
 func (s *Store) ListRoleBindings(ctx context.Context, tenantID string) ([]RoleBinding, error) {
@@ -182,15 +165,7 @@ func (s *Store) ListRoleBindings(ctx context.Context, tenantID string) ([]RoleBi
 }
 
 // RevocationEvent is one append-only revocation record.
-type RevocationEvent struct {
-	ID        string    `json:"id"`
-	Scope     string    `json:"scope"`
-	ScopeID   string    `json:"scope_id"`
-	Version   int64     `json:"version"`
-	ActorID   string    `json:"actor_id"`
-	Reason    string    `json:"reason"`
-	CreatedAt time.Time `json:"created_at"`
-}
+type RevocationEvent = contracts.RevocationEvent
 
 // ListRevocations returns the newest revocation events for a tenant.
 func (s *Store) ListRevocations(ctx context.Context, tenantID string, limit int) ([]RevocationEvent, error) {

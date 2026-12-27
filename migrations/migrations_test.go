@@ -18,6 +18,7 @@ import (
 
 	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
@@ -186,7 +187,7 @@ func TestUpgradeKeepsOldRecordsReadable(t *testing.T) {
 	if err != nil || m.Title != "Roll back checkout" || m.Applicability != nil || m.Verification.SuccessCount != 0 {
 		t.Fatalf("v1 memory after upgrade: %v %+v", err, m)
 	}
-	cp := cpsql.OpenPostgres(pool)
+	cp := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	w, err := cp.GetWork(ctx, tn, workID)
 	if err != nil {
 		t.Fatalf("v2 Work after upgrade: %v", err)

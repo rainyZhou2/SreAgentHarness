@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/evidence"
@@ -49,9 +47,10 @@ func (s *Store) UnsettledActions(ctx context.Context, tenantID string, targetRef
 	return scanRecords(rows)
 }
 
-// KernelEffects reads the kernel's tool effect ledger (PostgreSQL; the
-// SQLite control plane has no kernel tables and returns none).
 func (s *Store) KernelEffects(ctx context.Context, tenantID string, targets []string, openOnly bool, limit int) ([]action.KernelEffect, error) {
+	if s.Kernel != nil {
+		return s.Kernel.KernelEffects(ctx, tenantID, targets, openOnly, limit)
+	}
 	if s.d != Postgres || len(targets) == 0 {
 		return nil, nil
 	}
@@ -173,8 +172,8 @@ func (s *Store) CreateAction(ctx context.Context, r action.Record) (action.Recor
 		}
 		return existing, false, nil
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "compensation_scheduler_retirement" {
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "23514" && s.constraintName != nil && s.constraintName(err) == "compensation_scheduler_retirement" {
 		return r, false, fmt.Errorf("%w: compatible compensation scheduler retirement approved", action.ErrPrecondition)
 	}
 	return out, created, err

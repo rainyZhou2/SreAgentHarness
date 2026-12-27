@@ -16,6 +16,7 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/workbench"
 	"go-sre-harness/internal/workeval"
@@ -378,7 +379,7 @@ func openControlPlane(ctx context.Context, getenv func(string) string) (*cpsql.S
 	if err != nil {
 		return nil, nil, err
 	}
-	return cpsql.OpenPostgres(pool), pool.Close, nil
+	return cpsql.OpenPostgres(pgdriver.Wrap(pool)), pool.Close, nil
 }
 
 func workBenchLoad(ctx context.Context, kind string, opt workbench.LoadOptions, budgetPath string,
@@ -428,7 +429,7 @@ func workBenchLoad(ctx context.Context, kind string, opt workbench.LoadOptions, 
 			return 2
 		}
 		defer pool.Close()
-		store = cpsql.OpenPostgres(pool)
+		store = cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	default:
 		fmt.Fprintln(stderr, "work-bench: -store must be sqlite or postgres")
 		return 2

@@ -14,7 +14,7 @@ import (
 	"go-sre-harness/internal/curate"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/memory"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 type MemoryStore interface {
@@ -23,13 +23,13 @@ type MemoryStore interface {
 	GetMemory(ctx context.Context, tenantID, id string) (memory.Memory, error)
 	VerifyMemory(ctx context.Context, input memory.VerificationInput, verifier, idempotencyKey string) (memory.VerificationRecord, memory.Memory, error)
 	ApproveMemory(ctx context.Context, tenantID, id string, expectedVersion int64, approver string) (memory.Memory, error)
-	ListMemories(ctx context.Context, tenantID string, f pg.MemoryFilter) ([]memory.Memory, error)
+	ListMemories(ctx context.Context, tenantID string, f contracts.MemoryFilter) ([]memory.Memory, error)
 	PutServiceDependency(ctx context.Context, tenantID, service, dependsOn, relation string) error
 	PutFeedback(ctx context.Context, tenantID, runID string, f memory.Feedback) error
 	ListFeedback(ctx context.Context, tenantID, runID string) ([]memory.Feedback, error)
-	ListExperiences(ctx context.Context, tenantID, runID string) ([]pg.ExperienceView, error)
-	AppendIncidentEvent(ctx context.Context, tenantID, incidentID string, e pg.IncidentEvent, expected *int64) (int64, error)
-	ListIncidentEvents(ctx context.Context, tenantID, incidentID string, upTo int64) ([]pg.IncidentEvent, error)
+	ListExperiences(ctx context.Context, tenantID, runID string) ([]contracts.ExperienceView, error)
+	AppendIncidentEvent(ctx context.Context, tenantID, incidentID string, e contracts.IncidentEvent, expected *int64) (int64, error)
+	ListIncidentEvents(ctx context.Context, tenantID, incidentID string, upTo int64) ([]contracts.IncidentEvent, error)
 	CreateIncident(ctx context.Context, tenantID, serviceID, environment string) (string, error)
 	UpdateMemory(ctx context.Context, r memory.Revision) (memory.Memory, error)
 	LiveMemoryBySubject(ctx context.Context, tenantID, scope, scopeID, subject string) (memory.Memory, bool, error)
@@ -151,7 +151,7 @@ func (m *MemoryAPI) list(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	list, err := m.Store.ListMemories(r.Context(), id.tenant, pg.MemoryFilter{Status: q.Get("status"), Scope: q.Get("scope"),
+	list, err := m.Store.ListMemories(r.Context(), id.tenant, contracts.MemoryFilter{Status: q.Get("status"), Scope: q.Get("scope"),
 		ScopeID: q.Get("scope_id"), Query: q.Get("q"), Limit: limit})
 	if err != nil {
 		m.Server.domainErr(w, err)
@@ -497,7 +497,7 @@ func (m *MemoryAPI) appendIncident(w http.ResponseWriter, r *http.Request) {
 	}
 	red, _ := memory.Redact(string(b.Payload))
 	actor := id.actor
-	v, err := m.Store.AppendIncidentEvent(r.Context(), id.tenant, r.PathValue("incident_id"), pg.IncidentEvent{
+	v, err := m.Store.AppendIncidentEvent(r.Context(), id.tenant, r.PathValue("incident_id"), contracts.IncidentEvent{
 		EventType: b.EventType, ActorType: "user", ActorID: &actor, Payload: json.RawMessage(red), Trust: "T1"}, b.ExpectedVersion)
 	if err != nil {
 		if errors.Is(err, domain.ErrVersionConflict) {

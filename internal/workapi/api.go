@@ -68,8 +68,8 @@ import (
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/reliability"
 	"go-sre-harness/internal/runbook"
+	contracts "go-sre-harness/internal/store"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workeval"
 	"go-sre-harness/internal/world"
@@ -125,7 +125,7 @@ type API struct {
 
 // Auditor is the security audit sink (the kernel's audit log).
 type Auditor interface {
-	Audit(ctx context.Context, e pg.AuditEntry) error
+	Audit(ctx context.Context, e contracts.AuditEntry) error
 }
 
 // audit writes one audit entry; it never fails the request and does not
@@ -140,7 +140,7 @@ func (a *API) audit(ctx context.Context, p auth.Principal, act, resType, resID, 
 	if p.Has(auth.Service) && !p.Has(auth.Operator) {
 		actor = "service"
 	}
-	if err := a.Audit.Audit(actx, pg.AuditEntry{TenantID: p.Tenant, ActorType: actor, ActorID: p.Subject, Action: act,
+	if err := a.Audit.Audit(actx, contracts.AuditEntry{TenantID: p.Tenant, ActorType: actor, ActorID: p.Subject, Action: act,
 		ResourceType: resType, ResourceID: resID, Outcome: outcome, Details: details,
 		OccurredAt: a.Clock.Now()}); err != nil {
 		a.log().Warn("audit write failed", "action", act, "err", err)

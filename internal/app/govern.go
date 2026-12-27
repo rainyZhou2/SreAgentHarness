@@ -25,6 +25,7 @@ import (
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/workengine"
 )
 
@@ -362,7 +363,7 @@ func doctor(ctx context.Context, cfg File, e Env, flags workengine.Flags, which 
 			// The driver's error may quote the connection string.
 			add("db", errors.New("the database is not reachable with the configured URL"), "", "check HARNESS_DATABASE_URL and network access")
 		} else {
-			pool, store = p, cpsql.OpenPostgres(p)
+			pool, store = p, cpsql.OpenPostgres(pgdriver.Wrap(p))
 			defer p.Close()
 			if want["db"] {
 				add("db", nil, "connected", "")

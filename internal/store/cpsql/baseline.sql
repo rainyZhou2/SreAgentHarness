@@ -1,0 +1,836 @@
+CREATE TABLE agent_works (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('NEW','PLANNING','ACTIVE','WAITING','VERIFYING','BLOCKED',
+    'SUSPENDED','SUCCEEDED','FAILED','CANCELLED')),
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  goal_hash TEXT NOT NULL,
+  template TEXT NOT NULL,
+  template_id TEXT NOT NULL,
+  template_version INTEGER NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+  stage INTEGER NOT NULL DEFAULT 0 CHECK (stage >= 0),
+  stage_state TEXT,
+  replans INTEGER NOT NULL DEFAULT 0,
+  runs_started INTEGER NOT NULL DEFAULT 0,
+  cost_micros INTEGER NOT NULL DEFAULT 0,
+  reason TEXT,
+  priority INTEGER NOT NULL DEFAULT 0,
+  owner_actor TEXT,
+  source_event TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  last_event_seq INTEGER NOT NULL DEFAULT 0,
+  wake_at INTEGER,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  create_idempotency_key TEXT NOT NULL,
+  create_request_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  closed_at INTEGER, queue TEXT NOT NULL DEFAULT 'routine-work'
+  CHECK (queue IN ('critical-mitigation','incident-investigate','routine-work','batch-evaluation','background-improvement')), parent_work_id TEXT, root_work_id TEXT, depth INTEGER NOT NULL DEFAULT 0, improvement_due_at INTEGER,
+  UNIQUE (tenant_id, id),
+  UNIQUE (tenant_id, create_idempotency_key)
+);
+
+CREATE TABLE work_events (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  event_seq INTEGER NOT NULL,
+  event_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  actor_id TEXT,
+  causation_id TEXT,
+  payload TEXT,
+  occurred_at INTEGER NOT NULL, correlation_id TEXT, correlation_key TEXT, received_at INTEGER,
+  PRIMARY KEY (tenant_id, work_id, event_seq),
+  UNIQUE (tenant_id, event_id),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_run_links (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner','evidence')),
+  phase TEXT NOT NULL,
+  stage_id TEXT,
+  agent_role TEXT,
+  generation INTEGER NOT NULL,
+  required INTEGER NOT NULL DEFAULT 1,
+  status TEXT,
+  created_at INTEGER NOT NULL, cost_micros INTEGER NOT NULL DEFAULT 0, outcome TEXT, finished_at INTEGER, evidence_refs TEXT,
+  PRIMARY KEY (tenant_id, work_id, run_id),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_subject_links (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  subject_kind TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, work_id, subject_kind, subject_id),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_commands (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  command_type TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  actor_id TEXT,
+  expected_version INTEGER,
+  result TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, work_id, idempotency_key),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_correlations (
+  tenant_id TEXT NOT NULL,
+  group_key TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  hits INTEGER NOT NULL DEFAULT 1,
+  first_seen INTEGER NOT NULL,
+  last_seen INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, group_key),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE event_inbox (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  external_event_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  subject_ref TEXT NOT NULL,
+  correlation_id TEXT,
+  dedup_key TEXT,
+  envelope TEXT NOT NULL,
+  payload_ref TEXT,
+  payload_hash TEXT,
+  occurred_at INTEGER NOT NULL,
+  observed_at INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  processing_state TEXT NOT NULL DEFAULT 'NEW'
+    CHECK (processing_state IN ('NEW','PROCESSED','IGNORED','FAILED','DEAD')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  work_id TEXT,
+  decision TEXT,
+  updated_at INTEGER NOT NULL, payload_purged_at INTEGER,
+  UNIQUE (tenant_id, source, external_event_id)
+);
+
+CREATE TABLE work_watches (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('event','time','either','periodic','approval')),
+  predicate TEXT,
+  subjects TEXT,
+  purpose TEXT,
+  generation INTEGER NOT NULL,
+  cursor TEXT,
+  status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','FIRED','EXPIRED','CANCELLED')),
+  fired_by TEXT,
+  checks INTEGER NOT NULL DEFAULT 0,
+  interval_ms INTEGER NOT NULL DEFAULT 0,
+  not_before INTEGER NOT NULL,
+  next_check_at INTEGER,
+  deadline INTEGER,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (tenant_id, id),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE watch_firings (
+  tenant_id TEXT NOT NULL,
+  watch_id TEXT NOT NULL,
+  firing_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT,
+  fired_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, watch_id, firing_id),
+  FOREIGN KEY (tenant_id, watch_id) REFERENCES work_watches (tenant_id, id)
+);
+
+CREATE TABLE world_entities (
+  tenant_id TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  attributes TEXT NOT NULL DEFAULT '{}',
+  source TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, ref)
+);
+
+CREATE TABLE world_facts (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  subject_ref TEXT NOT NULL,
+  predicate TEXT NOT NULL,
+  value TEXT NOT NULL,
+  source TEXT NOT NULL,
+  trust_tier TEXT NOT NULL,
+  valid_from INTEGER NOT NULL,
+  valid_to INTEGER,
+  observed_at INTEGER NOT NULL,
+  closed_observed_at INTEGER,
+  confirmed_at INTEGER,
+  expires_at INTEGER,
+  evidence_ref TEXT,
+  confidence REAL NOT NULL DEFAULT 1,
+  CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+CREATE TABLE world_relations (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  from_ref TEXT NOT NULL,
+  relation_type TEXT NOT NULL,
+  to_ref TEXT NOT NULL,
+  source TEXT NOT NULL,
+  valid_from INTEGER NOT NULL,
+  valid_to INTEGER,
+  observed_at INTEGER NOT NULL,
+  closed_observed_at INTEGER,
+  CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+CREATE TABLE world_snapshots (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  as_of INTEGER NOT NULL,
+  known_at INTEGER NOT NULL,
+  subjects TEXT NOT NULL,
+  body TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (tenant_id, id)
+);
+
+CREATE TABLE work_actions (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  run_id TEXT,
+  stage_id TEXT,
+  generation INTEGER NOT NULL,
+  action_name TEXT NOT NULL,
+  action_version TEXT NOT NULL,
+  target_ref TEXT NOT NULL,
+  plan_hash TEXT NOT NULL,
+  intent_hash TEXT NOT NULL,
+  effect_key TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('PROPOSED','REJECTED','WAITING_APPROVAL','READY','DISPATCHED','APPLIED',
+    'FAILED','EFFECT_UNKNOWN','MANUAL_RECOVERY','VERIFYING','VERIFIED','DEGRADED','COMPENSATION_PENDING','COMPENSATED')),
+  record TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  dispatched_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, review_until INTEGER,
+  UNIQUE (tenant_id, id),
+  UNIQUE (tenant_id, work_id, plan_hash),
+  UNIQUE (tenant_id, effect_key),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE action_target_locks (
+  tenant_id TEXT NOT NULL,
+  target_ref TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, target_ref)
+);
+
+CREATE TABLE work_outcomes (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  spec_hash TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('SATISFIED','NOT_SATISFIED','INCONCLUSIVE','UNKNOWN')),
+  raw_verdict TEXT NOT NULL,
+  stage_id TEXT,
+  generation INTEGER NOT NULL,
+  evaluation TEXT NOT NULL,
+  evaluated_at INTEGER NOT NULL,
+  UNIQUE (tenant_id, id),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_evidence (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  source_type TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  supersedes TEXT,
+  record TEXT NOT NULL,
+  captured_at INTEGER NOT NULL,
+  UNIQUE (tenant_id, id),
+  UNIQUE (tenant_id, work_id, content_hash),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_hypotheses (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  hyp_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('OPEN','SUPPORTED','REFUTED','CHALLENGED','INCONCLUSIVE')),
+  record TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (tenant_id, work_id, hyp_key),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_goals (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  goal TEXT NOT NULL,
+  goal_hash TEXT NOT NULL,
+  reason TEXT,
+  actor_id TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, work_id, generation),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE observability_sources (
+  id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('metrics','logs','traces','events','changes')),
+  backend TEXT NOT NULL,
+  endpoint_ref TEXT NOT NULL,
+  credentials_ref TEXT NOT NULL DEFAULT '',
+  environment TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'DISABLED' CHECK (status IN ('ACTIVE','DEGRADED','DISABLED')),
+  version INTEGER NOT NULL DEFAULT 1,
+  health TEXT,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE observability_source_revisions (
+  tenant_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  spec TEXT NOT NULL,
+  status TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  reason TEXT,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, source_id, version),
+  FOREIGN KEY (tenant_id, source_id) REFERENCES observability_sources (tenant_id, id)
+);
+
+CREATE TABLE observability_queries (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  work_id TEXT,
+  query_digest TEXT NOT NULL,
+  subject_ref TEXT,
+  time_start INTEGER NOT NULL,
+  time_end INTEGER NOT NULL,
+  result_status TEXT NOT NULL,
+  result_ref TEXT,
+  result_digest TEXT,
+  result_count INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, source_id) REFERENCES observability_sources (tenant_id, id)
+);
+
+CREATE TABLE admission_budgets (
+  tenant_id TEXT NOT NULL,
+  queue TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  capacity INTEGER NOT NULL CHECK (capacity >= 0),
+  reserved INTEGER NOT NULL DEFAULT 0 CHECK (reserved >= 0),
+  version INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, queue, resource)
+);
+
+CREATE TABLE admission_reservations (
+  tenant_id TEXT NOT NULL,
+  reservation_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  queue TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  units INTEGER NOT NULL CHECK (units > 0),
+  fence_token INTEGER NOT NULL,
+  owner TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('ACTIVE','RELEASED','EXPIRED')),
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0, work_generation INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, reservation_id),
+  UNIQUE (tenant_id, idempotency_key),
+  FOREIGN KEY (tenant_id, queue, resource) REFERENCES admission_budgets (tenant_id, queue, resource)
+);
+
+CREATE TABLE work_dependencies (
+  tenant_id TEXT NOT NULL,
+  parent_work_id TEXT NOT NULL,
+  child_work_id TEXT NOT NULL,
+  dependency_kind TEXT NOT NULL CHECK (dependency_kind IN ('after_success','after_terminal','after_signal')),
+  predicate_ref TEXT,
+  required INTEGER NOT NULL DEFAULT 1,
+  satisfied_at INTEGER,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, parent_work_id, child_work_id),
+  CHECK (parent_work_id <> child_work_id),
+  FOREIGN KEY (tenant_id, parent_work_id) REFERENCES agent_works (tenant_id, id),
+  FOREIGN KEY (tenant_id, child_work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE work_findings (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  finding_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  hypothesis_key TEXT,
+  verdict TEXT NOT NULL CHECK (verdict IN ('supported','refuted','insufficient','contested')),
+  statement TEXT NOT NULL,
+  evidence_refs TEXT NOT NULL,
+  record TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, finding_id),
+  UNIQUE (tenant_id, work_id, payload_hash),
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE world_collector_health (
+  tenant_id TEXT NOT NULL,
+  collector TEXT NOT NULL,
+  last_success_at INTEGER,
+  last_attempt_at INTEGER,
+  last_full_sync INTEGER,
+  last_error TEXT,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  max_age_ms INTEGER NOT NULL DEFAULT 0,
+  watch_cursor TEXT,
+  source_version TEXT,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, collector)
+);
+
+CREATE TABLE event_correlation_decisions (
+  tenant_id TEXT NOT NULL,
+  inbox_id TEXT NOT NULL,
+  rule_name TEXT,
+  rule_version TEXT,
+  decision TEXT NOT NULL,
+  work_id TEXT,
+  detail TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, inbox_id)
+);
+
+CREATE TABLE change_records (
+  tenant_id TEXT NOT NULL,
+  change_id TEXT NOT NULL,
+  category TEXT NOT NULL CHECK (category IN ('release','config','topology','manual')),
+  source TEXT NOT NULL,
+  actor TEXT,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  record TEXT NOT NULL,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, change_id)
+);
+
+CREATE TABLE change_subjects (
+  tenant_id TEXT NOT NULL,
+  change_id TEXT NOT NULL,
+  subject_ref TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, change_id, subject_ref),
+  FOREIGN KEY (tenant_id, change_id) REFERENCES change_records (tenant_id, change_id) ON DELETE CASCADE
+);
+
+CREATE TABLE runbooks (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  spec TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT','ACTIVE','EXPIRED','RETIRED')),
+  last_rehearsed_at INTEGER,
+  executions INTEGER NOT NULL DEFAULT 0,
+  successes INTEGER NOT NULL DEFAULT 0,
+  unknown_effects INTEGER NOT NULL DEFAULT 0,
+  approvals TEXT,
+  row_version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant_id, id, version)
+);
+
+CREATE TABLE alert_symptoms (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  symptom_key TEXT NOT NULL,
+  subject_ref TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  impact_scope TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('FIRING','RESOLVED')),
+  window_start INTEGER NOT NULL,
+  window_end INTEGER NOT NULL,
+  active_episodes INTEGER NOT NULL CHECK (active_episodes >= 0),
+  version INTEGER NOT NULL CHECK (version > 0),
+  record TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, symptom_key)
+);
+
+CREATE TABLE alert_episodes (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  alert_name TEXT NOT NULL,
+  subject_ref TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('FIRING','RESOLVED')),
+  symptom_id TEXT NOT NULL,
+  opened_at INTEGER NOT NULL,
+  last_event_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  reopen_count INTEGER NOT NULL DEFAULT 0 CHECK (reopen_count >= 0),
+  flapping INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL CHECK (version > 0),
+  record TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, symptom_id) REFERENCES alert_symptoms (tenant_id, id)
+);
+
+CREATE TABLE alert_instances (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  inbox_id TEXT NOT NULL,
+  episode_id TEXT,
+  symptom_id TEXT NOT NULL,
+  fingerprint TEXT,
+  alert_name TEXT NOT NULL,
+  subject_ref TEXT NOT NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('alert.firing','alert.resolved')),
+  occurred_at INTEGER NOT NULL,
+  observed_at INTEGER NOT NULL,
+  record TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  UNIQUE (tenant_id, inbox_id),
+  FOREIGN KEY (tenant_id, symptom_id) REFERENCES alert_symptoms (tenant_id, id)
+);
+
+CREATE TABLE security_revocation_scope (
+  tenant_id TEXT NOT NULL,
+  scope_type TEXT NOT NULL CHECK (scope_type IN ('tenant','subject','work','run')),
+  scope_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 0),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, scope_type, scope_id)
+);
+
+CREATE TABLE security_revocation_request (
+  tenant_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, idempotency_key)
+);
+
+CREATE TABLE security_revocation_event (
+  tenant_id TEXT NOT NULL,
+  id TEXT NOT NULL,
+  scope_type TEXT NOT NULL CHECK (scope_type IN ('tenant','subject','work','run')),
+  scope_id TEXT NOT NULL,
+  scope_version INTEGER NOT NULL CHECK (scope_version > 0),
+  actor_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE security_decision_audit (
+  tenant_id TEXT NOT NULL,
+  decision_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  effect TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  request_json TEXT NOT NULL,
+  decision_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, decision_id)
+);
+
+CREATE TABLE work_outbox_messages (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  publish_attempt INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL,
+  claimed_until INTEGER,
+  published_at INTEGER,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE source_reconcile_checkpoints (
+  tenant_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  cursor TEXT NOT NULL DEFAULT '',
+  owner TEXT,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  lease_until INTEGER,
+  next_retry_at INTEGER,
+  last_error TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, source)
+);
+
+CREATE TABLE work_revocations (
+  tenant_id TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  source_work_id TEXT NOT NULL,
+  source_generation INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  next_attempt_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  PRIMARY KEY (tenant_id, work_id, generation)
+);
+
+CREATE TABLE event_source_coverage (
+  tenant_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  authority TEXT NOT NULL DEFAULT '',
+  covered_from INTEGER,
+  covered_through INTEGER,
+  invalidated_through INTEGER,
+  PRIMARY KEY (tenant_id, source),
+  CHECK ((covered_from IS NULL) = (covered_through IS NULL)),
+  CHECK (covered_from <= covered_through)
+);
+
+CREATE TABLE shared_capacity (
+    device_key TEXT PRIMARY KEY,
+    verified_at INTEGER NOT NULL
+);
+
+CREATE TABLE capacity_claims (
+    device_key TEXT NOT NULL REFERENCES shared_capacity(device_key),
+    claim_key TEXT NOT NULL,
+    node_key TEXT NOT NULL,
+    units INTEGER NOT NULL CHECK (units > 0),
+    PRIMARY KEY (device_key, claim_key, node_key)
+);
+
+CREATE TABLE capacity_waiters (
+    pool_key TEXT NOT NULL,
+    claim_key TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    queued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (pool_key, claim_key)
+);
+
+CREATE TABLE incident_duties (
+    tenant_id TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    state TEXT NOT NULL,
+    next_at INTEGER,
+    PRIMARY KEY (tenant_id, work_id),
+    FOREIGN KEY (tenant_id, work_id) REFERENCES agent_works (tenant_id, id)
+);
+
+CREATE TABLE service_windows (
+    tenant_id TEXT NOT NULL,
+    service_ref TEXT NOT NULL,
+    start_at INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    recorded_by TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, service_ref, start_at)
+);
+
+CREATE INDEX idx_agent_works_queue ON agent_works (tenant_id, status, priority DESC, created_at);
+
+CREATE INDEX idx_agent_works_recent ON agent_works (tenant_id, updated_at DESC, id DESC);
+
+CREATE INDEX idx_agent_works_wake ON agent_works (wake_at) WHERE wake_at IS NOT NULL;
+
+CREATE UNIQUE INDEX uq_work_run_single_owner ON work_run_links (tenant_id, run_id) WHERE role = 'owner';
+
+CREATE INDEX idx_work_subject_lookup ON work_subject_links (tenant_id, subject_kind, subject_id);
+
+CREATE INDEX idx_work_correlations_expiry ON work_correlations (expires_at);
+
+CREATE INDEX idx_event_inbox_pending ON event_inbox (received_at) WHERE processing_state IN ('NEW','FAILED');
+
+CREATE INDEX idx_event_inbox_subject_time ON event_inbox (tenant_id, subject_ref, occurred_at DESC);
+
+CREATE INDEX idx_event_inbox_type_time ON event_inbox (tenant_id, event_type, occurred_at DESC);
+
+CREATE INDEX idx_event_inbox_work ON event_inbox (tenant_id, work_id) WHERE work_id IS NOT NULL;
+
+CREATE INDEX idx_watches_due ON work_watches (next_check_at) WHERE status = 'ACTIVE' AND next_check_at IS NOT NULL;
+
+CREATE INDEX idx_watches_event ON work_watches (tenant_id, mode) WHERE status = 'ACTIVE';
+
+CREATE INDEX idx_watches_work ON work_watches (tenant_id, work_id, status);
+
+CREATE INDEX idx_world_entities_attrs ON world_entities (tenant_id, kind);
+
+CREATE INDEX idx_world_facts_subject ON world_facts (tenant_id, subject_ref, predicate, valid_from DESC);
+
+CREATE INDEX idx_world_facts_series ON world_facts (tenant_id, subject_ref, predicate, source, valid_from);
+
+CREATE INDEX idx_world_relations_src ON world_relations (tenant_id, from_ref, relation_type, valid_from DESC);
+
+CREATE INDEX idx_world_relations_dst ON world_relations (tenant_id, to_ref, valid_from DESC);
+
+CREATE INDEX idx_world_snapshots_digest ON world_snapshots (tenant_id, digest);
+
+CREATE INDEX idx_work_actions_work ON work_actions (tenant_id, work_id, created_at);
+
+CREATE INDEX idx_work_actions_state ON work_actions (tenant_id, state, updated_at);
+
+CREATE INDEX idx_work_actions_dispatched ON work_actions (dispatched_at) WHERE state = 'DISPATCHED';
+
+CREATE INDEX idx_work_outcomes_recent ON work_outcomes (tenant_id, work_id, evaluated_at DESC);
+
+CREATE INDEX idx_work_evidence_work ON work_evidence (tenant_id, work_id, captured_at);
+
+CREATE VIEW work_assignments AS
+  SELECT tenant_id, work_id, run_id, generation, stage_id, COALESCE(agent_role, phase) AS role, required,
+         status, outcome, cost_micros, evidence_refs, created_at, finished_at
+  FROM work_run_links WHERE role = 'owner' AND stage_id IS NOT NULL;
+
+CREATE INDEX idx_event_inbox_retention ON event_inbox (received_at)
+  WHERE processing_state IN ('PROCESSED','IGNORED','DEAD');
+
+CREATE INDEX idx_agent_works_queue_wake ON agent_works (queue, wake_at) WHERE wake_at IS NOT NULL;
+
+CREATE INDEX idx_work_run_links_active ON work_run_links (tenant_id, work_id) WHERE role = 'owner';
+
+CREATE INDEX idx_observability_queries_work ON observability_queries (tenant_id, work_id, created_at DESC);
+
+CREATE INDEX idx_observability_queries_source ON observability_queries (tenant_id, source_id, created_at DESC);
+
+CREATE INDEX idx_reservations_reap ON admission_reservations (expires_at) WHERE status = 'ACTIVE';
+
+CREATE INDEX idx_reservations_work ON admission_reservations (tenant_id, work_id) WHERE status = 'ACTIVE';
+
+CREATE INDEX idx_agent_works_parent ON agent_works (tenant_id, parent_work_id) WHERE parent_work_id IS NOT NULL;
+
+CREATE INDEX idx_agent_works_root ON agent_works (tenant_id, root_work_id) WHERE root_work_id IS NOT NULL;
+
+CREATE INDEX idx_work_dependencies_child ON work_dependencies (tenant_id, child_work_id);
+
+CREATE INDEX idx_work_findings_work ON work_findings (tenant_id, work_id, created_at);
+
+CREATE INDEX idx_event_decisions_work ON event_correlation_decisions (tenant_id, work_id, created_at DESC);
+
+CREATE INDEX idx_change_records_time ON change_records (tenant_id, started_at DESC);
+
+CREATE INDEX idx_change_subjects_ref ON change_subjects (tenant_id, subject_ref, started_at DESC);
+
+CREATE INDEX idx_alert_symptoms_subject ON alert_symptoms (tenant_id, subject_ref, state, window_end DESC);
+
+CREATE UNIQUE INDEX idx_alert_episode_open ON alert_episodes (tenant_id, fingerprint) WHERE state='FIRING';
+
+CREATE INDEX idx_alert_episode_resolution ON alert_episodes (tenant_id, alert_name, subject_ref, state, last_event_at DESC);
+
+CREATE INDEX idx_alert_episode_symptom ON alert_episodes (tenant_id, symptom_id, state);
+
+CREATE INDEX idx_alert_instances_episode ON alert_instances (tenant_id, episode_id, occurred_at DESC);
+
+CREATE INDEX idx_alert_instances_subject ON alert_instances (tenant_id, subject_ref, occurred_at DESC);
+
+CREATE INDEX idx_security_revocation_event_scope ON security_revocation_event (tenant_id, scope_type, scope_id, scope_version DESC);
+
+CREATE INDEX idx_security_decision_request ON security_decision_audit (tenant_id, request_id, created_at DESC);
+
+CREATE INDEX idx_work_events_correlation ON work_events (tenant_id, correlation_key, work_id, event_seq);
+
+CREATE INDEX idx_work_outbox_due ON work_outbox_messages (next_retry_at, created_at)
+  WHERE published_at IS NULL;
+
+CREATE INDEX idx_work_revocations_pending ON work_revocations (next_attempt_at, created_at)
+  WHERE completed_at IS NULL;
+
+CREATE INDEX idx_work_revocations_source ON work_revocations (tenant_id, source_work_id, source_generation)
+  WHERE completed_at IS NULL;
+
+CREATE INDEX idx_work_actions_open_lock_ref
+    ON work_actions (tenant_id, json_extract(record, '$.lock_ref'))
+    WHERE state IN ('DISPATCHED','EFFECT_UNKNOWN','MANUAL_RECOVERY','APPLIED','VERIFYING');
+
+CREATE INDEX idx_work_actions_open_target_uid
+    ON work_actions (tenant_id, json_extract(record, '$.target_uid'))
+    WHERE state IN ('DISPATCHED','EFFECT_UNKNOWN','MANUAL_RECOVERY','APPLIED','VERIFYING');
+
+CREATE INDEX idx_work_actions_recovery ON work_actions (updated_at, tenant_id, id)
+    WHERE state IN ('DISPATCHED','EFFECT_UNKNOWN','APPLIED','VERIFYING');
+
+CREATE TRIGGER event_inbox_coverage_insert
+  AFTER INSERT ON event_inbox FOR EACH ROW
+BEGIN
+  UPDATE event_source_coverage SET covered_from=NULL, covered_through=NULL,
+    invalidated_through=CASE WHEN invalidated_through>covered_through THEN invalidated_through ELSE covered_through END
+    WHERE tenant_id=NEW.tenant_id AND source=NEW.source
+      AND NEW.occurred_at BETWEEN covered_from AND covered_through;
+END;
+
+CREATE TRIGGER event_inbox_coverage_delete
+  AFTER DELETE ON event_inbox FOR EACH ROW
+BEGIN
+  INSERT INTO event_source_coverage (tenant_id, source, invalidated_through)
+    VALUES (OLD.tenant_id, OLD.source, OLD.occurred_at)
+    ON CONFLICT (tenant_id, source) DO UPDATE SET invalidated_through=CASE
+      WHEN event_source_coverage.invalidated_through>excluded.invalidated_through THEN event_source_coverage.invalidated_through
+      ELSE excluded.invalidated_through END;
+END;
+
+CREATE INDEX idx_event_inbox_source_type_time ON event_inbox (tenant_id,source,event_type,occurred_at);
+
+CREATE INDEX active_action_holds ON admission_reservations(tenant_id,owner,work_id,work_generation)
+    WHERE status='ACTIVE' AND resource IN ('gpu_devices','hourly_usd_micros','failover_rps');
+
+CREATE INDEX capacity_waiters_expiry ON capacity_waiters(expires_at);
+
+CREATE INDEX incident_duties_due ON incident_duties(next_at, tenant_id, work_id) WHERE next_at IS NOT NULL;
+
+CREATE INDEX agent_works_improvement_due ON agent_works(improvement_due_at,tenant_id,id)
+    WHERE improvement_due_at IS NOT NULL AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED');
+
+CREATE INDEX agent_works_source ON agent_works(tenant_id, CASE WHEN json_valid(goal) THEN json_extract(goal, '$.labels.source_work') ELSE 0 END, created_at DESC, id DESC)
+    WHERE CASE WHEN json_valid(goal) THEN json_extract(goal, '$.labels.source_work') ELSE 0 END IS NOT NULL;
+
+CREATE INDEX idx_work_actions_review ON work_actions (tenant_id, id) WHERE state = 'WAITING_APPROVAL';

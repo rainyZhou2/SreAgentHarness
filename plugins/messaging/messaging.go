@@ -6,9 +6,12 @@ import (
 	"time"
 
 	"go-sre-harness/internal/eventbus"
+	eventnats "go-sre-harness/internal/eventbus/natsbus"
 	"go-sre-harness/internal/notify"
+	"go-sre-harness/internal/notify/jetstreambus"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/stream"
+	streamnats "go-sre-harness/internal/stream/natsbus"
 )
 
 type LocalConfig struct {
@@ -59,7 +62,7 @@ func init() {
 			if cfg.URL == "" {
 				return plugin.Component[plugin.MessageBroker]{}, errors.New("url is required")
 			}
-			broker, err := notify.ConnectJetStream(ctx, cfg.URL)
+			broker, err := jetstreambus.ConnectJetStream(ctx, cfg.URL)
 			if err != nil {
 				return plugin.Component[plugin.MessageBroker]{}, err
 			}
@@ -82,7 +85,7 @@ func init() {
 			if cfg.URL == "" {
 				return plugin.Component[stream.Bus]{}, errors.New("url is required")
 			}
-			bus, err := stream.ConnectNATS(cfg.URL, h.Log)
+			bus, err := streamnats.ConnectNATS(cfg.URL, h.Log)
 			if err != nil {
 				return plugin.Component[stream.Bus]{}, err
 			}
@@ -107,7 +110,7 @@ func init() {
 			if cfg.URL == "" {
 				return plugin.Component[eventbus.Bus]{}, errors.New("url is required")
 			}
-			bus, err := eventbus.ConnectNATS(ctx, eventbus.NATSConfig{
+			bus, err := eventnats.ConnectNATS(ctx, eventnats.NATSConfig{
 				URL: cfg.URL, Stream: cfg.Stream, MaxAge: cfg.MaxAge.D(), MaxBytes: cfg.MaxBytes,
 				Duplicates: cfg.Duplicates.D(), Log: h.Log,
 			})

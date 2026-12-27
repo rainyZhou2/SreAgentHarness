@@ -8,11 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go-sre-harness/internal/memory"
-	"go-sre-harness/internal/runsearch"
-	"go-sre-harness/internal/tools/memsearch"
-	runsearchtool "go-sre-harness/internal/tools/runsearch"
-	"go-sre-harness/internal/tools/sandboxexec"
 	"log/slog"
 	"net/http"
 	"os"
@@ -39,21 +34,27 @@ import (
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/graph"
 	"go-sre-harness/internal/kernel"
+	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/planner"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/reasoning"
 	"go-sre-harness/internal/rollbackguard"
+	"go-sre-harness/internal/runsearch"
 	"go-sre-harness/internal/sandbox"
 	"go-sre-harness/internal/scheduler"
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/securityapi"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/stream"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/tools/artifactq"
+	"go-sre-harness/internal/tools/memsearch"
+	runsearchtool "go-sre-harness/internal/tools/runsearch"
+	"go-sre-harness/internal/tools/sandboxexec"
 	"go-sre-harness/internal/trigger"
 	"go-sre-harness/internal/verify"
 	"go-sre-harness/internal/workengine"
@@ -275,7 +276,7 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	h := plugin.NewHost(mode, log)
 	h.CoreVersion = Version
 	h.Store, h.Metrics, h.Settings = store, metrics, cfgFile.Settings
-	h.MemoryAuthority = cpsql.OpenPostgres(store.Pool())
+	h.MemoryAuthority = cpsql.OpenPostgres(pgdriver.Wrap(store.Pool()))
 	h.Security = securityRuntime.Service
 	h.HTTPAddr = e.str("HARNESS_HTTP_ADDR", "127.0.0.1:8080")
 	listener := securityRuntime.listener()
@@ -936,7 +937,7 @@ func (a *App) buildWork(ctx context.Context, pool *pgxpool.Pool, srv *api.Server
 	if deployment.SecurityEnforced {
 		actionSecurity = a.Host.Security
 	}
-	eng, err := workengine.New(workengine.Options{Store: cpsql.OpenPostgres(pool), Server: srv, Policy: a.Host.Policy, ActionSecurity: actionSecurity,
+	eng, err := workengine.New(workengine.Options{Store: cpsql.OpenPostgres(pgdriver.Wrap(pool)), Server: srv, Policy: a.Host.Policy, ActionSecurity: actionSecurity,
 		Extensions: exts, Config: a.Config.Work, Flags: flags, Metrics: a.metrics.Reg, Log: a.log,
 		Owner: workengine.Owner(a.Mode), Embedder: a.Host.Embedder, WorkBroker: workBroker,
 		Deployment: deployment, Capabilities: capabilityNames(a.Config),

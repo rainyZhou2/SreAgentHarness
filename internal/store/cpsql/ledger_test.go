@@ -14,6 +14,7 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
+	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/migrations"
 )
@@ -201,7 +202,7 @@ func pgFixture(t *testing.T) (*Store, func(sql string, args ...any)) {
 			t.Fatalf("%s: %v", sql, err)
 		}
 	}
-	s := OpenPostgres(pool)
+	s := OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { s.Close() })
 	return s, exec
 }

@@ -24,11 +24,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
+	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/incident/duty"
 )
@@ -43,6 +41,8 @@ const (
 
 // Store implements the control-plane store ports.
 type Store struct {
+	constraintName   func(error) string
+	Kernel           action.EffectLedger
 	IncidentPolicies duty.Policies
 	snapshot         *sql.Tx
 	db               *sql.DB
@@ -57,10 +57,8 @@ type Store struct {
 	ownsDB                     bool
 }
 
-// OpenPostgres wraps an existing pool. The schema comes from the versioned
-// migrations (0020–0024), applied by migrations.Apply.
-func OpenPostgres(pool *pgxpool.Pool) *Store {
-	return &Store{db: stdlib.OpenDBFromPool(pool), d: Postgres, TxRetries: 3, ownsDB: true}
+func OpenPostgres(db *sql.DB, constraintName func(error) string) *Store {
+	return &Store{db: db, d: Postgres, TxRetries: 3, ownsDB: true, constraintName: constraintName}
 }
 
 //go:embed sqlite/*.sql
@@ -130,7 +128,26 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Dialect reports the dialect.
 func (s *Store) Dialect() Dialect { return s.d }
 
+//go:embed baseline.sql
+var baselineSQL string
+
+const baselineVersion = "0051_action_reviews"
+
+func OpenSharedSQLite(ctx context.Context, db *sql.DB) (*Store, error) {
+	if db == nil || db.Stats().MaxOpenConnections != 1 {
+		return nil, errors.New("shared SQLite requires a single connection")
+	}
+	s := &Store{db: db, d: SQLite}
+	if err := s.migrateSQLite(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 func (s *Store) migrateSQLite(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cp_schema_migrations (
 		version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
 		return err
@@ -139,37 +156,51 @@ func (s *Store) migrateSQLite(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT version FROM cp_schema_migrations ORDER BY version")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	applied := 0
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return err
+		}
+		if applied >= len(entries) || entries[applied].Name() != v+".sql" {
+			return fmt.Errorf("unknown or out-of-order control plane migration %q", v)
+		}
+		applied++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if applied == 0 {
+		if _, err := tx.ExecContext(ctx, baselineSQL); err != nil {
+			return fmt.Errorf("apply SQLite baseline: %w", err)
+		}
+	}
+	for _, e := range entries[applied:] {
 		version := strings.TrimSuffix(e.Name(), ".sql")
-		var n int
-		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM cp_schema_migrations WHERE version=?`, version).Scan(&n); err != nil {
-			return err
+		if applied > 0 || version > baselineVersion {
+			body, err := sqliteFiles.ReadFile("sqlite/" + e.Name())
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+				return fmt.Errorf("sqlite migration %s: %w", version, err)
+			}
 		}
-		if n > 0 {
-			continue
-		}
-		body, err := sqliteFiles.ReadFile("sqlite/" + e.Name())
-		if err != nil {
-			return err
-		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("sqlite migration %s: %w", e.Name(), err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO cp_schema_migrations(version, applied_at) VALUES(?,?)`,
-			version, time.Now().UnixMicro()); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO cp_schema_migrations(version,applied_at) VALUES(?,?)", version, time.Now().UnixMicro()); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) now() time.Time { return s.Clock.Now() }
@@ -370,9 +401,9 @@ func (s *Store) tx1(ctx context.Context, fn func(tx *sql.Tx) error) (err error) 
 }
 
 func retryable(err error) bool {
-	var pe *pgconn.PgError
+	var pe interface{ SQLState() string }
 	if errors.As(err, &pe) {
-		switch pe.Code {
+		switch pe.SQLState() {
 		case "40001", "40P01", "55P03":
 			return true
 		}
@@ -385,9 +416,9 @@ func isUnique(err error, constraint string) bool {
 	if err == nil {
 		return false
 	}
-	var pe *pgconn.PgError
+	var pe interface{ SQLState() string }
 	if errors.As(err, &pe) {
-		return pe.Code == "23505" && (constraint == "" || strings.Contains(pe.ConstraintName, constraint))
+		return pe.SQLState() == "23505" && (constraint == "" || strings.Contains(err.Error(), constraint))
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "UNIQUE constraint failed") && (constraint == "" || strings.Contains(msg, constraint))
