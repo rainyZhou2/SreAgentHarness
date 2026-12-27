@@ -2,10 +2,10 @@ package localstore
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 
 	"go-sre-harness/internal/domain"
@@ -67,7 +67,7 @@ func (s *Store) claimStepLocked(ctx context.Context, runID, workerID string, ttl
 		s.recoverExpiredLocked(&r)
 		r = s.runs[runID]
 	}
-	if r.Status != domain.RunQueued {
+	if r.Status != domain.RunQueued && !(r.Status == domain.RunWaitingChildren && s.flowChildrenReadyLocked(runID)) {
 		return domain.Lease{}, domain.ErrNoRunnableStep
 	}
 	if r.DesiredState == domain.DesiredPaused {
@@ -157,9 +157,18 @@ func (s *Store) claimStepLocked(ctx context.Context, runID, workerID string, ttl
 		}
 	}
 
+	key := domain.StepEffectKey(r.TenantID, r.ID, target.ID, target.InputHash, intent)
+	// A retry must reuse the key already sent by an older binary.
+	if target.CurrentAttempt > 0 {
+		prior, err := s.previousAttempt(ctx, *target)
+		if err != nil {
+			return domain.Lease{}, err
+		}
+		key = prior.IdempotencyKey
+	}
 	attemptID := newID()
 	snapshotID := newID()
-	s.snapshots[snapshotID] = r.ID
+	storeEntry(s.buf, s.snapshots, snapshotID, r.ID)
 	r.FenceToken++
 	until := now().Add(ttl)
 	r.LeaseOwner, r.LeaseUntil, r.NotBefore = &workerID, &until, nil
@@ -170,11 +179,11 @@ func (s *Store) claimStepLocked(ctx context.Context, runID, workerID string, ttl
 	target.CurrentAttempt++
 	target.UpdatedAt = now()
 	att := attempt{ID: attemptID, RunID: r.ID, StepID: target.ID, AttemptNo: target.CurrentAttempt,
-		WorkerID: workerID, FenceToken: r.FenceToken, Status: "RUNNING", IdempotencyKey: target.InputHash,
+		WorkerID: workerID, FenceToken: r.FenceToken, Status: "RUNNING", IdempotencyKey: key,
 		SnapshotID: snapshotID, StartedAt: now()}
 	s.saveRun(r)
 	s.saveStep(*target)
-	s.attempts[attemptID] = att
+	storeEntry(s.buf, s.attempts, attemptID, att)
 	s.put("attempt", attemptID, r.ID, int64(target.CurrentAttempt), att)
 	s.appendEvent(r.TenantID, r.ID, target.ID, attemptID, "step.started", "worker", workerID, map[string]any{
 		"seq": target.Seq, "kind": target.Kind})
@@ -205,10 +214,10 @@ func (s *Store) recoverExpiredLocked(r *domain.Run) {
 			end := now()
 			a.EndedAt = &end
 			a.ErrorCode = "LEASE_EXPIRED"
-			s.attempts[id] = a
+			removeEntry(s.buf, s.attempts, id)
 			s.put("attempt", id, r.ID, int64(a.AttemptNo), a)
 			if a.SnapshotID != "" {
-				delete(s.snapshots, a.SnapshotID)
+				removeEntry(s.buf, s.snapshots, a.SnapshotID)
 			}
 			cp := a
 			lost = &cp
@@ -231,9 +240,11 @@ func (s *Store) recoverExpiredLocked(r *domain.Run) {
 	if st.Kind == domain.StepTool {
 		e, ok := s.effects[lost.IdempotencyKey]
 		if ok && (e.State == "DISPATCHED" || e.State == "UNKNOWN") {
-			e.State = "UNKNOWN"
-			e.LastCheckAt = now()
-			s.saveEffect(e)
+			if e.belongsTo(r.TenantID, *lost) {
+				e.State = "UNKNOWN"
+				e.LastCheckAt = now()
+				s.saveEffect(e)
+			}
 			st.Status = domain.StepUnknown
 			st.StatusReason = strptr("worker lost after dispatching a side-effecting tool")
 			s.saveStep(st)
@@ -304,9 +315,15 @@ func (s *Store) leasedRunLocked(lease domain.Lease) (domain.Run, error) {
 		*r.LeaseOwner != lease.WorkerID || r.LeaseUntil == nil || !r.LeaseUntil.After(now()) {
 		return domain.Run{}, domain.ErrLeaseLost
 	}
+	a, ok := s.attempts[lease.AttemptID]
+	if !ok || a.Status != "RUNNING" || !a.matches(lease) {
+		return domain.Run{}, domain.ErrLeaseLost
+	}
 	return r, nil
 }
-
+func (a attempt) matches(l domain.Lease) bool {
+	return a.RunID == l.RunID && a.StepID == l.StepID && a.FenceToken == l.FenceToken && a.WorkerID == l.WorkerID && a.AttemptNo == l.AttemptNo && a.SnapshotID == l.ContextSnapshotID && a.IdempotencyKey == l.IdempotencyKey
+}
 func (s *Store) RenewLease(ctx context.Context, lease domain.Lease, ttl time.Duration) (domain.DesiredState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -344,10 +361,7 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 	if err != nil {
 		return err
 	}
-	att, ok := s.attempts[lease.AttemptID]
-	if !ok || att.Status != "RUNNING" || att.FenceToken != lease.FenceToken {
-		return domain.ErrLeaseLost
-	}
+	att := s.attempts[lease.AttemptID]
 	// Validate every KV write before touching the attempt, snapshot, or effect
 	// ledger. Simulate versions in order so duplicate keys obey the same CAS
 	// semantics as the eventual writes, without leaving a partial commit.
@@ -366,10 +380,10 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 		}
 		versions[key] = version + 1
 	}
-	delete(s.snapshots, lease.ContextSnapshotID)
+	removeEntry(s.buf, s.snapshots, lease.ContextSnapshotID)
 	end := now()
 	att.Status, att.EndedAt = "SUCCEEDED", &end
-	s.attempts[att.ID] = att
+	removeEntry(s.buf, s.attempts, att.ID)
 	s.put("attempt", att.ID, r.ID, int64(att.AttemptNo), att)
 
 	st := s.steps[lease.StepID]
@@ -389,9 +403,21 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 	st.UpdatedAt = now()
 	s.saveStep(st)
 	if res.SideEffect {
-		eff := s.effects[lease.IdempotencyKey]
-		eff.Key, eff.State, eff.ResultRef, eff.LastCheckAt = lease.IdempotencyKey, "CONFIRMED", res.OutputRef, now()
-		s.saveEffect(eff)
+		eff, ok := s.effects[lease.IdempotencyKey]
+		if !ok || !eff.belongsTo(r.TenantID, att) {
+			return domain.ErrUnknownEffect
+		}
+		switch eff.State {
+		case "CONFIRMED":
+			if eff.ResultRef != res.OutputRef {
+				return domain.ErrUnknownEffect
+			}
+		case "DISPATCHED":
+			eff.State, eff.ResultRef, eff.LastCheckAt = "CONFIRMED", res.OutputRef, now()
+			s.saveEffect(eff)
+		default:
+			return domain.ErrUnknownEffect
+		}
 	}
 	for _, w := range res.KVWrites {
 		cur := s.kv[kvKey(w.Key)]
@@ -403,23 +429,21 @@ func (s *Store) commitSuccessLocked(ctx context.Context, lease domain.Lease, res
 		}
 		s.saveKV(cur)
 	}
-	for _, th := range res.Thoughts {
-		s.thoughts[st.ID] = append(s.thoughts[st.ID], th)
-		s.put("thought", newID(), st.ID, int64(len(s.thoughts[st.ID])), map[string]any{"step_id": st.ID, "thought": th})
+	for i, th := range res.Thoughts {
+		s.put("thought", newID(), st.ID, int64(i+1), map[string]any{"step_id": st.ID, "thought": th})
 	}
-	for _, cap := range res.Capabilities {
-		s.caps[st.ID] = append(s.caps[st.ID], cap)
-		s.put("capability", newID(), st.ID, int64(len(s.caps[st.ID])), map[string]any{"step_id": st.ID, "ref": cap})
+	for i, cap := range res.Capabilities {
+		s.put("capability", newID(), st.ID, int64(i+1), map[string]any{"step_id": st.ID, "ref": cap})
 	}
 	for _, h := range res.MemoryHits {
 		rec := memoryHitRec{MemoryID: h.MemoryID, Version: h.Version, Score: h.Score, Rank: h.Rank, StepSeq: st.Seq}
-		s.memHits[st.ID] = append(s.memHits[st.ID], rec)
+		storeEntry(s.buf, s.memHits, st.ID, append(s.memHits[st.ID], rec))
 		s.put("memhit", newID(), st.ID, int64(len(s.memHits[st.ID])),
 			map[string]any{"step_id": st.ID, "hit": rec})
 	}
 	if res.Compaction != nil {
 		rec := compactRec{StepID: st.ID, RunID: r.ID, Seq: st.Seq, Compaction: *res.Compaction, CreatedAt: now()}
-		s.compactions[st.ID] = rec
+		storeEntry(s.buf, s.compactions, st.ID, rec)
 		s.put("compact", st.ID, r.ID, st.Seq, rec)
 		r.CompactionEpoch++
 		s.appendEvent(r.TenantID, r.ID, st.ID, att.ID, "context.compacted", "worker", lease.WorkerID,
@@ -514,11 +538,8 @@ func (s *Store) commitFailureLocked(ctx context.Context, lease domain.Lease, f d
 	if err != nil {
 		return err
 	}
-	att, ok := s.attempts[lease.AttemptID]
-	if !ok || att.Status != "RUNNING" || att.FenceToken != lease.FenceToken {
-		return domain.ErrLeaseLost
-	}
-	delete(s.snapshots, lease.ContextSnapshotID)
+	att := s.attempts[lease.AttemptID]
+	removeEntry(s.buf, s.snapshots, lease.ContextSnapshotID)
 	class := f.Class
 	if class == domain.FailRetryable && lease.AttemptNo >= 3 {
 		class = domain.FailPermanent
@@ -529,7 +550,7 @@ func (s *Store) commitFailureLocked(ctx context.Context, lease domain.Lease, f d
 	if f.TimedOut {
 		att.Status = "TIMED_OUT"
 	}
-	s.attempts[att.ID] = att
+	removeEntry(s.buf, s.attempts, att.ID)
 	s.put("attempt", att.ID, r.ID, int64(att.AttemptNo), att)
 	st := s.steps[lease.StepID]
 	st.UpdatedAt = now()
@@ -543,7 +564,7 @@ func (s *Store) commitFailureLocked(ctx context.Context, lease domain.Lease, f d
 		s.saveStep(st)
 		r.Status = domain.RunQueued
 		r.NotBefore = &next
-		if e, ok := s.effects[lease.IdempotencyKey]; ok && e.State != "CONFIRMED" {
+		if e, ok := s.effects[lease.IdempotencyKey]; ok && e.belongsTo(r.TenantID, att) && e.State != "CONFIRMED" {
 			e.State, e.LastCheckAt = "PREPARED", now()
 			s.saveEffect(e)
 		}
@@ -557,7 +578,7 @@ func (s *Store) commitFailureLocked(ctx context.Context, lease domain.Lease, f d
 	case domain.FailUnknownEffect:
 		st.Status = domain.StepUnknown
 		s.saveStep(st)
-		if e, ok := s.effects[lease.IdempotencyKey]; ok && e.State != "CONFIRMED" {
+		if e, ok := s.effects[lease.IdempotencyKey]; ok && e.belongsTo(r.TenantID, att) && e.State != "CONFIRMED" {
 			e.State, e.LastCheckAt = "UNKNOWN", now()
 			s.saveEffect(e)
 		}
@@ -598,8 +619,11 @@ func (s *Store) prepareEffectLocked(ctx context.Context, lease domain.Lease, tar
 		return "", "", err
 	}
 	e, ok := s.effects[lease.IdempotencyKey]
+	if ok && !e.matches(lease, target) {
+		return "", "", domain.ErrUnknownEffect
+	}
 	if !ok {
-		e = effectRec{Key: lease.IdempotencyKey, State: "PREPARED", LastCheckAt: now()}
+		e = effectRec{TenantID: lease.TenantID, RunID: lease.RunID, StepID: lease.StepID, Target: target, Key: lease.IdempotencyKey, State: "PREPARED", LastCheckAt: now()}
 	}
 	switch e.State {
 	case "PREPARED":
@@ -632,7 +656,7 @@ func (s *Store) recordEffectResultLocked(ctx context.Context, lease domain.Lease
 		return err
 	}
 	e, ok := s.effects[lease.IdempotencyKey]
-	if !ok || e.State != "DISPATCHED" {
+	if !ok || e.State != "DISPATCHED" || !e.matches(lease, target) {
 		return fmt.Errorf("effect %s is not awaiting a result", lease.IdempotencyKey)
 	}
 	e.State, e.ResultRef, e.LastCheckAt = "CONFIRMED", resultRef, now()
@@ -647,8 +671,22 @@ func (s *Store) recordEffectResultLocked(ctx context.Context, lease domain.Lease
 func (s *Store) AttemptStatus(ctx context.Context, lease domain.Lease) (domain.AttemptStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, ok := s.attempts[lease.AttemptID]
-	if !ok || a.FenceToken != lease.FenceToken {
+	if r, ok := s.runs[lease.RunID]; !ok || r.TenantID != lease.TenantID {
+		return "", domain.ErrNotFound
+	}
+	var data []byte
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM objects WHERE kind='attempt' AND parent=? AND id=?", lease.RunID, lease.AttemptID).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", domain.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	var a attempt
+	if err := json.Unmarshal(data, &a); err != nil {
+		return "", err
+	}
+	if a.ID != lease.AttemptID || !a.matches(lease) {
 		return "", domain.ErrNotFound
 	}
 	return domain.AttemptStatus(a.Status), nil
@@ -710,31 +748,37 @@ func (s *Store) KVDataAt(ctx context.Context, key domain.KVKey, version int64) (
 	defer s.mu.Unlock()
 	id := kvKey(key) + "\x00" + fmt.Sprint(version)
 	var data []byte
-	if err := s.db.QueryRow(`SELECT data FROM objects WHERE kind='kvver' AND id=?`, id).Scan(&data); err == nil {
-		var rec kvRec
-		if json.Unmarshal(data, &rec) == nil {
-			if rec.Deleted {
-				return nil, domain.ErrNotFound
-			}
-			return append([]byte(nil), rec.Data...), nil
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM objects WHERE kind='kvver' AND id=?", id).Scan(&data)
+	var rec kvRec
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		rec = s.kv[kvKey(key)]
+	case err != nil:
+		return nil, err
+	default:
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return nil, fmt.Errorf("decode KV version: %w", err)
 		}
 	}
-	v, ok := s.kv[kvKey(key)]
-	if !ok || v.Deleted || v.Version < version {
+	if rec.Version != version || rec.Key != key || rec.Deleted {
 		return nil, domain.ErrNotFound
 	}
-	return append([]byte(nil), v.Data...), nil
+	return append([]byte(nil), rec.Data...), nil
 }
 
 func (s *Store) RunConversation(ctx context.Context, tenantID, runID string) ([]domain.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.runs[runID]
-	if !ok || r.BranchID == nil {
+	if !ok || r.TenantID != tenantID || r.BranchID == nil {
 		return nil, nil
 	}
 	var out []domain.Message
-	for _, m := range sortedMessages(s.messages, *r.BranchID) {
+	messages, err := s.messagesLocked(ctx, *r.BranchID, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range messages {
 		if r.TurnID != nil {
 			t, ok := s.turns[*r.TurnID]
 			if ok && m.TurnID == t.ID {
@@ -788,6 +832,7 @@ func (s *Store) finishParentLocked(child domain.Run, status, resultRef, errMsg s
 		return
 	}
 	fl := s.flows[parent.ID]
+	fl.Nodes = append([]domain.FlowNodeRun(nil), fl.Nodes...)
 	for i := range fl.Nodes {
 		if fl.Nodes[i].ChildRunID == child.ID {
 			fl.Nodes[i].Status = status
@@ -796,7 +841,7 @@ func (s *Store) finishParentLocked(child domain.Run, status, resultRef, errMsg s
 		}
 	}
 	s.saveFlow(fl)
-	if parent.Status == domain.RunWaitingChildren {
+	if parent.Status == domain.RunWaitingChildren && s.flowChildrenReadyLocked(parent.ID) {
 		parent.Status = domain.RunQueued
 		parent.Version++
 		s.saveRun(parent)
@@ -810,4 +855,27 @@ func max(a, b time.Duration) time.Duration {
 	return b
 }
 
-var _ = sort.Strings
+func (e effectRec) matches(l domain.Lease, target string) bool {
+	return e.TenantID == l.TenantID && e.RunID == l.RunID && e.StepID == l.StepID && e.Target == target
+}
+
+func (e effectRec) belongsTo(tenantID string, a attempt) bool {
+	return e.Key == a.IdempotencyKey && e.TenantID == tenantID && e.RunID == a.RunID && e.StepID == a.StepID
+}
+
+func (s *Store) previousAttempt(ctx context.Context, st domain.Step) (attempt, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM objects WHERE kind='attempt' AND parent=? AND seq=?
+ AND json_extract(data,'$.step_id')=?`, st.RunID, st.CurrentAttempt, st.ID).Scan(&data)
+	if err != nil {
+		return attempt{}, fmt.Errorf("read previous attempt: %w", err)
+	}
+	var a attempt
+	if err := json.Unmarshal(data, &a); err != nil {
+		return attempt{}, err
+	}
+	if a.RunID != st.RunID || a.StepID != st.ID || a.AttemptNo != st.CurrentAttempt {
+		return attempt{}, errors.New("inconsistent attempt identity")
+	}
+	return a, nil
+}

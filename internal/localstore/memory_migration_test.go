@@ -63,7 +63,7 @@ func TestMemoryGovernanceMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Upgraded() == nil || s.Upgraded().From != 2 || s.Upgraded().To != 3 {
+	if s.Upgraded() == nil || s.Upgraded().From != 2 || s.Upgraded().To != SchemaVersion {
 		t.Fatalf("upgrade: %+v", s.Upgraded())
 	}
 	if _, err := os.Stat(s.Upgraded().Backup); err != nil {

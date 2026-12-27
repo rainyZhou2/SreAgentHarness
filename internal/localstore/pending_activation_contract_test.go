@@ -58,7 +58,11 @@ func TestPendingActivationPauseCommands(t *testing.T) {
 				if turn.Status != domain.TurnQueued || turn.ActivatedAt != nil || turn.InputMessageCursor != nil {
 					t.Error("pending turn was activated")
 				}
-				if deref(s.branches[session.DefaultBranchID].ActiveTurnID) != first.TurnID || len(s.messages[session.DefaultBranchID]) != 1 {
+				messages, err := s.BranchMessages(ctx, "t", session.DefaultBranchID, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if deref(s.branches[session.DefaultBranchID].ActiveTurnID) != first.TurnID || len(messages) != 1 || messages[0].TurnID != first.TurnID {
 					t.Error("pending commands changed branch messages or active turn")
 				}
 				if _, err := s.ClaimStep(ctx, second.RunID, "early-worker", time.Minute); !errors.Is(err, domain.ErrNoRunnableStep) {

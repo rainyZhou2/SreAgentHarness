@@ -7,7 +7,7 @@ import (
 
 	"go-sre-harness/internal/domain"
 	gw "go-sre-harness/internal/gateway"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 type modelAttemptRec struct {
@@ -45,90 +45,102 @@ type modelReqRec struct {
 }
 
 func (s *Store) saveModelReq(v modelReqRec) {
-	s.modelReqs[v.ID] = v
+	storeEntry(s.buf, s.modelReqs, v.ID, v)
 	s.put("modelreq", v.ID, v.RunID, 0, v)
 }
 
 func (s *Store) CreateModelRequest(ctx context.Context, sc gw.Scope, rec gw.RequestRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.saveModelReq(modelReqRec{ID: rec.ID, TenantID: sc.TenantID, RunID: sc.RunID, StepID: sc.StepID,
-		ModelAlias: rec.ModelAlias, Status: "QUEUED", ManifestRef: rec.ManifestRef,
-		RequestHash: rec.RequestHash, CreatedAt: now()})
-	return nil
+	return s.withStateTxLocked(ctx, func() error {
+		s.saveModelReq(modelReqRec{ID: rec.ID, TenantID: sc.TenantID, RunID: sc.RunID, StepID: sc.StepID,
+			ModelAlias: rec.ModelAlias, Status: "QUEUED", ManifestRef: rec.ManifestRef,
+			RequestHash: rec.RequestHash, CreatedAt: now()})
+		return nil
+	})
 }
 
 func (s *Store) StartModelAttempt(ctx context.Context, sc gw.Scope, rec gw.AttemptRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.modelReqs[rec.ModelRequestID]
-	if !ok {
+	return s.withStateTxLocked(ctx, func() error {
+		r, ok := s.modelReqs[rec.ModelRequestID]
+		if !ok {
+			return nil
+		}
+		r.Attempts = append(r.Attempts, modelAttemptRec{ID: rec.ID, AttemptNo: rec.AttemptNo,
+			EndpointID: rec.EndpointID, Model: rec.ModelID, Status: "SENT", StartedAt: now()})
+		r.Status = "INFLIGHT"
+		s.saveModelReq(r)
 		return nil
-	}
-	r.Attempts = append(r.Attempts, modelAttemptRec{ID: rec.ID, AttemptNo: rec.AttemptNo,
-		EndpointID: rec.EndpointID, Model: rec.ModelID, Status: "SENT", StartedAt: now()})
-	r.Status = "INFLIGHT"
-	s.saveModelReq(r)
-	return nil
+	})
 }
 
 func (s *Store) AppendUsage(ctx context.Context, tenantID string, rec gw.UsageRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, r := range s.modelReqs {
-		for i := range r.Attempts {
-			if r.Attempts[i].ID != rec.AttemptID {
-				continue
+	return s.withStateTxLocked(ctx, func() error {
+		for id, r := range s.modelReqs {
+			r.Attempts = append([]modelAttemptRec(nil), r.Attempts...)
+			for i := range r.Attempts {
+				if r.Attempts[i].ID != rec.AttemptID {
+					continue
+				}
+				if rec.Usage != nil {
+					r.Attempts[i].InputTokens = rec.Usage.InputTokens
+					r.Attempts[i].OutputTokens = rec.Usage.OutputTokens
+					r.Attempts[i].CachedTokens = rec.Usage.CachedInputTokens
+				}
+				r.Attempts[i].CostMicros = rec.CostMicros
+				s.saveModelReq(r)
+				_ = id
+				return nil
 			}
-			if rec.Usage != nil {
-				r.Attempts[i].InputTokens = rec.Usage.InputTokens
-				r.Attempts[i].OutputTokens = rec.Usage.OutputTokens
-				r.Attempts[i].CachedTokens = rec.Usage.CachedInputTokens
-			}
-			r.Attempts[i].CostMicros = rec.CostMicros
-			s.saveModelReq(r)
-			_ = id
-			return nil
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *Store) FinishModelAttempt(ctx context.Context, sc gw.Scope, rec gw.AttemptResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.modelReqs[rec.ModelRequestID]
-	if !ok {
-		return nil
-	}
-	for i := range r.Attempts {
-		if r.Attempts[i].ID != rec.ID {
-			continue
+	return s.withStateTxLocked(ctx, func() error {
+		r, ok := s.modelReqs[rec.ModelRequestID]
+		if !ok {
+			return nil
 		}
-		a := &r.Attempts[i]
-		a.Status, a.ResponseRef, a.FinishReason, a.ErrorCode = rec.Status, rec.ResponseRef, rec.FinishReason, rec.ErrorCode
-		a.TTFTms = rec.TTFT.Milliseconds()
-		a.InputTokens, a.OutputTokens, a.CachedTokens = rec.Usage.InputTokens, rec.Usage.OutputTokens, rec.Usage.CachedInputTokens
-		a.CostMicros = rec.CostMicros
-		end := now()
-		a.EndedAt = &end
-	}
-	s.saveModelReq(r)
-	return nil
+		r.Attempts = append([]modelAttemptRec(nil), r.Attempts...)
+		for i := range r.Attempts {
+			if r.Attempts[i].ID != rec.ID {
+				continue
+			}
+			a := &r.Attempts[i]
+			a.Status, a.ResponseRef, a.FinishReason, a.ErrorCode = rec.Status, rec.ResponseRef, rec.FinishReason, rec.ErrorCode
+			a.TTFTms = rec.TTFT.Milliseconds()
+			a.InputTokens, a.OutputTokens, a.CachedTokens = rec.Usage.InputTokens, rec.Usage.OutputTokens, rec.Usage.CachedInputTokens
+			a.CostMicros = rec.CostMicros
+			end := now()
+			a.EndedAt = &end
+		}
+		s.saveModelReq(r)
+		return nil
+	})
 }
 
 func (s *Store) FinishModelRequest(ctx context.Context, sc gw.Scope, rec gw.RequestResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r, ok := s.modelReqs[rec.ID]
-	if !ok {
+	return s.withStateTxLocked(ctx, func() error {
+		r, ok := s.modelReqs[rec.ID]
+		if !ok {
+			return nil
+		}
+		r.Status, r.ResponseRef, r.ErrorCode = rec.Status, rec.ResponseRef, rec.ErrorCode
+		end := now()
+		r.FinishedAt = &end
+		s.saveModelReq(r)
 		return nil
-	}
-	r.Status, r.ResponseRef, r.ErrorCode = rec.Status, rec.ResponseRef, rec.ErrorCode
-	end := now()
-	r.FinishedAt = &end
-	s.saveModelReq(r)
-	return nil
+	})
 }
 
 func (s *Store) SpentMicros(ctx context.Context, tenantID string, since time.Time) (int64, error) {
@@ -146,15 +158,15 @@ func (s *Store) SpentMicros(ctx context.Context, tenantID string, since time.Tim
 	return total, nil
 }
 
-func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) ([]pg.ModelRequestView, error) {
+func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) ([]contracts.ModelRequestView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []pg.ModelRequestView
+	var out []contracts.ModelRequestView
 	for _, r := range s.modelReqs {
 		if r.TenantID != tenantID || r.RunID != runID {
 			continue
 		}
-		v := pg.ModelRequestView{ID: r.ID, StepID: r.StepID, ModelAlias: r.ModelAlias, Status: r.Status,
+		v := contracts.ModelRequestView{ID: r.ID, StepID: r.StepID, ModelAlias: r.ModelAlias, Status: r.Status,
 			ManifestRef: r.ManifestRef, RequestHash: r.RequestHash, CreatedAt: r.CreatedAt, FinishedAt: r.FinishedAt}
 		if r.ResponseRef != "" {
 			v.ResponseRef = &r.ResponseRef
@@ -163,7 +175,7 @@ func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) (
 			v.ErrorCode = &r.ErrorCode
 		}
 		for _, a := range r.Attempts {
-			av := pg.ModelAttemptView{ID: a.ID, AttemptNo: a.AttemptNo, EndpointID: a.EndpointID, Model: a.Model,
+			av := contracts.ModelAttemptView{ID: a.ID, AttemptNo: a.AttemptNo, EndpointID: a.EndpointID, Model: a.Model,
 				Status: a.Status}
 			if a.FinishReason != "" {
 				av.FinishReason = &a.FinishReason
@@ -176,8 +188,8 @@ func (s *Store) ListModelRequests(ctx context.Context, tenantID, runID string) (
 	return out, nil
 }
 
-func (s *Store) costLocked(tenantID, runID string, since time.Time) pg.CostSummary {
-	out := pg.CostSummary{ByModel: map[string]int64{}}
+func (s *Store) costLocked(tenantID, runID string, since time.Time) contracts.CostSummary {
+	out := contracts.CostSummary{ByModel: map[string]int64{}}
 	for _, r := range s.modelReqs {
 		if r.TenantID != tenantID || (runID != "" && r.RunID != runID) || r.CreatedAt.Before(since) {
 			continue
@@ -196,13 +208,13 @@ func (s *Store) costLocked(tenantID, runID string, since time.Time) pg.CostSumma
 	return out
 }
 
-func (s *Store) RunCost(ctx context.Context, tenantID, runID string) (pg.CostSummary, error) {
+func (s *Store) RunCost(ctx context.Context, tenantID, runID string) (contracts.CostSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.costLocked(tenantID, runID, time.Time{}), nil
 }
 
-func (s *Store) TenantCost(ctx context.Context, tenantID string, since time.Time) (pg.CostSummary, error) {
+func (s *Store) TenantCost(ctx context.Context, tenantID string, since time.Time) (contracts.CostSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.costLocked(tenantID, "", since), nil

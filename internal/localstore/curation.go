@@ -14,17 +14,19 @@ import (
 
 // CreateProposal stores p unless a proposal with the same signature exists in
 // any status.
-func (s *Store) CreateProposal(_ context.Context, p curate.Proposal) (curate.Proposal, bool, error) {
+func (s *Store) CreateProposal(ctx context.Context, p curate.Proposal) (curate.Proposal, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, q := range s.curations {
-		if q.TenantID == p.TenantID && q.Signature == p.Signature {
-			return q, false, nil
+	return createLocked(ctx, s, func() (curate.Proposal, bool, error) {
+		for _, q := range s.curations {
+			if q.TenantID == p.TenantID && q.Signature == p.Signature {
+				return q, false, nil
+			}
 		}
-	}
-	s.curations[p.ID] = p
-	s.put("curation", p.ID, p.TenantID, 0, p)
-	return p, true, nil
+		storeEntry(s.buf, s.curations, p.ID, p)
+		s.put("curation", p.ID, p.TenantID, 0, p)
+		return p, true, nil
+	})
 }
 
 // ListProposals returns a tenant's proposals (all statuses when status is
@@ -61,21 +63,23 @@ func (s *Store) GetProposal(_ context.Context, tenantID, id string) (curate.Prop
 }
 
 // DecideProposal moves a PENDING proposal to status.
-func (s *Store) DecideProposal(_ context.Context, tenantID, id, status, actor, reason string, at time.Time) (curate.Proposal, error) {
+func (s *Store) DecideProposal(ctx context.Context, tenantID, id, status, actor, reason string, at time.Time) (curate.Proposal, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, ok := s.curations[id]
-	if !ok || p.TenantID != tenantID {
-		return curate.Proposal{}, domain.ErrNotFound
-	}
-	if p.Status != curate.Pending {
-		return p, domain.ErrVersionConflict
-	}
-	p.Status, p.DecidedBy, p.DecisionReason = status, actor, reason
-	p.DecidedAt = &at
-	s.curations[id] = p
-	s.put("curation", p.ID, p.TenantID, 0, p)
-	return p, nil
+	return writeValueLocked(ctx, s, func() (curate.Proposal, error) {
+		p, ok := s.curations[id]
+		if !ok || p.TenantID != tenantID {
+			return curate.Proposal{}, domain.ErrNotFound
+		}
+		if p.Status != curate.Pending {
+			return p, domain.ErrVersionConflict
+		}
+		p.Status, p.DecidedBy, p.DecisionReason = status, actor, reason
+		p.DecidedAt = &at
+		storeEntry(s.buf, s.curations, id, p)
+		s.put("curation", p.ID, p.TenantID, 0, p)
+		return p, nil
+	})
 }
 
 // MemoryLastHits reports when each memory was last retrieved into a run.

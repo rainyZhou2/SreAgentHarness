@@ -2,9 +2,11 @@ package localstore
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/work"
 )
 
 func copyWorkOwner(owner *domain.WorkRunOwner) *domain.WorkRunOwner {
@@ -20,9 +22,26 @@ func copyWorkRun(run domain.Run) domain.Run {
 }
 
 func (s *Store) ActivateWorkRun(ctx context.Context, tenantID, runID string, owner domain.WorkRunOwner) error {
+	return s.activateWorkRun(ctx, tenantID, runID, owner, nil)
+}
+
+func (s *Store) SQLite() *sql.DB { return s.db }
+
+func (s *Store) AuthorizedActivation(check func(context.Context, *sql.Tx, work.RunActivation) error) func(context.Context, work.RunActivation) error {
+	return func(ctx context.Context, req work.RunActivation) error {
+		if check == nil {
+			return work.ErrInvalid
+		}
+		owner := domain.WorkRunOwner{WorkID: req.WorkID, StageID: req.StageID, Generation: req.Generation}
+		return s.activateWorkRun(ctx, req.TenantID, req.RunID, owner, func(ctx context.Context, tx *sql.Tx) error { return check(ctx, tx, req) })
+	}
+}
+
+func (s *Store) activateWorkRun(ctx context.Context, tenantID, runID string, owner domain.WorkRunOwner, check func(context.Context, *sql.Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.withStateTxLocked(ctx, func() error {
+		s.buf.check = check
 		r, ok := s.runs[runID]
 		if !ok {
 			return domain.ErrNotFound

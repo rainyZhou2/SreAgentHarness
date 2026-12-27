@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"time"
 )
@@ -185,4 +187,16 @@ type CreateRunRequest struct {
 	RolloutID         *string
 	InitialSteps      []PlannedStep // default: one reason step on the goal
 	StepSeqStart      int64         // forks continue the source's step numbering
+}
+
+func StepEffectKey(tenantID, runID, stepID, inputHash string, intent *ActionIntent) string {
+	if intent != nil {
+		inputHash = intent.ActionHash
+	}
+	hash := sha256.New()
+	for _, value := range []string{tenantID, runID, stepID, inputHash} {
+		hash.Write([]byte(value))
+		hash.Write([]byte{0})
+	}
+	return "sha256:" + hex.EncodeToString(hash.Sum(nil))
 }

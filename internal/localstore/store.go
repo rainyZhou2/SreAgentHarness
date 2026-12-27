@@ -21,44 +21,50 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/extensions"
 	"go-sre-harness/internal/memory"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 type Store struct {
-	db      *sql.DB
-	upgrade *Upgrade
+	runOrder []string
+	running  map[string]struct{}
+	ready    map[string]struct{}
+	wake     chan struct{}
+	eventDir string
+	db       *sql.DB
+	upgrade  *Upgrade
 
 	mu  sync.Mutex
 	buf *stateBuf // non-nil while one command is being applied atomically
 
-	runs            map[string]domain.Run
-	runByKey        map[string]string // tenant/idempotency -> run id
-	steps           map[string]domain.Step
-	attempts        map[string]attempt
-	eventDir        string
-	sessions        map[string]domain.Session
-	sessionKey      map[string]string
-	branches        map[string]domain.Branch
-	turns           map[string]domain.Turn
-	messages        map[string][]domain.Message
-	profiles        map[string]profileRec
-	flows           map[string]domain.FlowSnapshot
-	flowInputs      map[string]flowInput
-	intents         map[string]domain.ActionIntent
-	intentStep      map[string]string
-	approvals       map[string]approvalRec
-	decisions       map[string][]decisionRec
-	grants          map[string]grantRec
-	kv              map[string]kvRec
-	effects         map[string]effectRec
-	outbox          map[string]domain.OutboxMessage
-	commands        map[string]domain.Command
-	cmdKey          map[string]string
-	thoughts        map[string][]domain.Thought
-	caps            map[string][]domain.CapabilityRef
+	workingSet
+	failed   error
+	failures chan error
+}
+
+type workingSet struct {
+	runs       map[string]domain.Run
+	runByKey   map[string]string // tenant/idempotency -> run id
+	steps      map[string]domain.Step
+	attempts   map[string]attempt
+	sessions   map[string]domain.Session
+	sessionKey map[string]string
+	branches   map[string]domain.Branch
+	turns      map[string]domain.Turn
+	profiles   map[string]profileRec
+	flows      map[string]domain.FlowSnapshot
+	flowInputs map[string]flowInput
+	intents    map[string]domain.ActionIntent
+	intentStep map[string]string
+	approvals  map[string]approvalRec
+	decisions  map[string][]decisionRec
+	grants     map[string]grantRec
+	kv         map[string]kvRec
+	effects    map[string]effectRec
+	outbox     map[string]domain.OutboxMessage
+
 	extensions      map[string]extensions.Record
 	toolOff         map[string]map[string]bool
-	outputRevs      map[string][]pg.OutputRevision
+	outputRevs      map[string][]contracts.OutputRevision
 	modelReqs       map[string]modelReqRec
 	checkpoints     map[string]checkpointRec
 	memories        map[string]memoryRec
@@ -70,9 +76,9 @@ type Store struct {
 	compactions     map[string]compactRec
 	shards          map[string][]domain.MemoryShard
 	feedback        map[string][]memory.Feedback
-	experiences     map[string][]pg.ExperienceView
+	experiences     map[string][]contracts.ExperienceView
 	incidents       map[string]incidentRec
-	incidentEvents  map[string][]pg.IncidentEvent
+	incidentEvents  map[string][]contracts.IncidentEvent
 	serviceDeps     map[string]map[string]string
 	capNodes        map[string]capNodeRec
 	capRels         map[string]capRelRec
@@ -157,6 +163,10 @@ type kvRec struct {
 }
 
 type effectRec struct {
+	TenantID    string    `json:"tenant_id,omitempty"`
+	RunID       string    `json:"run_id,omitempty"`
+	StepID      string    `json:"step_id,omitempty"`
+	Target      string    `json:"target,omitempty"`
 	Key         string    `json:"key"`
 	State       string    `json:"state"`
 	ResultRef   string    `json:"result_ref,omitempty"`
@@ -171,7 +181,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, err
 	}
@@ -209,30 +219,8 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{
-		db: db, upgrade: up, eventDir: eventDir, runs: map[string]domain.Run{}, runByKey: map[string]string{}, steps: map[string]domain.Step{},
-		attempts: map[string]attempt{}, sessions: map[string]domain.Session{},
-		sessionKey: map[string]string{}, branches: map[string]domain.Branch{}, turns: map[string]domain.Turn{},
-		messages: map[string][]domain.Message{}, profiles: map[string]profileRec{}, flows: map[string]domain.FlowSnapshot{},
-		flowInputs: map[string]flowInput{}, intents: map[string]domain.ActionIntent{}, intentStep: map[string]string{}, approvals: map[string]approvalRec{},
-		decisions: map[string][]decisionRec{}, grants: map[string]grantRec{}, kv: map[string]kvRec{},
-		effects: map[string]effectRec{}, outbox: map[string]domain.OutboxMessage{}, commands: map[string]domain.Command{},
-		cmdKey: map[string]string{}, thoughts: map[string][]domain.Thought{},
-		caps: map[string][]domain.CapabilityRef{}, extensions: map[string]extensions.Record{},
-		toolOff: map[string]map[string]bool{}, outputRevs: map[string][]pg.OutputRevision{},
-		modelReqs: map[string]modelReqRec{}, checkpoints: map[string]checkpointRec{},
-		memories: map[string]memoryRec{}, memHits: map[string][]memoryHitRec{}, curations: map[string]curate.Proposal{}, reasoningScores: map[string]reasoningScoreRec{}, consolidation: map[string]consolidationRec{},
-		compactions: map[string]compactRec{},
-		shards:      map[string][]domain.MemoryShard{}, feedback: map[string][]memory.Feedback{},
-		experiences: map[string][]pg.ExperienceView{}, incidents: map[string]incidentRec{},
-		incidentEvents: map[string][]pg.IncidentEvent{}, serviceDeps: map[string]map[string]string{},
-		capNodes: map[string]capNodeRec{}, capRels: map[string]capRelRec{},
-		datasets: map[string]evalDatasetRec{}, evalCases: map[string]evalCaseRec{},
-		evalRuns: map[string]evalRunRec{}, candidates: map[string]evalCandidateRec{},
-		rollouts:  map[string]evalRolloutRec{},
-		snapshots: map[string]string{}, triggerClaims: map[string]triggerClaimRec{},
-	}
-	if err := s.load(); err != nil {
+	s := &Store{db: db, upgrade: up, eventDir: eventDir, failures: make(chan error, 1), wake: make(chan struct{}, 1)}
+	if err := s.reload(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -241,8 +229,60 @@ func Open(path string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+func (s *Store) reload() error {
+	next := Store{db: s.db, eventDir: s.eventDir, workingSet: workingSet{runs: map[string]domain.Run{}, runByKey: map[string]string{}, steps: map[string]domain.Step{},
+		attempts: map[string]attempt{}, sessions: map[string]domain.Session{},
+		sessionKey: map[string]string{}, branches: map[string]domain.Branch{}, turns: map[string]domain.Turn{},
+		profiles: map[string]profileRec{}, flows: map[string]domain.FlowSnapshot{},
+		flowInputs: map[string]flowInput{}, intents: map[string]domain.ActionIntent{}, intentStep: map[string]string{}, approvals: map[string]approvalRec{},
+		decisions: map[string][]decisionRec{}, grants: map[string]grantRec{}, kv: map[string]kvRec{},
+		effects: map[string]effectRec{}, outbox: map[string]domain.OutboxMessage{},
+
+		extensions: map[string]extensions.Record{},
+		toolOff:    map[string]map[string]bool{}, outputRevs: map[string][]contracts.OutputRevision{},
+		modelReqs: map[string]modelReqRec{}, checkpoints: map[string]checkpointRec{},
+		memories: map[string]memoryRec{}, memHits: map[string][]memoryHitRec{}, curations: map[string]curate.Proposal{}, reasoningScores: map[string]reasoningScoreRec{}, consolidation: map[string]consolidationRec{},
+		compactions: map[string]compactRec{},
+		shards:      map[string][]domain.MemoryShard{}, feedback: map[string][]memory.Feedback{},
+		experiences: map[string][]contracts.ExperienceView{}, incidents: map[string]incidentRec{},
+		incidentEvents: map[string][]contracts.IncidentEvent{}, serviceDeps: map[string]map[string]string{},
+		capNodes: map[string]capNodeRec{}, capRels: map[string]capRelRec{},
+		datasets: map[string]evalDatasetRec{}, evalCases: map[string]evalCaseRec{},
+		evalRuns: map[string]evalRunRec{}, candidates: map[string]evalCandidateRec{},
+		rollouts:  map[string]evalRolloutRec{},
+		snapshots: map[string]string{}, triggerClaims: map[string]triggerClaimRec{},
+	},
+	}
+	if err := next.load(); err != nil {
+		return err
+	}
+	if s.snapshots != nil {
+		next.snapshots = s.snapshots
+	}
+	first := s.ready == nil
+	s.workingSet = next.workingSet
+	s.ready = map[string]struct{}{}
+	s.running = map[string]struct{}{}
+	s.rebuildRunOrder()
+	for id := range s.runs {
+		s.indexRun(id, first)
+	}
+	return nil
+}
+
+func (s *Store) Failures() <-chan error { return s.failures }
+func (s *Store) stop(err error) {
+	if err != nil && s.failed == nil {
+		s.failed = err
+		select {
+		case s.failures <- err:
+		default:
+		}
+	}
+}
+
 func (s *Store) load() error {
-	rows, err := s.db.Query(`SELECT kind, id, data FROM objects WHERE kind != 'event'`)
+	rows, err := s.db.Query(`SELECT kind, id, data FROM objects WHERE kind NOT IN ('event','kvver','message','thought','capability','command','cmdkey','attempt') OR (kind='attempt' AND json_extract(data,'$.status')='RUNNING')`)
 	if err != nil {
 		return err
 	}
@@ -280,6 +320,12 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.attempts[v.ID] = v
+	case "sessionkey":
+		var value string
+		if err := json.Unmarshal(data, &value); err != nil {
+			return err
+		}
+		s.sessionKey[id] = value
 	case "session":
 		var v domain.Session
 		if err := json.Unmarshal(data, &v); err != nil {
@@ -298,12 +344,6 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.turns[v.ID] = v
-	case "message":
-		var v domain.Message
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.messages[v.BranchID] = append(s.messages[v.BranchID], v)
 	case "profile":
 		var v profileRec
 		if err := json.Unmarshal(data, &v); err != nil {
@@ -373,34 +413,10 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.outbox[v.ID] = v
-	case "command":
-		var v domain.Command
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.commands[v.ID] = v
-	case "thought":
-		var v struct {
-			StepID  string         `json:"step_id"`
-			Thought domain.Thought `json:"thought"`
-		}
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.thoughts[v.StepID] = append(s.thoughts[v.StepID], v.Thought)
-	case "capability":
-		var v struct {
-			StepID string               `json:"step_id"`
-			Ref    domain.CapabilityRef `json:"ref"`
-		}
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		s.caps[v.StepID] = append(s.caps[v.StepID], v.Ref)
 	case "outputrev":
 		var v struct {
-			StepID string            `json:"step_id"`
-			Rev    pg.OutputRevision `json:"revision"`
+			StepID string                   `json:"step_id"`
+			Rev    contracts.OutputRevision `json:"revision"`
 		}
 		if err := json.Unmarshal(data, &v); err != nil {
 			return err
@@ -500,8 +516,8 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 		s.feedback[runID] = append(s.feedback[runID], v)
 	case "experience":
 		var v struct {
-			TenantID string            `json:"tenant_id"`
-			View     pg.ExperienceView `json:"view"`
+			TenantID string                   `json:"tenant_id"`
+			View     contracts.ExperienceView `json:"view"`
 		}
 		if err := json.Unmarshal(data, &v); err != nil {
 			return err
@@ -514,7 +530,7 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 		}
 		s.incidents[v.ID] = v
 	case "incidentevent":
-		var v pg.IncidentEvent
+		var v contracts.IncidentEvent
 		if err := json.Unmarshal(data, &v); err != nil {
 			return err
 		}
@@ -580,16 +596,6 @@ func (s *Store) loadObject(kind, id string, data []byte) error {
 			return err
 		}
 		s.rollouts[v.Rollout.ID] = v
-	case "cmdkey":
-		var v struct {
-			CommandID string `json:"command_id"`
-		}
-		if err := json.Unmarshal(data, &v); err != nil {
-			return err
-		}
-		if v.CommandID != "" {
-			s.cmdKey[id] = v.CommandID
-		}
 	case "runkey":
 		var v struct {
 			RunID string `json:"run_id"`
@@ -629,7 +635,8 @@ func (s *Store) put(kind, id, parent string, seq int64, v any) {
 			s.buf.err = errors.Join(s.buf.err, fmt.Errorf("marshal %s: %w", kind, err))
 			return
 		}
-		panic(err)
+		s.stop(err)
+		return
 	}
 	if s.buf != nil {
 		key := objectKey(kind, id)
@@ -637,7 +644,7 @@ func (s *Store) put(kind, id, parent string, seq int64, v any) {
 		s.buf.puts[key] = putOp{kind: kind, id: id, parent: parent, seq: seq, data: data}
 		return
 	}
-	s.execPut(putOp{kind: kind, id: id, parent: parent, seq: seq, data: data})
+	s.stop(s.execPut(putOp{kind: kind, id: id, parent: parent, seq: seq, data: data}))
 }
 
 func (s *Store) del(kind, id string) {
@@ -647,7 +654,8 @@ func (s *Store) del(kind, id string) {
 		s.buf.dels[key] = struct{}{}
 		return
 	}
-	_, _ = s.db.Exec(`DELETE FROM objects WHERE kind=? AND id=?`, kind, id)
+	_, err := s.db.Exec(`DELETE FROM objects WHERE kind=? AND id=?`, kind, id)
+	s.stop(err)
 }
 
 func newID() string  { return uuid.NewString() }
@@ -687,57 +695,56 @@ func (s *Store) saveRun(r domain.Run) {
 			r.Version = cur.Version
 		}
 	}
-	s.runs[r.ID] = r
+	storeEntry(s.buf, s.runs, r.ID, r)
 	s.put("run", r.ID, "", 0, r)
 }
 
 func (s *Store) saveStep(st domain.Step) {
-	s.steps[st.ID] = st
+	storeEntry(s.buf, s.steps, st.ID, st)
 	s.put("step", st.ID, st.RunID, st.Seq, st)
 }
 
 func (s *Store) saveSession(v domain.Session) {
-	s.sessions[v.ID] = v
+	storeEntry(s.buf, s.sessions, v.ID, v)
 	s.put("session", v.ID, v.TenantID, 0, v)
 }
 
 func (s *Store) saveBranch(v domain.Branch) {
-	s.branches[v.ID] = v
+	storeEntry(s.buf, s.branches, v.ID, v)
 	s.put("branch", v.ID, v.SessionID, v.LastTurnSeq, v)
 }
 
 func (s *Store) saveTurn(v domain.Turn) {
-	s.turns[v.ID] = v
+	storeEntry(s.buf, s.turns, v.ID, v)
 	s.put("turn", v.ID, v.BranchID, v.Seq, v)
 }
 
 func (s *Store) saveMessage(v domain.Message) {
-	s.messages[v.BranchID] = append(s.messages[v.BranchID], v)
 	s.put("message", v.ID, v.BranchID, v.Seq, v)
 }
 
 func (s *Store) saveFlow(v domain.FlowSnapshot) {
-	s.flows[v.RunID] = v
+	storeEntry(s.buf, s.flows, v.RunID, v)
 	s.put("flow", v.RunID, v.RunID, 0, v)
 }
 
 func (s *Store) saveApproval(v approvalRec) {
-	s.approvals[v.Request.ID] = v
+	storeEntry(s.buf, s.approvals, v.Request.ID, v)
 	s.put("approval", v.Request.ID, v.RunID, 0, v)
 }
 
 func (s *Store) saveIntent(v domain.ActionIntent) {
-	s.intents[v.ID] = v
+	storeEntry(s.buf, s.intents, v.ID, v)
 	s.put("intent", v.ID, "", 0, v)
 }
 
 func (s *Store) saveGrant(v grantRec) {
-	s.grants[v.ID] = v
+	storeEntry(s.buf, s.grants, v.ID, v)
 	s.put("grant", v.ID, v.ApprovalID, 0, v)
 }
 
 func (s *Store) saveKV(v kvRec) {
-	s.kv[kvKey(v.Key)] = v
+	storeEntry(s.buf, s.kv, kvKey(v.Key), v)
 	s.put("kv", kvKey(v.Key), v.Key.OwnerID, v.Version, v)
 	// Keep every version so a context snapshot can read the value it pinned,
 	// not whatever the key holds later.
@@ -745,7 +752,7 @@ func (s *Store) saveKV(v kvRec) {
 }
 
 func (s *Store) saveEffect(v effectRec) {
-	s.effects[v.Key] = v
+	storeEntry(s.buf, s.effects, v.Key, v)
 	s.put("effect", v.Key, "", 0, v)
 }
 
@@ -791,12 +798,6 @@ func sortedSteps(steps map[string]domain.Step, runID string) []domain.Step {
 	return out
 }
 
-func sortedMessages(msgs map[string][]domain.Message, branchID string) []domain.Message {
-	out := append([]domain.Message(nil), msgs[branchID]...)
-	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
-	return out
-}
-
 func (s *Store) profileSpec(tenant, id string, version int64) (json.RawMessage, error) {
 	p, ok := s.profiles[profileKey(tenant, id, version)]
 	if !ok {
@@ -821,7 +822,7 @@ func (s *Store) sortedProfiles(tenant string) []profileRec {
 	return out
 }
 
-func (s *Store) sessionSummary(sess domain.Session) pg.SessionSummary {
+func (s *Store) sessionSummary(sess domain.Session) contracts.SessionSummary {
 	var last = sess.CreatedAt
 	var turns, active int64
 	var latestRun string
@@ -841,7 +842,7 @@ func (s *Store) sessionSummary(sess domain.Session) pg.SessionSummary {
 			}
 		}
 	}
-	return pg.SessionSummary{Session: sess, LastActivityAt: last, Turns: turns, ActiveTurns: active, LatestRunID: latestRun}
+	return contracts.SessionSummary{Session: sess, LastActivityAt: last, Turns: turns, ActiveTurns: active, LatestRunID: latestRun}
 }
 
 func (s *Store) commandKey(tenant, runID, key string) string {
@@ -852,7 +853,7 @@ func (s *Store) commandKey(tenant, runID, key string) string {
 }
 
 func (s *Store) saveCommand(c domain.Command) {
-	s.commands[c.ID] = c
+
 	s.put("command", c.ID, c.RunID, 0, c)
 }
 
@@ -868,4 +869,4 @@ func (s *Store) claimOutbox(limit int) []domain.OutboxMessage {
 	return out
 }
 
-func (s *Store) deleteOutbox(id string) { delete(s.outbox, id); s.del("outbox", id) }
+func (s *Store) deleteOutbox(id string) { removeEntry(s.buf, s.outbox, id); s.del("outbox", id) }

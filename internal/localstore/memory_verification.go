@@ -47,7 +47,7 @@ func (s *Store) VerifyMemory(ctx context.Context, input memory.VerificationInput
 		if rec.Verifications == nil {
 			rec.Verifications = map[string]memory.VerificationRecord{}
 		}
-		rec.Verifications[idempotencyKey] = record
+		storeEntry(s.buf, rec.Verifications, idempotencyKey, record)
 		s.saveMemory(rec)
 		s.put("memory_audit", newID(), rec.Mem.TenantID, 0, map[string]any{"action": "memory.verify",
 			"memory_id": rec.Mem.ID, "version": rec.Mem.Version, "verification_id": record.ID, "actor": verifier})

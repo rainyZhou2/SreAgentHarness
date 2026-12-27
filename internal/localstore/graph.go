@@ -2,6 +2,8 @@ package localstore
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -11,7 +13,7 @@ import (
 )
 
 // capNodeRec keeps the tenant next to the node: CapabilityNode hides TenantID
-// from JSON (it is implied by the table key in PostgreSQL).
+// from JSON.
 type capNodeRec struct {
 	TenantID string                `json:"tenant_id"`
 	Node     domain.CapabilityNode `json:"node"`
@@ -31,13 +33,15 @@ func capRelKey(tenantID string, r domain.CapabilityRelation) string {
 func (s *Store) UpsertCapabilityNodes(ctx context.Context, nodes []domain.CapabilityNode) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, n := range nodes {
-		n.SyncedAt = now()
-		rec := capNodeRec{TenantID: n.TenantID, Node: n}
-		s.capNodes[capNodeKey(n.TenantID, n.Ref)] = rec
-		s.put("capnode", capNodeKey(n.TenantID, n.Ref), n.TenantID, 0, rec)
-	}
-	return nil
+	return s.withStateTxLocked(ctx, func() error {
+		for _, n := range nodes {
+			n.SyncedAt = now()
+			rec := capNodeRec{TenantID: n.TenantID, Node: n}
+			storeEntry(s.buf, s.capNodes, capNodeKey(n.TenantID, n.Ref), rec)
+			s.put("capnode", capNodeKey(n.TenantID, n.Ref), n.TenantID, 0, rec)
+		}
+		return nil
+	})
 }
 
 func (s *Store) CapabilityNodes(ctx context.Context, tenantID string) ([]domain.CapabilityNode, error) {
@@ -67,24 +71,28 @@ func (s *Store) UpsertCapabilityRelation(ctx context.Context, rel domain.Capabil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec := capRelRec{TenantID: rel.TenantID, Rel: rel}
-	s.capRels[capRelKey(rel.TenantID, rel)] = rec
-	s.put("caprel", capRelKey(rel.TenantID, rel), rel.TenantID, 0, rec)
-	return nil
+	return s.withStateTxLocked(ctx, func() error {
+		rec := capRelRec{TenantID: rel.TenantID, Rel: rel}
+		storeEntry(s.buf, s.capRels, capRelKey(rel.TenantID, rel), rec)
+		s.put("caprel", capRelKey(rel.TenantID, rel), rel.TenantID, 0, rec)
+		return nil
+	})
 }
 
 func (s *Store) DeleteCapabilityRelation(ctx context.Context, tenantID, src, dst, relation, source string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for key, rec := range s.capRels {
-		r := rec.Rel
-		if rec.TenantID == tenantID && r.SrcRef == src && r.DstRef == dst &&
-			r.Relation == relation && r.Source == source {
-			delete(s.capRels, key)
-			s.del("caprel", key)
+	return s.withStateTxLocked(ctx, func() error {
+		for key, rec := range s.capRels {
+			r := rec.Rel
+			if rec.TenantID == tenantID && r.SrcRef == src && r.DstRef == dst &&
+				r.Relation == relation && r.Source == source {
+				removeEntry(s.buf, s.capRels, key)
+				s.del("caprel", key)
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *Store) CapabilityRelations(ctx context.Context, tenantID string) ([]domain.CapabilityRelation, error) {
@@ -108,7 +116,7 @@ func (s *Store) CapabilityRelations(ctx context.Context, tenantID string) ([]dom
 // graphViewLocked projects runs, steps, capabilities, memories and services
 // into a searchable graph. The projection is computed on demand; only
 // capability nodes/relations are persisted because they come from sync.
-func (s *Store) graphViewLocked(tenantID string) (map[string]domain.GraphNode, []domain.GraphEdge) {
+func (s *Store) graphViewLocked(ctx context.Context, tenantID string) (map[string]domain.GraphNode, []domain.GraphEdge, error) {
 	nodes := map[string]domain.GraphNode{}
 	edges := []domain.GraphEdge{}
 	addNode := func(n domain.GraphNode) {
@@ -167,10 +175,12 @@ func (s *Store) graphViewLocked(tenantID string) (map[string]domain.GraphNode, [
 			Attrs: map[string]any{"kind": string(st.Kind), "status": string(st.Status), "seq": st.Seq, "run_id": st.RunID,
 				"initiator_type": s.runs[st.RunID].InitiatorType, "initiator_id": derefStr(s.runs[st.RunID].InitiatorID)}})
 		addEdge(runRef, "contains", ref)
-		for _, cap := range s.caps[st.ID] {
-			addNode(domain.GraphNode{Ref: cap.Ref, Kind: "capability", Label: cap.Ref})
-			addEdge(ref, "used", cap.Ref)
-		}
+	}
+	if err := s.visitCapabilitiesLocked(ctx, tenantID, "", func(step domain.Step, cap domain.CapabilityRef) {
+		addNode(domain.GraphNode{Ref: cap.Ref, Kind: "capability", Label: cap.Ref})
+		addEdge("step:"+step.ID, "used", cap.Ref)
+	}); err != nil {
+		return nil, nil, err
 	}
 	for _, rec := range s.memories {
 		m := rec.Mem
@@ -197,7 +207,7 @@ func (s *Store) graphViewLocked(tenantID string) (map[string]domain.GraphNode, [
 			}
 		}
 	}
-	return nodes, edges
+	return nodes, edges, nil
 }
 
 func (s *Store) GraphSearch(ctx context.Context, tenantID, q string, kinds []string, limit int) ([]domain.GraphNode, error) {
@@ -211,7 +221,10 @@ func (s *Store) GraphSearch(ctx context.Context, tenantID, q string, kinds []str
 		kindSet[k] = true
 	}
 	q = strings.ToLower(strings.TrimSpace(q))
-	nodes, _ := s.graphViewLocked(tenantID)
+	nodes, _, err := s.graphViewLocked(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
 	var out []domain.GraphNode
 	for _, n := range nodes {
 		if len(kindSet) > 0 && !kindSet[n.Kind] {
@@ -267,7 +280,10 @@ func (s *Store) GraphNeighborhood(ctx context.Context, tenantID, ref string, dep
 	if depth <= 0 || depth > 3 {
 		depth = 2
 	}
-	nodes, edges := s.graphViewLocked(tenantID)
+	nodes, edges, err := s.graphViewLocked(ctx, tenantID)
+	if err != nil {
+		return domain.Graph{}, err
+	}
 	if _, ok := nodes[ref]; !ok {
 		return domain.Graph{}, nil
 	}
@@ -339,22 +355,18 @@ func (s *Store) CapabilityUsage(ctx context.Context, tenantID string, since time
 		last  time.Time
 	}
 	byRef := map[string]usage{}
-	for stepID, refs := range s.caps {
-		st, ok := s.steps[stepID]
-		if !ok || st.TenantID != tenantID || st.UpdatedAt.Before(since) {
-			continue
+	if err := s.visitCapabilitiesLocked(ctx, tenantID, "", func(st domain.Step, cap domain.CapabilityRef) {
+		if st.UpdatedAt.Before(since) || cap.Role != "" && cap.Role != "used" {
+			return
 		}
-		for _, cap := range refs {
-			if cap.Role != "" && cap.Role != "used" {
-				continue
-			}
-			u := byRef[cap.Ref]
-			u.count++
-			if st.UpdatedAt.After(u.last) {
-				u.last = st.UpdatedAt
-			}
-			byRef[cap.Ref] = u
+		u := byRef[cap.Ref]
+		u.count++
+		if st.UpdatedAt.After(u.last) {
+			u.last = st.UpdatedAt
 		}
+		byRef[cap.Ref] = u
+	}); err != nil {
+		return nil, err
 	}
 	type named struct {
 		ref string
@@ -467,4 +479,41 @@ func derefStr(p *string) string {
 		return ""
 	}
 	return *p
+}
+
+func (s *Store) visitCapabilitiesLocked(ctx context.Context, tenantID, runID string, visit func(domain.Step, domain.CapabilityRef)) error {
+	query := "SELECT parent,data FROM objects WHERE kind='capability'"
+	var args []any
+	if runID != "" {
+		query += " AND parent IN (SELECT id FROM objects WHERE kind='step' AND parent=?)"
+		args = append(args, runID)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var data []byte
+		if err := rows.Scan(&id, &data); err != nil {
+			return err
+		}
+		step, ok := s.steps[id]
+		if !ok || step.TenantID != tenantID || runID != "" && step.RunID != runID {
+			continue
+		}
+		var v struct {
+			StepID string               `json:"step_id"`
+			Ref    domain.CapabilityRef `json:"ref"`
+		}
+		if err := json.Unmarshal(data, &v); err != nil {
+			return err
+		}
+		if v.StepID != step.ID {
+			return errors.New("inconsistent step capability")
+		}
+		visit(step, v.Ref)
+	}
+	return rows.Err()
 }

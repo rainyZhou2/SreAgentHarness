@@ -34,13 +34,16 @@ func TestWorkerWritesRequireLiveLease(t *testing.T) {
 		},
 	}
 	invalid := map[string]func(*domain.Run, *domain.Lease){
-		"expired":      func(r *domain.Run, _ *domain.Lease) { past := time.Now().Add(-time.Second); r.LeaseUntil = &past },
-		"no deadline":  func(r *domain.Run, _ *domain.Lease) { r.LeaseUntil = nil },
-		"wrong owner":  func(_ *domain.Run, l *domain.Lease) { l.WorkerID = "other-worker" },
-		"no owner":     func(r *domain.Run, _ *domain.Lease) { r.LeaseOwner = nil },
-		"stale fence":  func(_ *domain.Run, l *domain.Lease) { l.FenceToken-- },
-		"not running":  func(r *domain.Run, _ *domain.Lease) { r.Status = domain.RunPaused },
-		"wrong tenant": func(_ *domain.Run, l *domain.Lease) { l.TenantID = "other-tenant" },
+		"expired":       func(r *domain.Run, _ *domain.Lease) { past := time.Now().Add(-time.Second); r.LeaseUntil = &past },
+		"no deadline":   func(r *domain.Run, _ *domain.Lease) { r.LeaseUntil = nil },
+		"wrong owner":   func(_ *domain.Run, l *domain.Lease) { l.WorkerID = "other-worker" },
+		"no owner":      func(r *domain.Run, _ *domain.Lease) { r.LeaseOwner = nil },
+		"stale fence":   func(_ *domain.Run, l *domain.Lease) { l.FenceToken-- },
+		"not running":   func(r *domain.Run, _ *domain.Lease) { r.Status = domain.RunPaused },
+		"wrong step":    func(_ *domain.Run, l *domain.Lease) { l.StepID = "other" },
+		"wrong attempt": func(_ *domain.Run, l *domain.Lease) { l.AttemptID = "other" },
+		"wrong key":     func(_ *domain.Run, l *domain.Lease) { l.IdempotencyKey = "other" },
+		"wrong tenant":  func(_ *domain.Run, l *domain.Lease) { l.TenantID = "other-tenant" },
 	}
 	for state, invalidate := range invalid {
 		for name, operation := range operations {

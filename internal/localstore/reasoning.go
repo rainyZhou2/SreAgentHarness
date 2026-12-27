@@ -17,15 +17,17 @@ type reasoningScoreRec struct {
 func scoreKey(tenantID, runID string) string { return tenantID + "\x00" + runID }
 
 // PutReasoningScore upserts a run's reasoning score.
-func (s *Store) PutReasoningScore(_ context.Context, sc reasoning.RunScore) error {
+func (s *Store) PutReasoningScore(ctx context.Context, sc reasoning.RunScore) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sc.ScoredAt = now()
-	id := scoreKey(sc.TenantID, sc.RunID)
-	rec := reasoningScoreRec{TenantID: sc.TenantID, Score: sc}
-	s.reasoningScores[id] = rec
-	s.put("reasoningscore", id, sc.TenantID, 0, rec)
-	return nil
+	return s.withStateTxLocked(ctx, func() error {
+		sc.ScoredAt = now()
+		id := scoreKey(sc.TenantID, sc.RunID)
+		rec := reasoningScoreRec{TenantID: sc.TenantID, Score: sc}
+		storeEntry(s.buf, s.reasoningScores, id, rec)
+		s.put("reasoningscore", id, sc.TenantID, 0, rec)
+		return nil
+	})
 }
 
 // ReasoningScore returns one run's score.
@@ -95,19 +97,21 @@ func (s *Store) RunMemoryIDs(_ context.Context, tenantID, runID string) ([]strin
 }
 
 // DeleteOldReasoningScores removes scores last computed before cutoff.
-func (s *Store) DeleteOldReasoningScores(_ context.Context, cutoff time.Time, limit int) (int64, error) {
+func (s *Store) DeleteOldReasoningScores(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var n int64
-	for id, rec := range s.reasoningScores {
-		if limit > 0 && n >= int64(limit) {
-			break
+	return writeValueLocked(ctx, s, func() (int64, error) {
+		var n int64
+		for id, rec := range s.reasoningScores {
+			if limit > 0 && n >= int64(limit) {
+				break
+			}
+			if rec.Score.ScoredAt.Before(cutoff) {
+				removeEntry(s.buf, s.reasoningScores, id)
+				s.del("reasoningscore", id)
+				n++
+			}
 		}
-		if rec.Score.ScoredAt.Before(cutoff) {
-			delete(s.reasoningScores, id)
-			s.del("reasoningscore", id)
-			n++
-		}
-	}
-	return n, nil
+		return n, nil
+	})
 }

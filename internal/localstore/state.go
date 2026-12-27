@@ -9,12 +9,12 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/kernel"
 	"go-sre-harness/internal/memory"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 // checkpointRec is the local projection of run_checkpoints. Checkpoints are
 // immutable once written; ForkRun reads them and never rewrites the source run.
-type checkpointRec = pg.Checkpoint
+type checkpointRec = contracts.Checkpoint
 
 type compactRec struct {
 	StepID     string            `json:"step_id"`
@@ -33,7 +33,7 @@ type memoryHitRec struct {
 }
 
 func (s *Store) saveCheckpoint(cp checkpointRec) {
-	s.checkpoints[cp.ID] = cp
+	storeEntry(s.buf, s.checkpoints, cp.ID, cp)
 	s.put("checkpoint", cp.ID, cp.RunID, cp.LastCommittedStepSeq, cp)
 }
 
@@ -76,14 +76,14 @@ func (s *Store) createCheckpointLocked(r domain.Run, lease domain.Lease, res dom
 		map[string]any{"checkpoint_id": cp.ID, "step_seq": lease.StepSeq})
 }
 
-func (s *Store) ListCheckpoints(ctx context.Context, tenantID, runID string) ([]pg.Checkpoint, error) {
+func (s *Store) ListCheckpoints(ctx context.Context, tenantID, runID string) ([]contracts.Checkpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.runs[runID]
 	if !ok || (tenantID != "" && r.TenantID != tenantID) {
 		return nil, domain.ErrNotFound
 	}
-	var out []pg.Checkpoint
+	var out []contracts.Checkpoint
 	for _, cp := range s.checkpoints {
 		if cp.RunID == runID {
 			out = append(out, cp)
@@ -93,8 +93,8 @@ func (s *Store) ListCheckpoints(ctx context.Context, tenantID, runID string) ([]
 	return out, nil
 }
 
-func (s *Store) latestCheckpointLocked(tenantID, runID string) (pg.Checkpoint, bool) {
-	var best pg.Checkpoint
+func (s *Store) latestCheckpointLocked(tenantID, runID string) (contracts.Checkpoint, bool) {
+	var best contracts.Checkpoint
 	found := false
 	for _, cp := range s.checkpoints {
 		if cp.RunID != runID {
@@ -114,7 +114,7 @@ func (s *Store) latestCheckpointLocked(tenantID, runID string) (pg.Checkpoint, b
 // ForkRun starts a new run that continues from a committed checkpoint. Flow
 // forks are rejected: copying a compiled graph and its node attempts is not
 // the same as replaying the step history.
-func (s *Store) ForkRun(ctx context.Context, req pg.ForkRunRequest) (domain.Run, bool, error) {
+func (s *Store) ForkRun(ctx context.Context, req contracts.ForkRunRequest) (domain.Run, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var run domain.Run
@@ -130,7 +130,7 @@ func (s *Store) ForkRun(ctx context.Context, req pg.ForkRunRequest) (domain.Run,
 	return s.runs[run.ID], created, nil
 }
 
-func (s *Store) forkRunLocked(ctx context.Context, req pg.ForkRunRequest) (domain.Run, bool, error) {
+func (s *Store) forkRunLocked(ctx context.Context, req contracts.ForkRunRequest) (domain.Run, bool, error) {
 	src, ok := s.runs[req.SourceRunID]
 	if !ok || src.TenantID != req.TenantID {
 		return domain.Run{}, false, domain.ErrNotFound
@@ -138,7 +138,7 @@ func (s *Store) forkRunLocked(ctx context.Context, req pg.ForkRunRequest) (domai
 	if _, ok := s.flows[src.ID]; ok {
 		return domain.Run{}, false, &domain.RejectedError{Reason: "flow_fork_not_supported"}
 	}
-	var cp pg.Checkpoint
+	var cp contracts.Checkpoint
 	if req.CheckpointID == "" {
 		var found bool
 		cp, found = s.latestCheckpointLocked(req.TenantID, src.ID)
@@ -177,14 +177,14 @@ func (s *Store) forkRunLocked(ctx context.Context, req pg.ForkRunRequest) (domai
 	return s.runs[run.ID], true, nil
 }
 
-func (s *Store) StepOutputRevisions(ctx context.Context, tenantID, stepID string) ([]pg.OutputRevision, error) {
+func (s *Store) StepOutputRevisions(ctx context.Context, tenantID, stepID string) ([]contracts.OutputRevision, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.steps[stepID]
 	if !ok || (tenantID != "" && st.TenantID != tenantID) {
 		return nil, domain.ErrNotFound
 	}
-	out := append([]pg.OutputRevision(nil), s.outputRevs[stepID]...)
+	out := append([]contracts.OutputRevision(nil), s.outputRevs[stepID]...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Revision < out[j].Revision })
 	return out, nil
 }

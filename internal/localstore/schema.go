@@ -16,13 +16,13 @@ import (
 // no migration. When one does, bump SchemaVersion and append a function to
 // schemaMigrations: it upgrades from version index+1 to index+2. An upgrade
 // first takes a consistent SQLite snapshot; old binaries reject the new version.
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 // currentSchema is SchemaVersion; a variable so tests can simulate a later build.
 var currentSchema = SchemaVersion
 
 // schemaMigrations[i] upgrades version i+1 to i+2 inside the version transaction.
-var schemaMigrations = []func(context.Context, *sql.Tx, string) error{migrateLocalEvents, migrateMemoryGovernance}
+var schemaMigrations = []func(context.Context, *sql.Tx, string) error{migrateLocalEvents, migrateMemoryGovernance, migrateSearch}
 
 // ErrNewerSchema marks a database written by a newer harness.
 var ErrNewerSchema = errors.New("local database was written by a newer harness")
@@ -176,6 +176,18 @@ func (s *Store) Snapshot(dst string) error {
 
 // Checkpoint folds the write-ahead log into the database file.
 func (s *Store) Checkpoint() error {
-	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	return err
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return CheckpointSQLite(ctx, s.db)
+}
+
+func CheckpointSQLite(ctx context.Context, db *sql.DB) error {
+	var busy, pages, flushed int
+	if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &flushed); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return fmt.Errorf("SQLite checkpoint busy: flushed %d of %d pages", flushed, pages)
+	}
+	return nil
 }

@@ -2,33 +2,38 @@ package localstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Store) CreateSession(ctx context.Context, req domain.CreateSessionRequest) (domain.Session, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if key := req.TenantID + "/" + req.IdempotencyKey; req.IdempotencyKey != "" {
-		if id, ok := s.sessionKey[key]; ok {
-			return s.sessions[id], false, nil
+	return createLocked(ctx, s, func() (domain.Session, bool, error) {
+		if key := req.TenantID + "/" + req.IdempotencyKey; req.IdempotencyKey != "" {
+			if id, ok := s.sessionKey[key]; ok {
+				return s.sessions[id], false, nil
+			}
 		}
-	}
-	sess := domain.Session{ID: newID(), TenantID: req.TenantID, CreatedBy: req.ActorID, Title: strptr(req.Title),
-		ProfileID: req.ProfileID, ProfileVersion: req.ProfileVersion, Status: "ACTIVE",
-		DefaultBranchID: newID(), IncidentID: req.IncidentID, CreatedAt: now()}
-	br := domain.Branch{ID: sess.DefaultBranchID, SessionID: sess.ID, Version: 1}
-	s.saveSession(sess)
-	s.saveBranch(br)
-	if req.IdempotencyKey != "" {
-		s.sessionKey[req.TenantID+"/"+req.IdempotencyKey] = sess.ID
-	}
-	return sess, true, nil
+		sess := domain.Session{ID: newID(), TenantID: req.TenantID, CreatedBy: req.ActorID, Title: strptr(req.Title),
+			ProfileID: req.ProfileID, ProfileVersion: req.ProfileVersion, Status: "ACTIVE",
+			DefaultBranchID: newID(), IncidentID: req.IncidentID, CreatedAt: now()}
+		br := domain.Branch{ID: sess.DefaultBranchID, SessionID: sess.ID, Version: 1}
+		s.saveSession(sess)
+		s.saveBranch(br)
+		if req.IdempotencyKey != "" {
+			key := req.TenantID + "/" + req.IdempotencyKey
+			storeEntry(s.buf, s.sessionKey, key, sess.ID)
+			s.put("sessionkey", key, req.TenantID, 0, sess.ID)
+		}
+		return sess, true, nil
+	})
 }
 
 func (s *Store) GetSession(ctx context.Context, tenantID, sessionID string) (domain.Session, error) {
@@ -41,7 +46,7 @@ func (s *Store) GetSession(ctx context.Context, tenantID, sessionID string) (dom
 	return sess, nil
 }
 
-func (s *Store) ListSessions(ctx context.Context, tenantID string, f pg.SessionFilter) ([]pg.SessionSummary, error) {
+func (s *Store) ListSessions(ctx context.Context, tenantID string, f contracts.SessionFilter) ([]contracts.SessionSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if f.Status == "" {
@@ -50,7 +55,7 @@ func (s *Store) ListSessions(ctx context.Context, tenantID string, f pg.SessionF
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
-	var out []pg.SessionSummary
+	var out []contracts.SessionSummary
 	for _, sess := range s.sessions {
 		if sess.TenantID != tenantID || sess.Status != f.Status || (f.CreatedBy != "" && sess.CreatedBy != f.CreatedBy) {
 			continue
@@ -70,27 +75,35 @@ func (s *Store) ListSessions(ctx context.Context, tenantID string, f pg.SessionF
 func (s *Store) UpdateSession(ctx context.Context, tenantID, id string, title, status *string) (domain.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess, ok := s.sessions[id]
-	if !ok || sess.TenantID != tenantID {
-		return domain.Session{}, domain.ErrNotFound
-	}
-	if title != nil {
-		sess.Title = title
-	}
-	if status != nil {
-		switch *status {
-		case "ACTIVE", "ARCHIVED":
-			sess.Status = *status
-		case "DELETED", "DELETE":
-			delete(s.sessions, id)
-			s.del("session", id)
-			return domain.Session{}, nil
-		default:
+	return writeValueLocked(ctx, s, func() (domain.Session, error) {
+		sess, ok := s.sessions[id]
+		if !ok || sess.TenantID != tenantID {
 			return domain.Session{}, domain.ErrNotFound
 		}
-	}
-	s.saveSession(sess)
-	return sess, nil
+		if title != nil {
+			sess.Title = title
+		}
+		if status != nil {
+			switch *status {
+			case "ACTIVE", "ARCHIVED":
+				sess.Status = *status
+			case "DELETED", "DELETE":
+				removeEntry(s.buf, s.sessions, id)
+				s.del("session", id)
+				for key, sessionID := range s.sessionKey {
+					if sessionID == id {
+						removeEntry(s.buf, s.sessionKey, key)
+						s.del("sessionkey", key)
+					}
+				}
+				return domain.Session{}, nil
+			default:
+				return domain.Session{}, domain.ErrNotFound
+			}
+		}
+		s.saveSession(sess)
+		return sess, nil
+	})
 }
 
 func (s *Store) ResumeSession(ctx context.Context, tenantID, sessionID string) (domain.SessionView, error) {
@@ -119,7 +132,11 @@ func (s *Store) ResumeSession(ctx context.Context, tenantID, sessionID string) (
 		}
 	}
 	sort.Slice(view.Queued, func(i, j int) bool { return view.Queued[i].Seq < view.Queued[j].Seq })
-	view.Messages = sortedMessages(s.messages, sess.DefaultBranchID)
+	messages, err := s.messagesLocked(ctx, sess.DefaultBranchID, 0)
+	if err != nil {
+		return domain.SessionView{}, err
+	}
+	view.Messages = messages
 	return view, nil
 }
 
@@ -273,11 +290,15 @@ func (s *Store) finalizeTurnLocked(r domain.Run) {
 	s.saveTurn(turn)
 	s.appendEvent(r.TenantID, r.ID, "", "", "turn.finalized", "system", "", map[string]any{"turn_id": turn.ID,
 		"status": final, "message_seq": br.LastMessageSeq})
-	// Activate the next queued turn on this branch.
-	for _, next := range s.turns {
-		if next.BranchID == turn.BranchID && next.Status == domain.TurnQueued && next.Seq > turn.Seq {
-			_ = s.activateTurnLocked(s.sessions[turn.SessionID], turn.BranchID, next.ID, deref(next.RunID))
-			break
+	var next domain.Turn
+	for _, candidate := range s.turns {
+		if candidate.BranchID == turn.BranchID && candidate.Status == domain.TurnQueued && candidate.Seq > turn.Seq && (next.ID == "" || candidate.Seq < next.Seq) {
+			next = candidate
+		}
+	}
+	if next.ID != "" {
+		if err := s.activateTurnLocked(s.sessions[turn.SessionID], turn.BranchID, next.ID, deref(next.RunID)); err != nil {
+			s.buf.err = errors.Join(s.buf.err, err)
 		}
 	}
 }
@@ -285,6 +306,9 @@ func (s *Store) finalizeTurnLocked(r domain.Run) {
 func (s *Store) ListTurns(ctx context.Context, tenantID, sessionID, branchID string) ([]domain.Turn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if sess, ok := s.sessions[sessionID]; !ok || sess.TenantID != tenantID {
+		return nil, domain.ErrNotFound
+	}
 	var out []domain.Turn
 	for _, t := range s.turns {
 		if t.SessionID == sessionID && (branchID == "" || t.BranchID == branchID) {
@@ -299,7 +323,7 @@ func (s *Store) GetTurn(ctx context.Context, tenantID, turnID string) (domain.Tu
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t, ok := s.turns[turnID]
-	if !ok {
+	if !ok || s.sessions[t.SessionID].TenantID != tenantID {
 		return domain.Turn{}, domain.ErrNotFound
 	}
 	return t, nil
@@ -308,47 +332,80 @@ func (s *Store) GetTurn(ctx context.Context, tenantID, turnID string) (domain.Tu
 func (s *Store) ForkBranch(ctx context.Context, req domain.ForkBranchRequest) (domain.Branch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess, ok := s.sessions[req.SessionID]
-	if !ok || sess.TenantID != req.TenantID {
-		return domain.Branch{}, domain.ErrNotFound
-	}
-	parent, ok := s.branches[req.ParentBranchID]
-	if !ok || parent.SessionID != req.SessionID {
-		return domain.Branch{}, domain.ErrNotFound
-	}
-	cursor := parent.LastMessageSeq
-	if req.MessageCursor != nil {
-		cursor = *req.MessageCursor
-	}
-	br := domain.Branch{ID: newID(), SessionID: req.SessionID, ParentBranchID: &parent.ID,
-		ParentMessageCursor: &cursor, Version: 1}
-	s.saveBranch(br)
-	for _, m := range sortedMessages(s.messages, parent.ID) {
-		if m.Seq > cursor {
-			break
+	return writeValueLocked(ctx, s, func() (domain.Branch, error) {
+		sess, ok := s.sessions[req.SessionID]
+		if !ok || sess.TenantID != req.TenantID {
+			return domain.Branch{}, domain.ErrNotFound
 		}
-		cp := m
-		cp.ID = newID()
-		cp.BranchID = br.ID
-		s.saveMessage(cp)
-		br.LastMessageSeq = cp.Seq
-	}
-	br.LastTurnSeq = parent.LastTurnSeq
-	s.saveBranch(br)
-	return br, nil
+		parent, ok := s.branches[req.ParentBranchID]
+		if !ok || parent.SessionID != req.SessionID {
+			return domain.Branch{}, domain.ErrNotFound
+		}
+		cursor := parent.LastMessageSeq
+		if req.MessageCursor != nil {
+			cursor = *req.MessageCursor
+		}
+		br := domain.Branch{ID: newID(), SessionID: req.SessionID, ParentBranchID: &parent.ID,
+			ParentMessageCursor: &cursor, Version: 1}
+		s.saveBranch(br)
+		messages, err := s.messagesLocked(ctx, parent.ID, cursor)
+		if err != nil {
+			return domain.Branch{}, err
+		}
+		for _, m := range messages {
+			if m.Seq > cursor {
+				break
+			}
+			cp := m
+			cp.ID = newID()
+			cp.BranchID = br.ID
+			s.saveMessage(cp)
+			br.LastMessageSeq = cp.Seq
+		}
+		br.LastTurnSeq = parent.LastTurnSeq
+		s.saveBranch(br)
+		return br, nil
+	})
 }
 
 func (s *Store) BranchMessages(ctx context.Context, tenantID, branchID string, upTo int64) ([]domain.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []domain.Message
-	for _, m := range sortedMessages(s.messages, branchID) {
-		if upTo > 0 && m.Seq > upTo {
-			break
-		}
-		out = append(out, m)
+	branch, ok := s.branches[branchID]
+	if !ok || s.sessions[branch.SessionID].TenantID != tenantID {
+		return nil, domain.ErrNotFound
 	}
-	return out, nil
+	return s.messagesLocked(ctx, branchID, upTo)
+}
+
+func (s *Store) messagesLocked(ctx context.Context, id string, upTo int64) ([]domain.Message, error) {
+	query := "SELECT data FROM objects WHERE parent=? AND kind='message'"
+	args := []any{id}
+	if upTo > 0 {
+		query += " AND seq<=?"
+		args = append(args, upTo)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY seq,id", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []domain.Message
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		var m domain.Message
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, err
+		}
+		if m.BranchID != id {
+			return nil, errors.New("inconsistent message branch")
+		}
+		result = append(result, m)
+	}
+	return result, rows.Err()
 }
 
 var _ = errors.Is

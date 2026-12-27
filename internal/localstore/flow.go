@@ -65,7 +65,7 @@ func (s *Store) applyFlowLocked(parent *domain.Run, lease domain.Lease, fc *doma
 				InputHash: child.GoalHash, Status: domain.StepPending}}
 		}
 		s.saveRun(cr)
-		s.runByKey[parent.TenantID+"/"+idem] = cr.ID
+		storeEntry(s.buf, s.runByKey, parent.TenantID+"/"+idem, cr.ID)
 		s.appendEvent(cr.TenantID, cr.ID, "", "", "run.created", "system", "", map[string]any{
 			"parent_run_id": parent.ID, "flow_node_id": child.NodeID, "flow_depth": cr.FlowDepth})
 		for _, p := range steps {

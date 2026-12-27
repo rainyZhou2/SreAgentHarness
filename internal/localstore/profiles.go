@@ -7,25 +7,27 @@ import (
 	"sort"
 
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Store) RegisterProfile(ctx context.Context, tenantID, profileID string, version int64, spec json.RawMessage) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := profileKey(tenantID, profileID, version)
-	if _, exists := s.profiles[key]; exists {
-		return false, nil
-	}
-	var parsed struct {
-		Strategy string `json:"strategy"`
-	}
-	_ = json.Unmarshal(spec, &parsed)
-	p := profileRec{TenantID: tenantID, ID: profileID, Version: version, Status: "ACTIVE",
-		Strategy: parsed.Strategy, Spec: append(json.RawMessage(nil), spec...), CreatedAt: now()}
-	s.profiles[key] = p
-	s.put("profile", key, tenantID, version, p)
-	return true, nil
+	return writeValueLocked(ctx, s, func() (bool, error) {
+		key := profileKey(tenantID, profileID, version)
+		if _, exists := s.profiles[key]; exists {
+			return false, nil
+		}
+		var parsed struct {
+			Strategy string `json:"strategy"`
+		}
+		_ = json.Unmarshal(spec, &parsed)
+		p := profileRec{TenantID: tenantID, ID: profileID, Version: version, Status: "ACTIVE",
+			Strategy: parsed.Strategy, Spec: append(json.RawMessage(nil), spec...), CreatedAt: now()}
+		storeEntry(s.buf, s.profiles, key, p)
+		s.put("profile", key, tenantID, version, p)
+		return true, nil
+	})
 }
 
 func (s *Store) ProfileSpec(ctx context.Context, tenantID, profileID string, version int64) (json.RawMessage, error) {
@@ -55,58 +57,64 @@ func (s *Store) ListProfiles(ctx context.Context, tenantID string) ([]domain.Pro
 func (s *Store) CreateProfileVersion(ctx context.Context, tenantID, profileID string, spec json.RawMessage, status string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var version int64
-	for key, p := range s.profiles {
-		if p.TenantID == tenantID && p.ID == profileID && p.Version > version {
-			version = p.Version
-			_ = key
+	return writeValueLocked(ctx, s, func() (int64, error) {
+		var version int64
+		for key, p := range s.profiles {
+			if p.TenantID == tenantID && p.ID == profileID && p.Version > version {
+				version = p.Version
+				_ = key
+			}
 		}
-	}
-	version++
-	var parsed struct {
-		Strategy string `json:"strategy"`
-	}
-	_ = json.Unmarshal(spec, &parsed)
-	p := profileRec{TenantID: tenantID, ID: profileID, Version: version, Status: status,
-		Strategy: parsed.Strategy, Spec: append(json.RawMessage(nil), spec...), CreatedAt: now()}
-	key := profileKey(tenantID, profileID, version)
-	s.profiles[key] = p
-	s.put("profile", key, tenantID, version, p)
-	return version, nil
+		version++
+		var parsed struct {
+			Strategy string `json:"strategy"`
+		}
+		_ = json.Unmarshal(spec, &parsed)
+		p := profileRec{TenantID: tenantID, ID: profileID, Version: version, Status: status,
+			Strategy: parsed.Strategy, Spec: append(json.RawMessage(nil), spec...), CreatedAt: now()}
+		key := profileKey(tenantID, profileID, version)
+		storeEntry(s.buf, s.profiles, key, p)
+		s.put("profile", key, tenantID, version, p)
+		return version, nil
+	})
 }
 
 func (s *Store) SetProfileStatus(ctx context.Context, tenantID, profileID string, version int64, status string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := profileKey(tenantID, profileID, version)
-	p, ok := s.profiles[key]
-	if !ok {
-		return domain.ErrNotFound
-	}
-	p.Status = status
-	s.profiles[key] = p
-	s.put("profile", key, tenantID, version, p)
-	return nil
+	return s.withStateTxLocked(ctx, func() error {
+		key := profileKey(tenantID, profileID, version)
+		p, ok := s.profiles[key]
+		if !ok {
+			return domain.ErrNotFound
+		}
+		p.Status = status
+		storeEntry(s.buf, s.profiles, key, p)
+		s.put("profile", key, tenantID, version, p)
+		return nil
+	})
 }
 
 func (s *Store) SetActiveVersion(ctx context.Context, tenantID, profileID string, version int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found := false
-	for key, p := range s.profiles {
-		if p.TenantID == tenantID && p.ID == profileID {
-			p.Default = p.Version == version
-			if p.Default {
-				found = true
+	return s.withStateTxLocked(ctx, func() error {
+		found := false
+		for key, p := range s.profiles {
+			if p.TenantID == tenantID && p.ID == profileID {
+				p.Default = p.Version == version
+				if p.Default {
+					found = true
+				}
+				storeEntry(s.buf, s.profiles, key, p)
+				s.put("profile", key, tenantID, p.Version, p)
 			}
-			s.profiles[key] = p
-			s.put("profile", key, tenantID, p.Version, p)
 		}
-	}
-	if !found {
-		return fmt.Errorf("%w: profile version", domain.ErrNotFound)
-	}
-	return nil
+		if !found {
+			return fmt.Errorf("%w: profile version", domain.ErrNotFound)
+		}
+		return nil
+	})
 }
 
 func (s *Store) ActiveVersion(ctx context.Context, tenantID, profileID string) (int64, error) {
@@ -124,15 +132,15 @@ func (s *Store) ActiveVersion(ctx context.Context, tenantID, profileID string) (
 	return best, nil
 }
 
-func (s *Store) ListProfileVersions(ctx context.Context, tenantID, profileID string) ([]pg.ProfileVersion, error) {
+func (s *Store) ListProfileVersions(ctx context.Context, tenantID, profileID string) ([]contracts.ProfileVersion, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []pg.ProfileVersion
+	var out []contracts.ProfileVersion
 	for _, p := range s.profiles {
 		if p.TenantID != tenantID || p.ID != profileID {
 			continue
 		}
-		out = append(out, pg.ProfileVersion{ProfileID: p.ID, Version: p.Version, Status: p.Status,
+		out = append(out, contracts.ProfileVersion{ProfileID: p.ID, Version: p.Version, Status: p.Status,
 			SpecHash: hashBytes(p.Spec), Spec: p.Spec, CreatedAt: p.CreatedAt})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Version < out[j].Version })

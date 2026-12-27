@@ -11,7 +11,7 @@ import (
 
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/memory"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 // memoryRec keeps the tenant with the record; memory.Memory carries it in
@@ -54,7 +54,7 @@ func (s *Store) saveMemory(rec memoryRec) {
 	if rec.Conflicts == nil {
 		rec.Conflicts = current.Conflicts
 	}
-	s.memories[rec.Mem.ID] = rec
+	storeEntry(s.buf, s.memories, rec.Mem.ID, rec)
 	s.put("memory", rec.Mem.ID, rec.Mem.TenantID, 0, rec)
 }
 
@@ -66,7 +66,7 @@ func newMemoryEmbeddingKey(m memory.NewMemory) string {
 }
 
 func (s *Store) saveIncident(v incidentRec) {
-	s.incidents[v.ID] = v
+	storeEntry(s.buf, s.incidents, v.ID, v)
 	s.put("incident", v.ID, v.TenantID, 0, v)
 }
 
@@ -80,51 +80,53 @@ func allowedMemoryTransition(from, to string) bool {
 func (s *Store) CreateMemory(ctx context.Context, m memory.NewMemory) (memory.Memory, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, rec := range s.memories {
-		cur := rec.Mem
-		if cur.TenantID == m.TenantID && cur.Scope == m.Scope && cur.ScopeID == m.ScopeID &&
-			cur.ContentHash == m.ContentHash && cur.Status != memory.Revoked && cur.Status != memory.Superseded {
-			return s.reinforceLocked(rec, m.SourceRefs), false, nil
+	return createLocked(ctx, s, func() (memory.Memory, bool, error) {
+		for _, rec := range s.memories {
+			cur := rec.Mem
+			if cur.TenantID == m.TenantID && cur.Scope == m.Scope && cur.ScopeID == m.ScopeID &&
+				cur.ContentHash == m.ContentHash && cur.Status != memory.Revoked && cur.Status != memory.Superseded {
+				return s.reinforceLocked(rec, m.SourceRefs), false, nil
+			}
 		}
-	}
-	// A near-identical memory with the same subject is reinforced instead
-	// of duplicated (newest first, at least as validated as the new one).
-	var near *memoryRec
-	for _, rec := range s.memories {
-		cur := rec.Mem
-		if cur.TenantID != m.TenantID || cur.Scope != m.Scope || cur.ScopeID != m.ScopeID || cur.Subject != m.Subject ||
-			memory.StatusRank(cur.Status) < 0 || memory.StatusRank(cur.Status) < memory.StatusRank(m.Status) {
-			continue
+		// A near-identical memory with the same subject is reinforced instead
+		// of duplicated (newest first, at least as validated as the new one).
+		var near *memoryRec
+		for _, rec := range s.memories {
+			cur := rec.Mem
+			if cur.TenantID != m.TenantID || cur.Scope != m.Scope || cur.ScopeID != m.ScopeID || cur.Subject != m.Subject ||
+				memory.StatusRank(cur.Status) < 0 || memory.StatusRank(cur.Status) < memory.StatusRank(m.Status) {
+				continue
+			}
+			if memory.NearDuplicate(m, cur, rec.Embeddings[newMemoryEmbeddingKey(m)]) && (near == nil || cur.UpdatedAt.After(near.Mem.UpdatedAt)) {
+				r := rec
+				near = &r
+			}
 		}
-		if memory.NearDuplicate(m, cur, rec.Embeddings[newMemoryEmbeddingKey(m)]) && (near == nil || cur.UpdatedAt.After(near.Mem.UpdatedAt)) {
-			r := rec
-			near = &r
+		if near != nil {
+			return s.reinforceLocked(*near, m.SourceRefs), false, nil
 		}
-	}
-	if near != nil {
-		return s.reinforceLocked(*near, m.SourceRefs), false, nil
-	}
-	now := now()
-	mem := memory.Memory{ID: newID(), TenantID: m.TenantID, Scope: m.Scope, ScopeID: m.ScopeID, Type: m.Type,
-		Status: m.Status, Version: 1, Subject: m.Subject, Title: m.Title, Content: m.Content,
-		ContentRef: m.ContentRef, ContentHash: m.ContentHash, SourceRefs: m.SourceRefs, EvidenceRefs: m.EvidenceRefs,
-		Trust: m.Trust, Sensitivity: m.Sensitivity, Confidence: m.Confidence, VerifiedBy: m.VerifiedBy,
-		Environment: m.Environment, ExpiresAt: m.ExpiresAt, CreatedBy: m.CreatedBy, CreatedAt: now, UpdatedAt: now,
-		Embedding: m.Embedding, EmbeddingModel: m.EmbeddingModel, EmbeddingDescriptor: m.EmbeddingDescriptor,
-		EmbeddingVersion: m.EmbeddingDescriptor.Version, Applicability: m.Applicability}
-	memory.ApplyOwnerPreferencePublication(&mem, now)
-	rec := memoryRec{Mem: mem, ACL: initialMemoryACL(m, mem.ID)}
-	if key := newMemoryEmbeddingKey(m); len(m.Embedding) > 0 && key != "" {
-		rec.Embeddings = map[string][]float32{key: m.Embedding}
-		if m.EmbeddingDescriptor.Valid() {
-			rec.EmbeddingDescriptors = map[string]memory.EmbeddingDescriptor{key: m.EmbeddingDescriptor}
+		now := now()
+		mem := memory.Memory{ID: newID(), TenantID: m.TenantID, Scope: m.Scope, ScopeID: m.ScopeID, Type: m.Type,
+			Status: m.Status, Version: 1, Subject: m.Subject, Title: m.Title, Content: m.Content,
+			ContentRef: m.ContentRef, ContentHash: m.ContentHash, SourceRefs: m.SourceRefs, EvidenceRefs: m.EvidenceRefs,
+			Trust: m.Trust, Sensitivity: m.Sensitivity, Confidence: m.Confidence, VerifiedBy: m.VerifiedBy,
+			Environment: m.Environment, ExpiresAt: m.ExpiresAt, CreatedBy: m.CreatedBy, CreatedAt: now, UpdatedAt: now,
+			Embedding: m.Embedding, EmbeddingModel: m.EmbeddingModel, EmbeddingDescriptor: m.EmbeddingDescriptor,
+			EmbeddingVersion: m.EmbeddingDescriptor.Version, Applicability: m.Applicability}
+		memory.ApplyOwnerPreferencePublication(&mem, now)
+		rec := memoryRec{Mem: mem, ACL: initialMemoryACL(m, mem.ID)}
+		if key := newMemoryEmbeddingKey(m); len(m.Embedding) > 0 && key != "" {
+			rec.Embeddings = map[string][]float32{key: m.Embedding}
+			if m.EmbeddingDescriptor.Valid() {
+				rec.EmbeddingDescriptors = map[string]memory.EmbeddingDescriptor{key: m.EmbeddingDescriptor}
+			}
 		}
-	}
-	s.saveMemory(rec)
-	shards := stringShards(m)
-	s.shards[mem.ID] = shards
-	s.put("shard", mem.ID, mem.TenantID, 0, shards)
-	return mem, true, nil
+		s.saveMemory(rec)
+		shards := stringShards(m)
+		storeEntry(s.buf, s.shards, mem.ID, shards)
+		s.put("shard", mem.ID, mem.TenantID, 0, shards)
+		return mem, true, nil
+	})
 }
 
 func (s *Store) reinforceLocked(rec memoryRec, sources []string) memory.Memory {
@@ -161,45 +163,47 @@ func (s *Store) LiveMemoryBySubject(_ context.Context, tenantID, scope, scopeID,
 }
 
 // UpdateMemory writes a new version of a live memory's content.
-func (s *Store) UpdateMemory(_ context.Context, r memory.Revision) (memory.Memory, error) {
+func (s *Store) UpdateMemory(ctx context.Context, r memory.Revision) (memory.Memory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.memories[r.ID]
-	if !ok || rec.Mem.TenantID != r.TenantID {
-		return memory.Memory{}, domain.ErrNotFound
-	}
-	cur := rec.Mem
-	if r.ExpectedVersion > 0 && cur.Version != r.ExpectedVersion {
-		return memory.Memory{}, domain.ErrVersionConflict
-	}
-	if memory.StatusRank(cur.Status) < 0 && cur.Status != "STALE" {
-		return memory.Memory{}, &domain.RejectedError{Reason: "memory_not_live_" + strings.ToLower(cur.Status)}
-	}
-	p := r.Prepared
-	if p.ContentHash == cur.ContentHash && p.Title == cur.Title {
+	return writeValueLocked(ctx, s, func() (memory.Memory, error) {
+		rec, ok := s.memories[r.ID]
+		if !ok || rec.Mem.TenantID != r.TenantID {
+			return memory.Memory{}, domain.ErrNotFound
+		}
+		cur := rec.Mem
+		if r.ExpectedVersion > 0 && cur.Version != r.ExpectedVersion {
+			return memory.Memory{}, domain.ErrVersionConflict
+		}
+		if memory.StatusRank(cur.Status) < 0 && cur.Status != "STALE" {
+			return memory.Memory{}, &domain.RejectedError{Reason: "memory_not_live_" + strings.ToLower(cur.Status)}
+		}
+		p := r.Prepared
+		if p.ContentHash == cur.ContentHash && p.Title == cur.Title {
+			return cur, nil
+		}
+		for id, o := range s.memories {
+			if id != cur.ID && o.Mem.TenantID == cur.TenantID && o.Mem.Scope == cur.Scope && o.Mem.ScopeID == cur.ScopeID &&
+				o.Mem.ContentHash == p.ContentHash && o.Mem.Status != memory.Revoked && o.Mem.Status != memory.Superseded {
+				return memory.Memory{}, &domain.RejectedError{Reason: "duplicate_content_of_" + id}
+			}
+		}
+		cur.Title, cur.Content, cur.ContentRef, cur.ContentHash = p.Title, p.Content, p.ContentRef, p.ContentHash
+		updatedAt := now()
+		cur.SourceRefs, cur.EvidenceRefs, cur.Version, cur.UpdatedAt = p.SourceRefs, p.EvidenceRefs, cur.Version+1, updatedAt
+		memory.ApplyRevisionPublication(&cur, p, updatedAt)
+		emb := map[string][]float32{}
+		descriptors := map[string]memory.EmbeddingDescriptor{}
+		cur.EmbeddingDescriptor, cur.EmbeddingVersion = p.EmbeddingDescriptor, p.EmbeddingDescriptor.Version
+		if key := newMemoryEmbeddingKey(p); len(p.Embedding) > 0 && key != "" {
+			emb[key] = p.Embedding
+			if p.EmbeddingDescriptor.Valid() {
+				descriptors[key] = p.EmbeddingDescriptor
+			}
+		}
+		s.saveMemory(memoryRec{Mem: cur, Embeddings: emb, EmbeddingDescriptors: descriptors})
 		return cur, nil
-	}
-	for id, o := range s.memories {
-		if id != cur.ID && o.Mem.TenantID == cur.TenantID && o.Mem.Scope == cur.Scope && o.Mem.ScopeID == cur.ScopeID &&
-			o.Mem.ContentHash == p.ContentHash && o.Mem.Status != memory.Revoked && o.Mem.Status != memory.Superseded {
-			return memory.Memory{}, &domain.RejectedError{Reason: "duplicate_content_of_" + id}
-		}
-	}
-	cur.Title, cur.Content, cur.ContentRef, cur.ContentHash = p.Title, p.Content, p.ContentRef, p.ContentHash
-	updatedAt := now()
-	cur.SourceRefs, cur.EvidenceRefs, cur.Version, cur.UpdatedAt = p.SourceRefs, p.EvidenceRefs, cur.Version+1, updatedAt
-	memory.ApplyRevisionPublication(&cur, p, updatedAt)
-	emb := map[string][]float32{}
-	descriptors := map[string]memory.EmbeddingDescriptor{}
-	cur.EmbeddingDescriptor, cur.EmbeddingVersion = p.EmbeddingDescriptor, p.EmbeddingDescriptor.Version
-	if key := newMemoryEmbeddingKey(p); len(p.Embedding) > 0 && key != "" {
-		emb[key] = p.Embedding
-		if p.EmbeddingDescriptor.Valid() {
-			descriptors[key] = p.EmbeddingDescriptor
-		}
-	}
-	s.saveMemory(memoryRec{Mem: cur, Embeddings: emb, EmbeddingDescriptors: descriptors})
-	return cur, nil
+	})
 }
 
 func (s *Store) RunInitiator(_ context.Context, tenantID, runID string) (string, error) {
@@ -260,22 +264,24 @@ func stringShards(m memory.NewMemory) []domain.MemoryShard {
 func (s *Store) TransitionMemory(ctx context.Context, tenantID, id, from, to, actor, reason string) (memory.Memory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.memories[id]
-	if !ok || rec.Mem.TenantID != tenantID {
-		return memory.Memory{}, domain.ErrNotFound
-	}
-	cur := rec.Mem
-	if from != "" && cur.Status != from {
-		return memory.Memory{}, domain.ErrVersionConflict
-	}
-	if !allowedMemoryTransition(cur.Status, to) {
-		return memory.Memory{}, &domain.RejectedError{Reason: fmt.Sprintf("invalid_transition_%s_to_%s", cur.Status, to)}
-	}
-	cur.Status, cur.UpdatedAt = to, now()
-	s.saveMemory(memoryRec{Mem: cur})
-	s.put("memory_audit", newID(), tenantID, 0, map[string]any{"action": "memory.transition", "memory_id": id,
-		"from": from, "to": to, "actor": actor, "reason": reason})
-	return cur, nil
+	return writeValueLocked(ctx, s, func() (memory.Memory, error) {
+		rec, ok := s.memories[id]
+		if !ok || rec.Mem.TenantID != tenantID {
+			return memory.Memory{}, domain.ErrNotFound
+		}
+		cur := rec.Mem
+		if from != "" && cur.Status != from {
+			return memory.Memory{}, domain.ErrVersionConflict
+		}
+		if !allowedMemoryTransition(cur.Status, to) {
+			return memory.Memory{}, &domain.RejectedError{Reason: fmt.Sprintf("invalid_transition_%s_to_%s", cur.Status, to)}
+		}
+		cur.Status, cur.UpdatedAt = to, now()
+		s.saveMemory(memoryRec{Mem: cur})
+		s.put("memory_audit", newID(), tenantID, 0, map[string]any{"action": "memory.transition", "memory_id": id,
+			"from": from, "to": to, "actor": actor, "reason": reason})
+		return cur, nil
+	})
 }
 
 func (s *Store) GetMemory(ctx context.Context, tenantID, id string) (memory.Memory, error) {
@@ -288,7 +294,7 @@ func (s *Store) GetMemory(ctx context.Context, tenantID, id string) (memory.Memo
 	return rec.Mem, nil
 }
 
-func (s *Store) ListMemories(ctx context.Context, tenantID string, f pg.MemoryFilter) ([]memory.Memory, error) {
+func (s *Store) ListMemories(ctx context.Context, tenantID string, f contracts.MemoryFilter) ([]memory.Memory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if f.Limit <= 0 || f.Limit > 500 {
@@ -346,6 +352,10 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 	text := strings.ToLower(strings.TrimSpace(q.Text))
 	// Tokenize splits CJK text into bigrams, so Chinese queries match by part.
 	terms := uniqueTerms(memory.Tokenize(text), 32)
+	matches, err := s.searchMemory(ctx, q.TenantID, terms)
+	if err != nil {
+		return nil, err
+	}
 	embeddingKey := q.EmbeddingDescriptor.Key()
 	if embeddingKey == "" {
 		embeddingKey = q.EmbeddingModel
@@ -383,7 +393,7 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 			}
 		}
 		rank := 0.0
-		if text != "" {
+		if text != "" && (matches == nil || matches[m.ID]) {
 			hay := strings.ToLower(m.Title + "\n" + m.Content + "\n" + m.Subject)
 			for _, term := range terms {
 				if strings.Contains(hay, term) {
@@ -416,14 +426,16 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 func (s *Store) PutServiceDependency(ctx context.Context, tenantID, service, dependsOn, relation string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := tenantID + "/" + service
-	if s.serviceDeps[key] == nil {
-		s.serviceDeps[key] = map[string]string{}
-	}
-	s.serviceDeps[key][dependsOn] = relation
-	s.put("servicedep", key+"/"+dependsOn, tenantID, 0,
-		map[string]string{"tenant_id": tenantID, "service": service, "depends_on": dependsOn, "relation": relation})
-	return nil
+	return s.withStateTxLocked(ctx, func() error {
+		key := tenantID + "/" + service
+		if s.serviceDeps[key] == nil {
+			storeEntry(s.buf, s.serviceDeps, key, map[string]string{})
+		}
+		storeEntry(s.buf, s.serviceDeps[key], dependsOn, relation)
+		s.put("servicedep", key+"/"+dependsOn, tenantID, 0,
+			map[string]string{"tenant_id": tenantID, "service": service, "depends_on": dependsOn, "relation": relation})
+		return nil
+	})
 }
 
 func (s *Store) ServiceDependencies(ctx context.Context, tenantID, service string) ([]string, error) {
@@ -519,42 +531,44 @@ func (s *Store) RunIncident(ctx context.Context, tenantID, runID string) (string
 func (s *Store) PutFeedback(ctx context.Context, tenantID, runID string, f memory.Feedback) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := s.feedback[runID]
-	replaced := false
-	for i := range list {
-		if list[i].ActorID == f.ActorID {
-			list[i], replaced = f, true
-			break
-		}
-	}
-	if !replaced {
-		list = append(list, f)
-	}
-	s.feedback[runID] = list
-	s.put("feedback", runID+"/"+f.ActorID, tenantID, 0, f)
-	// Re-run consolidation so experience quality and reasoning scores pick
-	// up the verdict, as the server does.
-	s.requeueConsolidationLocked(tenantID, runID)
-	if f.RootCauseCorrect != nil {
-		moves := [][2]string{}
-		if !*f.RootCauseCorrect {
-			moves = [][2]string{{memory.StatusCandidate, memory.Revoked}, {memory.Verified, memory.Stale}, {memory.Approved, memory.Stale}}
-		}
-		for _, rec := range s.memories {
-			m := rec.Mem
-			if m.TenantID != tenantID || !containsString(m.SourceRefs, "run:"+runID) {
-				continue
+	return s.withStateTxLocked(ctx, func() error {
+		list := slices.Clone(s.feedback[runID])
+		replaced := false
+		for i := range list {
+			if list[i].ActorID == f.ActorID {
+				list[i], replaced = f, true
+				break
 			}
-			for _, mv := range moves {
-				if m.Status == mv[0] {
-					m.Status, m.UpdatedAt = mv[1], now()
-					s.saveMemory(memoryRec{Mem: m})
-					break
+		}
+		if !replaced {
+			list = append(list, f)
+		}
+		storeEntry(s.buf, s.feedback, runID, list)
+		s.put("feedback", runID+"/"+f.ActorID, tenantID, 0, f)
+		// Re-run consolidation so experience quality and reasoning scores pick
+		// up the verdict, as the server does.
+		s.requeueConsolidationLocked(tenantID, runID)
+		if f.RootCauseCorrect != nil {
+			moves := [][2]string{}
+			if !*f.RootCauseCorrect {
+				moves = [][2]string{{memory.StatusCandidate, memory.Revoked}, {memory.Verified, memory.Stale}, {memory.Approved, memory.Stale}}
+			}
+			for _, rec := range s.memories {
+				m := rec.Mem
+				if m.TenantID != tenantID || !containsString(m.SourceRefs, "run:"+runID) {
+					continue
+				}
+				for _, mv := range moves {
+					if m.Status == mv[0] {
+						m.Status, m.UpdatedAt = mv[1], now()
+						s.saveMemory(memoryRec{Mem: m})
+						break
+					}
 				}
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *Store) ListFeedback(ctx context.Context, tenantID, runID string) ([]memory.Feedback, error) {
@@ -568,24 +582,26 @@ func (s *Store) ListFeedback(ctx context.Context, tenantID, runID string) ([]mem
 func (s *Store) InsertExperience(ctx context.Context, e memory.Experience) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := e.TenantID + "/" + e.RunID
-	if len(s.experiences[key]) > 0 {
-		return false, nil
-	}
-	v := pg.ExperienceView{ID: newID(), RunID: e.RunID, Outcome: e.Outcome, LessonsRef: e.LessonsRef,
-		QualityState: e.QualityState, CreatedAt: now()}
-	s.experiences[key] = append(s.experiences[key], v)
-	s.put("experience", key, e.TenantID, 0, struct {
-		TenantID string            `json:"tenant_id"`
-		View     pg.ExperienceView `json:"view"`
-	}{e.TenantID, v})
-	return true, nil
+	return writeValueLocked(ctx, s, func() (bool, error) {
+		key := e.TenantID + "/" + e.RunID
+		if len(s.experiences[key]) > 0 {
+			return false, nil
+		}
+		v := contracts.ExperienceView{ID: newID(), RunID: e.RunID, Outcome: e.Outcome, LessonsRef: e.LessonsRef,
+			QualityState: e.QualityState, CreatedAt: now()}
+		storeEntry(s.buf, s.experiences, key, append(s.experiences[key], v))
+		s.put("experience", key, e.TenantID, 0, struct {
+			TenantID string                   `json:"tenant_id"`
+			View     contracts.ExperienceView `json:"view"`
+		}{e.TenantID, v})
+		return true, nil
+	})
 }
 
-func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]pg.ExperienceView, error) {
+func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]contracts.ExperienceView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []pg.ExperienceView
+	var out []contracts.ExperienceView
 	for key, list := range s.experiences {
 		if !strings.HasPrefix(key, tenantID+"/") {
 			continue
@@ -605,41 +621,45 @@ func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]
 func (s *Store) CreateIncident(ctx context.Context, tenantID, serviceID, environment string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v := incidentRec{ID: newID(), TenantID: tenantID, ServiceID: serviceID, Environment: environment,
-		Status: "OPEN", CreatedAt: now()}
-	s.saveIncident(v)
-	return v.ID, nil
+	return writeValueLocked(ctx, s, func() (string, error) {
+		v := incidentRec{ID: newID(), TenantID: tenantID, ServiceID: serviceID, Environment: environment,
+			Status: "OPEN", CreatedAt: now()}
+		s.saveIncident(v)
+		return v.ID, nil
+	})
 }
 
-func (s *Store) AppendIncidentEvent(ctx context.Context, tenantID, incidentID string, e pg.IncidentEvent, expected *int64) (int64, error) {
+func (s *Store) AppendIncidentEvent(ctx context.Context, tenantID, incidentID string, e contracts.IncidentEvent, expected *int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	inc, ok := s.incidents[incidentID]
-	if !ok || inc.TenantID != tenantID {
-		return 0, domain.ErrNotFound
-	}
-	if expected != nil && *expected != inc.MemoryVersion {
-		return 0, domain.ErrVersionConflict
-	}
-	inc.MemoryVersion++
-	if e.Trust == "" {
-		e.Trust = "T2"
-	}
-	e.Version, e.CreatedAt = inc.MemoryVersion, now()
-	s.saveIncident(inc)
-	s.incidentEvents[incidentID] = append(s.incidentEvents[incidentID], e)
-	s.put("incidentevent", fmt.Sprintf("%s/%d", incidentID, e.Version), incidentID, e.Version, e)
-	return e.Version, nil
+	return writeValueLocked(ctx, s, func() (int64, error) {
+		inc, ok := s.incidents[incidentID]
+		if !ok || inc.TenantID != tenantID {
+			return 0, domain.ErrNotFound
+		}
+		if expected != nil && *expected != inc.MemoryVersion {
+			return 0, domain.ErrVersionConflict
+		}
+		inc.MemoryVersion++
+		if e.Trust == "" {
+			e.Trust = "T2"
+		}
+		e.Version, e.CreatedAt = inc.MemoryVersion, now()
+		s.saveIncident(inc)
+		storeEntry(s.buf, s.incidentEvents, incidentID, append(s.incidentEvents[incidentID], e))
+		s.put("incidentevent", fmt.Sprintf("%s/%d", incidentID, e.Version), incidentID, e.Version, e)
+		return e.Version, nil
+	})
 }
 
-func (s *Store) ListIncidentEvents(ctx context.Context, tenantID, incidentID string, upTo int64) ([]pg.IncidentEvent, error) {
+func (s *Store) ListIncidentEvents(ctx context.Context, tenantID, incidentID string, upTo int64) ([]contracts.IncidentEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	inc, ok := s.incidents[incidentID]
 	if !ok || inc.TenantID != tenantID {
 		return nil, domain.ErrNotFound
 	}
-	var out []pg.IncidentEvent
+	var out []contracts.IncidentEvent
 	for _, e := range s.incidentEvents[incidentID] {
 		if upTo == 0 || e.Version <= upTo {
 			out = append(out, e)
@@ -705,73 +725,79 @@ func (s *Store) MemoriesToIndex(_ context.Context, descriptor memory.EmbeddingDe
 	return out, nil
 }
 
-func (s *Store) PutMemoryIndex(_ context.Context, it memory.IndexItem, descriptor memory.EmbeddingDescriptor, emb []float32, _ string) error {
+func (s *Store) PutMemoryIndex(ctx context.Context, it memory.IndexItem, descriptor memory.EmbeddingDescriptor, emb []float32, _ string) error {
 	if !descriptor.Matches(emb) {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.memories[it.ID]
-	if !ok || rec.Mem.TenantID != it.TenantID || rec.Mem.Version != it.Version {
+	return s.withStateTxLocked(ctx, func() error {
+		rec, ok := s.memories[it.ID]
+		if !ok || rec.Mem.TenantID != it.TenantID || rec.Mem.Version != it.Version {
+			return nil
+		}
+		if rec.Embeddings == nil {
+			rec.Embeddings = map[string][]float32{}
+		}
+		if rec.EmbeddingDescriptors == nil {
+			rec.EmbeddingDescriptors = map[string]memory.EmbeddingDescriptor{}
+		}
+		key := descriptor.Key()
+		if existing, ok := rec.Embeddings[key]; ok && slices.Equal(existing, emb) {
+			return nil
+		}
+		storeEntry(s.buf, rec.Embeddings, key, append([]float32(nil), emb...))
+		storeEntry(s.buf, rec.EmbeddingDescriptors, key, descriptor)
+		s.saveMemory(rec)
 		return nil
-	}
-	if rec.Embeddings == nil {
-		rec.Embeddings = map[string][]float32{}
-	}
-	if rec.EmbeddingDescriptors == nil {
-		rec.EmbeddingDescriptors = map[string]memory.EmbeddingDescriptor{}
-	}
-	key := descriptor.Key()
-	if existing, ok := rec.Embeddings[key]; ok && slices.Equal(existing, emb) {
-		return nil
-	}
-	rec.Embeddings[key] = append([]float32(nil), emb...)
-	rec.EmbeddingDescriptors[key] = descriptor
-	s.saveMemory(rec)
-	return nil
+	})
 }
 
 // RecordMemoryOutcome records a machine-verified Work outcome for a memory,
 // once per (memory, Work).
-func (s *Store) RecordMemoryOutcome(_ context.Context, tenantID, memoryID, workID string, success bool, _ string) (bool, error) {
+func (s *Store) RecordMemoryOutcome(ctx context.Context, tenantID, memoryID, workID string, success bool, _ string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.memories[memoryID]
-	if !ok || rec.Mem.TenantID != tenantID {
-		return false, nil
-	}
-	key := memoryID + "|" + workID
-	if s.memOutcomes == nil {
-		s.memOutcomes = map[string]bool{}
-	}
-	if s.memOutcomes[key] {
-		return false, nil
-	}
-	s.memOutcomes[key] = true
-	s.put("memory_outcome", key, tenantID, 0, success)
-	t := now()
-	if success {
-		rec.Mem.Verification.SuccessCount++
-	} else {
-		rec.Mem.Verification.FailureCount++
-	}
-	rec.Mem.Verification.LastVerifiedAt = &t
-	s.saveMemory(rec)
-	return true, nil
+	return writeValueLocked(ctx, s, func() (bool, error) {
+		rec, ok := s.memories[memoryID]
+		if !ok || rec.Mem.TenantID != tenantID {
+			return false, nil
+		}
+		key := memoryID + "|" + workID
+		if s.memOutcomes == nil {
+			s.memOutcomes = map[string]bool{}
+		}
+		if s.memOutcomes[key] {
+			return false, nil
+		}
+		storeEntry(s.buf, s.memOutcomes, key, true)
+		s.put("memory_outcome", key, tenantID, 0, success)
+		t := now()
+		if success {
+			rec.Mem.Verification.SuccessCount++
+		} else {
+			rec.Mem.Verification.FailureCount++
+		}
+		rec.Mem.Verification.LastVerifiedAt = &t
+		s.saveMemory(rec)
+		return true, nil
+	})
 }
 
 // SetMemoryApplicability replaces a memory's applicability.
-func (s *Store) SetMemoryApplicability(_ context.Context, tenantID, id, _ string, a memory.Applicability) (memory.Memory, error) {
+func (s *Store) SetMemoryApplicability(ctx context.Context, tenantID, id, _ string, a memory.Applicability) (memory.Memory, error) {
 	if err := a.Normalize(); err != nil {
 		return memory.Memory{}, &domain.RejectedError{Reason: err.Error()}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.memories[id]
-	if !ok || rec.Mem.TenantID != tenantID {
-		return memory.Memory{}, domain.ErrNotFound
-	}
-	rec.Mem.Applicability, rec.Mem.UpdatedAt = &a, now()
-	s.saveMemory(rec)
-	return rec.Mem, nil
+	return writeValueLocked(ctx, s, func() (memory.Memory, error) {
+		rec, ok := s.memories[id]
+		if !ok || rec.Mem.TenantID != tenantID {
+			return memory.Memory{}, domain.ErrNotFound
+		}
+		rec.Mem.Applicability, rec.Mem.UpdatedAt = &a, now()
+		s.saveMemory(rec)
+		return rec.Mem, nil
+	})
 }

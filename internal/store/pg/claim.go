@@ -149,11 +149,7 @@ func (s *Store) claim(ctx context.Context, r *runTx, workerID string, ttl time.D
 	r.run.LeaseOwner, r.run.LeaseUntil, r.run.NotBefore = &workerID, &until, nil
 	r.setStatus(domain.RunRunning)
 
-	actionKey := step.InputHash
-	if intent != nil {
-		actionKey = intent.ActionHash
-	}
-	idemKey := hashStrings(r.run.TenantID, r.run.ID, step.ID, actionKey)
+	idemKey := domain.StepEffectKey(r.run.TenantID, r.run.ID, step.ID, step.InputHash, intent)
 	attemptNo := step.CurrentAttempt + 1
 	if _, err := r.tx.Exec(ctx, `INSERT INTO step_attempts
 		(id, tenant_id, run_id, step_id, attempt_no, worker_id, fence_token, status, idempotency_key)

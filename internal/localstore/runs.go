@@ -2,13 +2,17 @@ package localstore
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Store) CreateRun(ctx context.Context, req domain.CreateRunRequest) (domain.Run, bool, error) {
@@ -83,7 +87,7 @@ func (s *Store) createRunLocked(ctx context.Context, req domain.CreateRunRequest
 	s.saveRun(r)
 	if req.IdempotencyKey != "" {
 		key := req.TenantID + "/" + req.IdempotencyKey
-		s.runByKey[key] = r.ID
+		storeEntry(s.buf, s.runByKey, key, r.ID)
 		s.put("runkey", key, req.TenantID, 0, map[string]string{"run_id": r.ID})
 	}
 	s.appendEvent(r.TenantID, r.ID, "", "", "run.created", req.InitiatorType, req.InitiatorID, map[string]any{
@@ -117,7 +121,7 @@ func (s *Store) insertStepLocked(r *domain.Run, p domain.PlannedStep) (string, e
 		in := *p.Intent
 		in.ID = newID()
 		s.saveIntent(in)
-		s.intentStep[id] = in.ID
+		storeEntry(s.buf, s.intentStep, id, in.ID)
 		s.put("intentstep", id, r.ID, 0, map[string]string{"step_id": id, "intent_id": in.ID})
 		if p.Status == domain.StepWaitingApproval {
 			req := domain.ApprovalRequest{ID: newID(), ActionIntentID: in.ID, StepID: id, ActionHash: in.ActionHash,
@@ -146,21 +150,46 @@ func (s *Store) GetRun(ctx context.Context, tenantID, runID string) (domain.Run,
 }
 
 func (s *Store) ListRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int) ([]domain.Run, error) {
+	return s.listRuns(ctx, tenantID, status, limit, nil)
+}
+func (s *Store) compareRuns(a, b string) int {
+	if n := s.runs[a].CreatedAt.Compare(s.runs[b].CreatedAt); n != 0 {
+		return n
+	}
+	return strings.Compare(a, b)
+}
+func (s *Store) rebuildRunOrder() {
+	s.runOrder = make([]string, 0, len(s.runs))
+	for id := range s.runs {
+		s.runOrder = append(s.runOrder, id)
+	}
+	slices.SortFunc(s.runOrder, s.compareRuns)
+}
+func (s *Store) listRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID *string) ([]domain.Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(s.runOrder) != len(s.runs) {
+		s.rebuildRunOrder()
+	}
 	var out []domain.Run
-	for _, r := range s.runs {
-		if r.TenantID != tenantID {
+	for i := len(s.runOrder) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r := s.runs[s.runOrder[i]]
+		if r.TenantID != tenantID || status != "" && r.Status != status {
 			continue
 		}
-		if status != "" && r.Status != status {
+		if userID != nil && !domain.SharedInitiator(r.InitiatorType) && (r.InitiatorID == nil || *r.InitiatorID != *userID) {
 			continue
 		}
 		out = append(out, copyWorkRun(r))
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+		if len(out) == limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -210,11 +239,45 @@ func (s *Store) RunTrace(ctx context.Context, tenantID, runID string) (map[strin
 	}
 	trace := map[string][]domain.Thought{}
 	caps := map[string][]domain.CapabilityRef{}
-	for _, st := range sortedSteps(s.steps, runID) {
-		if v := s.thoughts[st.ID]; len(v) > 0 {
-			trace[st.ID] = v
+	rows, err := s.db.QueryContext(ctx, `SELECT st.id, item.kind,item.data
+ FROM objects st LEFT JOIN objects item ON item.parent=st.id AND item.kind IN ('thought','capability')
+ WHERE st.parent=? AND st.kind='step' ORDER BY st.seq,item.kind,item.seq,item.id`, runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var step string
+		var kind sql.NullString
+		var data []byte
+		if err := rows.Scan(&step, &kind, &data); err != nil {
+			return nil, nil, err
 		}
-		caps[st.ID] = s.caps[st.ID]
+		if _, ok := caps[step]; !ok {
+			caps[step] = nil
+		}
+		if !kind.Valid {
+			continue
+		}
+		var value struct {
+			StepID  string               `json:"step_id"`
+			Thought domain.Thought       `json:"thought"`
+			Ref     domain.CapabilityRef `json:"ref"`
+		}
+		if err := json.Unmarshal(data, &value); err != nil {
+			return nil, nil, err
+		}
+		if value.StepID != step {
+			return nil, nil, errors.New("inconsistent trace step")
+		}
+		if kind.String == "thought" {
+			trace[step] = append(trace[step], value.Thought)
+		} else {
+			caps[step] = append(caps[step], value.Ref)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
 	}
 	return trace, caps, nil
 }
@@ -222,8 +285,22 @@ func (s *Store) RunTrace(ctx context.Context, tenantID, runID string) (map[strin
 func (s *Store) GetCommand(ctx context.Context, tenantID, runID, commandID string) (domain.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, ok := s.commands[commandID]
-	if !ok || c.RunID != runID || c.TenantID != tenantID {
+	return s.commandLocked(ctx, tenantID, runID, commandID)
+}
+
+func (s *Store) commandLocked(ctx context.Context, tenantID, runID, commandID string) (domain.Command, error) {
+	var data []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT data FROM objects WHERE kind='command' AND id=? AND parent=?", commandID, runID).Scan(&data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Command{}, domain.ErrNotFound
+		}
+		return domain.Command{}, err
+	}
+	var c domain.Command
+	if err := json.Unmarshal(data, &c); err != nil {
+		return domain.Command{}, err
+	}
+	if c.ID != commandID || c.RunID != runID || c.TenantID != tenantID {
 		return domain.Command{}, domain.ErrNotFound
 	}
 	return c, nil
@@ -236,16 +313,24 @@ func (s *Store) ApplyCommand(ctx context.Context, tenantID, runID string, req do
 		return domain.Command{}, domain.ErrNotFound
 	}
 	if req.IdempotencyKey != "" {
-		if id, ok := s.cmdKey[s.commandKey(tenantID, runID, req.IdempotencyKey)]; ok {
-			if c, ok := s.commands[id]; ok {
-				if c.Status == domain.CommandRejected && c.RejectReason != nil {
-					if *c.RejectReason == "version_conflict" {
-						return c, fmt.Errorf("%w: %w", domain.ErrVersionConflict, &domain.RejectedError{Reason: *c.RejectReason, Cmd: c})
-					}
-					return c, &domain.RejectedError{Reason: *c.RejectReason, Cmd: c}
-				}
-				return c, nil
+		var id string
+		err := s.db.QueryRowContext(ctx, "SELECT json_extract(data,'$.command_id') FROM objects WHERE kind='cmdkey' AND id=? AND parent=?", s.commandKey(tenantID, runID, req.IdempotencyKey), runID).Scan(&id)
+		if err == nil {
+			c, err := s.commandLocked(ctx, tenantID, runID, id)
+			if err != nil {
+				return domain.Command{}, fmt.Errorf("read command receipt: %w", err)
 			}
+			if c.Status == domain.CommandRejected && c.RejectReason != nil {
+				r := &domain.RejectedError{Reason: *c.RejectReason, Cmd: c}
+				if *c.RejectReason == "version_conflict" {
+					return c, fmt.Errorf("%w: %w", domain.ErrVersionConflict, r)
+				}
+				return c, r
+			}
+			return c, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return domain.Command{}, err
 		}
 	}
 	payload := req.Payload
@@ -255,67 +340,54 @@ func (s *Store) ApplyCommand(ctx context.Context, tenantID, runID string, req do
 	c := domain.Command{ID: newID(), TenantID: tenantID, RunID: runID, Type: req.Type, ActorID: req.ActorID,
 		ExpectedVersion: req.ExpectedVersion, Status: domain.CommandApplied, Payload: payload, CreatedAt: now()}
 
-	// Every command runs against a private buffer. A rejection or an error
-	// discards the buffer and restores the in-memory snapshot, so the run is
-	// never left half-mutated.
-	snap := s.snapshotStateLocked()
-	buf := newStateBuf()
-	s.buf = buf
-	handled := false
-	defer func() {
-		s.buf = nil
-		if !handled {
-			s.restoreStateLocked(snap)
-		}
-	}()
-	s.appendEvent(tenantID, runID, "", "", "command.received", "user", req.ActorID,
-		map[string]any{"command_id": c.ID, "type": req.Type, "reason": req.Reason})
-	reason, err := s.applyCommandLocked(&c, req)
-	if err != nil {
-		s.buf = nil
-		s.restoreStateLocked(snap)
-		return domain.Command{}, err
+	received := func() {
+		s.appendEvent(tenantID, runID, "", "", "command.received", "user", req.ActorID,
+			map[string]any{"command_id": c.ID, "type": req.Type, "reason": req.Reason})
 	}
-	applied := now()
-	c.AppliedAt = &applied
-	if reason != "" {
-		s.buf = nil
-		s.restoreStateLocked(snap)
-		c.Status = domain.CommandRejected
-		c.RejectReason = &reason
+	finish := func() {
+		at := now()
+		c.AppliedAt = &at
 		v := s.runs[runID].Version
 		c.RunVersionAfter = &v
-		handled = true // The rejection transaction now owns rollback.
-		if err := s.withStateTxLocked(ctx, func() error {
-			s.persistCommandKey(tenantID, runID, req.IdempotencyKey, c.ID)
-			s.saveCommand(c)
-			s.appendEvent(tenantID, runID, "", "", "command.received", "user", req.ActorID,
-				map[string]any{"command_id": c.ID, "type": req.Type, "reason": req.Reason})
-			s.appendEvent(tenantID, runID, "", "", "command.rejected", "user", req.ActorID,
-				map[string]string{"command_id": c.ID, "reason": reason})
-			return nil
-		}); err != nil {
-			return domain.Command{}, err
-		}
-		handled = true
-		if reason == "version_conflict" {
-			return c, fmt.Errorf("%w: %w", domain.ErrVersionConflict, &domain.RejectedError{Reason: reason, Cmd: c})
-		}
-		return c, &domain.RejectedError{Reason: reason, Cmd: c}
+		s.saveCommand(c)
+		s.persistCommandKey(tenantID, runID, req.IdempotencyKey, c.ID)
 	}
-	r := s.runs[runID]
-	v := r.Version
-	c.RunVersionAfter = &v
-	s.saveCommand(c)
-	s.persistCommandKey(tenantID, runID, req.IdempotencyKey, c.ID)
-	s.appendEvent(tenantID, runID, "", "", "command.applied", "user", req.ActorID,
-		map[string]string{"command_id": c.ID})
-	if err := s.commitBufferLocked(ctx, buf); err != nil {
-		s.restoreStateLocked(snap)
+	rejected := errors.New("rejected command")
+	var reason string
+	err := s.withStateTxLocked(ctx, func() error {
+		received()
+		var err error
+		reason, err = s.applyCommandLocked(ctx, &c, req)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			return rejected
+		}
+		finish()
+		s.appendEvent(tenantID, runID, "", "", "command.applied", "user", req.ActorID, map[string]string{"command_id": c.ID})
+		return nil
+	})
+	if err == nil {
+		return c, nil
+	}
+	if err != rejected {
 		return domain.Command{}, err
 	}
-	handled = true
-	return c, nil
+	c.Status = domain.CommandRejected
+	c.RejectReason = &reason
+	if err := s.withStateTxLocked(ctx, func() error {
+		received()
+		finish()
+		s.appendEvent(tenantID, runID, "", "", "command.rejected", "user", req.ActorID, map[string]string{"command_id": c.ID, "reason": reason})
+		return nil
+	}); err != nil {
+		return domain.Command{}, err
+	}
+	if reason == "version_conflict" {
+		return c, fmt.Errorf("%w: %w", domain.ErrVersionConflict, &domain.RejectedError{Reason: reason, Cmd: c})
+	}
+	return c, &domain.RejectedError{Reason: reason, Cmd: c}
 }
 
 func (s *Store) persistCommandKey(tenantID, runID, key, commandID string) {
@@ -323,11 +395,11 @@ func (s *Store) persistCommandKey(tenantID, runID, key, commandID string) {
 		return
 	}
 	k := s.commandKey(tenantID, runID, key)
-	s.cmdKey[k] = commandID
+
 	s.put("cmdkey", k, runID, 0, map[string]string{"command_id": commandID})
 }
 
-func (s *Store) applyCommandLocked(c *domain.Command, req domain.CommandRequest) (string, error) {
+func (s *Store) applyCommandLocked(ctx context.Context, c *domain.Command, req domain.CommandRequest) (string, error) {
 	r, ok := s.runs[c.RunID]
 	if !ok {
 		return "run_not_found", nil
@@ -419,7 +491,7 @@ func (s *Store) applyCommandLocked(c *domain.Command, req domain.CommandRequest)
 	case domain.CmdProvideInput:
 		return s.provideInputLocked(c, req)
 	case domain.CmdResolveUnknown:
-		return s.resolveUnknownLocked(c, req)
+		return s.resolveUnknownLocked(ctx, c, req)
 	case domain.CmdRetry:
 		return s.retryStepLocked(c, req)
 	case domain.CmdOverrideResult:
@@ -468,8 +540,8 @@ func (s *Store) decideApprovalLocked(c *domain.Command, req domain.CommandReques
 			return "approver_already_decided", nil
 		}
 	}
-	s.decisions[a.Request.ID] = append(s.decisions[a.Request.ID], decisionRec{ID: newID(), ApprovalID: a.Request.ID,
-		ApproverID: c.ActorID, Decision: decision, ActionHash: p.ActionHash, CommandID: c.ID})
+	storeEntry(s.buf, s.decisions, a.Request.ID, append(s.decisions[a.Request.ID], decisionRec{ID: newID(), ApprovalID: a.Request.ID,
+		ApproverID: c.ActorID, Decision: decision, ActionHash: p.ActionHash, CommandID: c.ID}))
 	s.put("decision", newID(), a.Request.ID, int64(len(s.decisions[a.Request.ID])), s.decisions[a.Request.ID][len(s.decisions[a.Request.ID])-1])
 	if decision == "REJECT" {
 		a.Request.Status = "REJECTED"
@@ -531,8 +603,8 @@ func (s *Store) provideInputLocked(c *domain.Command, req domain.CommandRequest)
 	if _, ok := s.flows[c.RunID]; !ok {
 		return "flow_not_found", nil
 	}
-	s.flowInputs[flowInputKey(c.RunID, target.FlowNodeID)] = flowInput{RunID: c.RunID, NodeID: target.FlowNodeID,
-		StepID: target.ID, ActorID: c.ActorID, Value: p.Value}
+	storeEntry(s.buf, s.flowInputs, flowInputKey(c.RunID, target.FlowNodeID), flowInput{RunID: c.RunID, NodeID: target.FlowNodeID,
+		StepID: target.ID, ActorID: c.ActorID, Value: p.Value})
 	s.put("flowinput", flowInputKey(c.RunID, target.FlowNodeID), c.RunID, 0, s.flowInputs[flowInputKey(c.RunID, target.FlowNodeID)])
 	target.Status = domain.StepPending
 	s.saveStep(target)
@@ -546,16 +618,16 @@ func (s *Store) provideInputLocked(c *domain.Command, req domain.CommandRequest)
 	return "", nil
 }
 
-func (s *Store) ListPendingApprovals(ctx context.Context, tenantID string, limit int) ([]pg.PendingApproval, error) {
+func (s *Store) ListPendingApprovals(ctx context.Context, tenantID string, limit int) ([]contracts.PendingApproval, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []pg.PendingApproval
+	var out []contracts.PendingApproval
 	for _, a := range s.approvals {
 		if a.TenantID != tenantID || a.Request.Status != "PENDING" || !a.Request.ExpiresAt.After(now()) {
 			continue
 		}
 		r := s.runs[a.RunID]
-		p := pg.PendingApproval{ApprovalRequest: a.Request, RunID: a.RunID, InitiatorID: r.InitiatorID}
+		p := contracts.PendingApproval{ApprovalRequest: a.Request, RunID: a.RunID, InitiatorID: r.InitiatorID}
 		if r.SessionID != nil {
 			p.SessionID = r.SessionID
 			if sess, ok := s.sessions[*r.SessionID]; ok {
@@ -578,28 +650,51 @@ func (s *Store) ListPendingApprovals(ctx context.Context, tenantID string, limit
 	return out, nil
 }
 
-// RunnableRuns returns run ids that the local scheduler should try to claim.
+func (s *Store) Wake() <-chan struct{} { return s.wake }
+
+func (s *Store) indexRun(id string, notify bool) {
+	r, ok := s.runs[id]
+	if !ok {
+		return
+	}
+	if len(s.runOrder) < len(s.runs) {
+		if pos, found := slices.BinarySearchFunc(s.runOrder, id, s.compareRuns); !found {
+			s.runOrder = slices.Insert(s.runOrder, pos, id)
+		}
+	}
+	if r.Status == domain.RunRunning {
+		s.running[id] = struct{}{}
+	} else {
+		delete(s.running, id)
+	}
+	ready := r.Status == domain.RunQueued || r.Status == domain.RunWaitingChildren && s.flowChildrenReadyLocked(id)
+	if !ready {
+		delete(s.ready, id)
+		return
+	}
+	if _, exists := s.ready[id]; exists {
+		return
+	}
+	s.ready[id] = struct{}{}
+	if notify {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (s *Store) RunnableRuns() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []string
-	for id, r := range s.runs {
-		if r.Status == domain.RunQueued {
-			out = append(out, id)
+	at := now()
+	for id := range s.ready {
+		r := s.runs[id]
+		if r.NotBefore != nil && r.NotBefore.After(at) && r.DesiredState == domain.DesiredRunning {
 			continue
 		}
-		if r.Status == domain.RunWaitingChildren {
-			ready := true
-			for _, n := range s.flows[id].Nodes {
-				if n.Status == "PENDING" || n.Status == "RUNNING" {
-					ready = false
-					break
-				}
-			}
-			if ready {
-				out = append(out, id)
-			}
-		}
+		out = append(out, id)
 	}
 	sort.Strings(out)
 	return out
@@ -685,7 +780,8 @@ func (s *Store) RecoverExpiredLeases(ctx context.Context, limit int) (int, error
 
 func (s *Store) recoverExpiredLeasesLocked(limit int) (int, error) {
 	n := 0
-	for id, r := range s.runs {
+	for id := range s.running {
+		r := s.runs[id]
 		if r.Status != domain.RunRunning || r.LeaseUntil == nil || r.LeaseUntil.After(now()) {
 			continue
 		}
@@ -778,33 +874,21 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int, claimFor time.Durati
 func (s *Store) MarkPublished(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.deleteOutbox(id)
-	return nil
+	return s.withStateTxLocked(ctx, func() error { s.deleteOutbox(id); return nil })
 }
 func (s *Store) MarkPublishFailed(ctx context.Context, id string, backoff time.Duration) error {
 	return nil
 }
 
-func (s *Store) ListStreamSegments(ctx context.Context, tenantID, runID string) ([]pg.SegmentView, error) {
+func (s *Store) ListStreamSegments(ctx context.Context, tenantID, runID string) ([]contracts.SegmentView, error) {
 	return nil, nil
 }
-func (s *Store) EventSinkStatuses(ctx context.Context) ([]pg.EventSinkStatus, error) { return nil, nil }
+func (s *Store) EventSinkStatuses(ctx context.Context) ([]contracts.EventSinkStatus, error) {
+	return nil, nil
+}
 
 // ListRunsFor is ListRuns limited to what userID may see: runs no user
 // started and the runs that user started.
 func (s *Store) ListRunsFor(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID string) ([]domain.Run, error) {
-	all, err := s.ListRuns(ctx, tenantID, status, 0)
-	if err != nil {
-		return nil, err
-	}
-	out := all[:0]
-	for _, r := range all {
-		if domain.SharedInitiator(r.InitiatorType) || (r.InitiatorID != nil && *r.InitiatorID == userID) {
-			out = append(out, r)
-		}
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	return s.listRuns(ctx, tenantID, status, limit, &userID)
 }

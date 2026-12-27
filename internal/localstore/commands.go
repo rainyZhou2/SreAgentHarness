@@ -1,12 +1,13 @@
 package localstore
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"go-sre-harness/internal/domain"
-	"go-sre-harness/internal/store/pg"
+	contracts "go-sre-harness/internal/store"
 )
 
 func (s *Store) findStepLocked(runID, stepID string) (domain.Step, bool) {
@@ -201,7 +202,7 @@ func (s *Store) requestApprovalLocked(r *domain.Run, stepID string, in domain.Ac
 		in.ID = newID()
 	}
 	s.saveIntent(in)
-	s.intentStep[stepID] = in.ID
+	storeEntry(s.buf, s.intentStep, stepID, in.ID)
 	s.put("intentstep", stepID, r.ID, 0, map[string]string{"step_id": stepID, "intent_id": in.ID})
 	req := domain.ApprovalRequest{ID: newID(), ActionIntentID: in.ID, StepID: stepID, ActionHash: in.ActionHash,
 		RiskClass: in.RiskClass, ToolName: in.ToolName, Target: in.Target, RequiredApprovals: required,
@@ -212,7 +213,7 @@ func (s *Store) requestApprovalLocked(r *domain.Run, stepID string, in domain.Ac
 		"tool": in.ToolName, "target": in.Target, "required_approvals": required})
 }
 
-func (s *Store) resolveUnknownLocked(c *domain.Command, req domain.CommandRequest) (string, error) {
+func (s *Store) resolveUnknownLocked(ctx context.Context, c *domain.Command, req domain.CommandRequest) (string, error) {
 	var p struct {
 		StepID     string `json:"step_id"`
 		Resolution string `json:"resolution"`
@@ -247,13 +248,19 @@ func (s *Store) resolveUnknownLocked(c *domain.Command, req domain.CommandReques
 	st.StatusReason = &reason
 	s.saveStep(st)
 	effect := map[string]string{"succeeded": "CONFIRMED", "failed": "COMPENSATED", "retry": "PREPARED"}[p.Resolution]
-	for _, a := range s.attempts {
-		if a.StepID == p.StepID {
-			if e, ok := s.effects[a.IdempotencyKey]; ok {
-				e.State, e.LastCheckAt = effect, now()
-				s.saveEffect(e)
-			}
+	a, err := s.previousAttempt(ctx, st)
+	if err != nil {
+		return "", err
+	}
+	if e, ok := s.effects[a.IdempotencyKey]; ok {
+		if !e.belongsTo(r.TenantID, a) {
+			return "", domain.ErrUnknownEffect
 		}
+		if e.State == "CONFIRMED" && p.Resolution != "succeeded" {
+			return "effect_already_confirmed", nil
+		}
+		e.State, e.LastCheckAt = effect, now()
+		s.saveEffect(e)
 	}
 	s.appendEvent(r.TenantID, r.ID, p.StepID, "", "step.resolved", "user", req.ActorID,
 		map[string]string{"command_id": c.ID, "resolution": p.Resolution, "note": p.Note})
@@ -339,14 +346,14 @@ func (s *Store) overrideResultLocked(c *domain.Command, req domain.CommandReques
 		return "only_finished_tool_steps_can_be_overridden", nil
 	}
 	if len(s.outputRevs[st.ID]) == 0 && st.OutputRef != nil {
-		s.outputRevs[st.ID] = append(s.outputRevs[st.ID], pg.OutputRevision{Revision: 0,
-			OutputRef: *st.OutputRef, Source: "EXECUTION"})
+		storeEntry(s.buf, s.outputRevs, st.ID, append(s.outputRevs[st.ID], contracts.OutputRevision{Revision: 0,
+			OutputRef: *st.OutputRef, Source: "EXECUTION"}))
 	}
 	rev := len(s.outputRevs[st.ID])
 	reason := req.Reason
-	s.outputRevs[st.ID] = append(s.outputRevs[st.ID], pg.OutputRevision{Revision: rev,
+	storeEntry(s.buf, s.outputRevs, st.ID, append(s.outputRevs[st.ID], contracts.OutputRevision{Revision: rev,
 		OutputRef: req.Internal.OutputRef, Source: "HUMAN_OVERRIDE", CommandID: &c.ID, Reason: &reason,
-		SideEffectsReverted: p.SideEffectsReverted})
+		SideEffectsReverted: p.SideEffectsReverted}))
 	s.put("outputrev", fmt.Sprintf("%s:%d", st.ID, rev), st.ID, int64(rev),
 		map[string]any{"step_id": st.ID, "revision": s.outputRevs[st.ID][len(s.outputRevs[st.ID])-1]})
 	st.Status = domain.StepSucceeded
