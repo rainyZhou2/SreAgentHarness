@@ -128,7 +128,7 @@ func TestMeasureAndReviewUsePinnedInputs(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"idempotency_key":"measure","result":{"Context":"measured","Trial":{"ControlFirst":true}}}`)
 		case "/v1/review":
-			var req reviewRequest
+			var req ReviewRequest
 			if json.NewDecoder(r.Body).Decode(&req) != nil || req.ActionID != a.ID || req.Tenant != a.TenantID || req.Diff != diff || req.IntentHash != a.IntentHash || req.TargetUID != a.TargetUID || req.Version != a.TargetVersion {
 				t.Error("wrong review scope")
 			}

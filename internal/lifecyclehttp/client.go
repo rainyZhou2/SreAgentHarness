@@ -137,7 +137,7 @@ func (c *Client) Replay(ctx context.Context, r orchestration.LifecycleRequest) (
 	return
 }
 
-type reviewRequest struct {
+type ReviewRequest struct {
 	Tenant     string           `json:"tenant"`
 	WorkID     string           `json:"work_id"`
 	ActionID   string           `json:"action_id"`
@@ -153,7 +153,7 @@ func (c *Client) Review(ctx context.Context, w work.Work, a action.Record) (out 
 	if a.WorkID != w.ID || a.TenantID != w.TenantID || a.Preflight == nil || a.Preflight.Preview == nil || len(a.Preflight.Preview.Diffs) != 1 {
 		return out, workengine.ErrReviewScope
 	}
-	req := reviewRequest{w.TenantID, w.ID, a.ID, a.IntentHash, a.StageID, a.TargetRef, a.TargetUID, a.TargetVersion, a.Preflight.Preview.Diffs[0]}
+	req := ReviewRequest{w.TenantID, w.ID, a.ID, a.IntentHash, a.StageID, a.TargetRef, a.TargetUID, a.TargetVersion, a.Preflight.Preview.Diffs[0]}
 	key := cpkit.MustHash([]string{"review.v1", w.TenantID, w.ID, a.ID, a.IntentHash, fmt.Sprint(a.Version)})
 	err = c.post(ctx, "review", key, req, &out)
 	return

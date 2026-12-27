@@ -182,11 +182,16 @@ func (v *lifecycleVisit) operation() string {
 	}
 }
 
+// LifecycleOperationKey is stable across retries and increasing fencing tokens.
+func LifecycleOperationKey(tenant, workID, actionID, intentHash, op string) string {
+	return cpkit.MustHash([]string{"lifecycle.v1", tenant, workID, actionID, intentHash, op})
+}
+
 func (v *lifecycleVisit) save(ctx context.Context, phase string, closed bool) error {
 	p := &v.progress
 	if phase == "running" {
 		p.Operation = v.operation()
-		p.Key = cpkit.MustHash([]string{"lifecycle.v1", v.tenant, v.w.ID, v.a.ID, v.a.IntentHash, p.Operation})
+		p.Key = LifecycleOperationKey(v.tenant, v.w.ID, v.a.ID, v.a.IntentHash, p.Operation)
 	}
 	p.Phase = phase
 	raw, err := json.Marshal(p)
