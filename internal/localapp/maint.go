@@ -284,6 +284,11 @@ func validateSnapshots(dir string, hasControlPlane bool) (int, bool, error) {
 		return 0, false, err
 	}
 	defer db.Close()
+	if version >= 8 {
+		if err := localstore.ValidateArchives(ctx, db); err != nil {
+			return 0, false, fmt.Errorf("validate event archives: %w", err)
+		}
+	}
 	embedded, err := hasEmbeddedControl(ctx, db)
 	if err != nil {
 		return 0, false, err

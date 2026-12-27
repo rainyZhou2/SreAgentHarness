@@ -12,6 +12,7 @@ import (
 )
 
 type cleanupResult struct {
+	archive                  localstore.ArchiveReport
 	claims, memories, scores int64
 	replay                   artifact.PruneReport
 }
@@ -26,8 +27,8 @@ func maintainStorage(ctx context.Context, store *localstore.Store, objects *arti
 		if err != nil && ctx.Err() == nil {
 			log.Warn("local storage cleanup", "err", err)
 		}
-		if result.claims+result.memories+result.scores > 0 || result.replay.Files > 0 {
-			log.Info("local storage cleanup", "trigger_claims", result.claims, "stale_memories", result.memories, "reasoning_scores", result.scores, "replay_files", result.replay.Files, "replay_bytes", result.replay.Bytes)
+		if result.archive.Events > 0 || result.claims+result.memories+result.scores > 0 || result.replay.Files > 0 {
+			log.Info("local storage cleanup", "archived_events", result.archive.Events, "archive_bytes", result.archive.StoredBytes, "trigger_claims", result.claims, "stale_memories", result.memories, "reasoning_scores", result.scores, "replay_files", result.replay.Files, "replay_bytes", result.replay.Bytes)
 		}
 		select {
 		case <-ctx.Done():
@@ -52,5 +53,14 @@ func cleanupStorage(ctx context.Context, store *localstore.Store, objects *artif
 		cutoff := at.Add(-time.Duration(cfg.ReplayRetentionDays) * 24 * time.Hour)
 		r.replay, replayErr = objects.PruneReplay(ctx, cutoff, false, batch)
 	}
-	return r, errors.Join(claimsErr, memoryErr, scoreErr, replayErr)
+	if err := errors.Join(claimsErr, memoryErr, scoreErr, replayErr); err != nil {
+		return r, err
+	}
+	if cfg.EventArchiveDays > 0 {
+		cutoff := at.Add(-time.Duration(cfg.EventArchiveDays) * 24 * time.Hour)
+		var err error
+		r.archive, err = localstore.ArchiveEvents(ctx, store.SQLite(), cutoff, batch, false)
+		return r, err
+	}
+	return r, nil
 }

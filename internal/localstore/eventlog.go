@@ -27,7 +27,7 @@ func (s *Store) RebuildEventIndex(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, name := range []string{"objects_parent", "event_sequence", "event_identity"} {
+	for _, name := range []string{"objects_parent", "event_sequence", "event_identity", "archived_refs", "hot_events"} {
 		if _, err := tx.ExecContext(ctx, "REINDEX "+name); err != nil {
 			return err
 		}
@@ -46,22 +46,59 @@ func (s *Store) listEventsLocked(ctx context.Context, runID string, afterSeq int
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]domain.Event, 0)
+	var page [][]byte
 	for rows.Next() {
 		var data []byte
 		if err := rows.Scan(&data); err != nil {
 			return nil, err
 		}
+		page = append(page, data)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	out := make([]domain.Event, 0, len(page))
+	var block int64
+	var archived []json.RawMessage
+	if afterSeq < 0 {
+		afterSeq = 0
+	}
+	run := s.runs[runID]
+	for _, data := range page {
+		var ref eventRef
+		if err := json.Unmarshal(data, &ref); err != nil {
+			return nil, fmt.Errorf("decode event reference: %w", err)
+		}
+		if ref.Block != 0 {
+			if ref.Block != block {
+				archived, err = readBlock(ctx, s.db, ref.Block)
+				if err != nil {
+					return nil, err
+				}
+				block = ref.Block
+			}
+			if ref.Offset < 0 || ref.Offset >= len(archived) {
+				return nil, fmt.Errorf("invalid event archive position for run %s", runID)
+			}
+			data = archived[ref.Offset]
+		}
 		var ev domain.Event
 		if err := json.Unmarshal(data, &ev); err != nil {
 			return nil, fmt.Errorf("decode event for run %s: %w", runID, err)
 		}
-		if ev.RunID != runID || ev.TenantID != s.runs[runID].TenantID {
-			return nil, fmt.Errorf("event owner mismatch for run %s", runID)
+		if ev.RunID != runID || ev.TenantID != run.TenantID || ev.ID == "" || ev.ID != ref.ID || ev.Seq != afterSeq+1 {
+			return nil, fmt.Errorf("event identity mismatch for run %s", runID)
 		}
+		afterSeq++
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if len(out) < limit && afterSeq < run.LastEventSeq {
+		return nil, fmt.Errorf("incomplete event history for run %s", runID)
+	}
+	return out, nil
 }
 
 func safePart(s string) string {

@@ -90,15 +90,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.MaxRuns = 8
 	}
 
-	cfgPath, explicit := cfg.ConfigFile, cfg.ConfigFile != ""
-	if !explicit {
-		if v := os.Getenv("HARNESS_LOCAL_CONFIG"); v != "" {
-			cfgPath, explicit = v, true
-		} else if cfg.DataDir != "" {
-			cfgPath = filepath.Join(cfg.DataDir, "harness.local.json")
-		}
-	}
-	local, err := loadLocalFile(cfgPath, explicit)
+	local, err := runtimeFile(cfg.DataDir, cfg.ConfigFile)
 	if err != nil {
 		return err
 	}

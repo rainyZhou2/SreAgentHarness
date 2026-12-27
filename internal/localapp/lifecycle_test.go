@@ -59,7 +59,7 @@ func TestAutomaticRetentionOptIn(t *testing.T) {
 
 func TestStorageConfigurationRejectsNegativeOrOverflow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "harness.local.json")
-	for _, body := range []string{`{"active_run_limit":-1}`, `{"replay_retention_days":36501}`, `{"min_free_bytes":-1}`, `{"database_max_bytes":-1}`, `{"reasoning_retention_days":-1}`} {
+	for _, body := range []string{`{"event_archive_days":-1}`, `{"event_archive_days":36501}`, `{"active_run_limit":-1}`, `{"replay_retention_days":36501}`, `{"min_free_bytes":-1}`, `{"database_max_bytes":-1}`, `{"reasoning_retention_days":-1}`} {
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}

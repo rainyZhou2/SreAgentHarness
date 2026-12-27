@@ -26,6 +26,7 @@ type LocalFile struct {
 	ActiveRunLimit         int   `json:"active_run_limit,omitempty"`
 	DatabaseMaxBytes       int64 `json:"database_max_bytes,omitempty"`
 	MinFreeBytes           int64 `json:"min_free_bytes,omitempty"`
+	EventArchiveDays       int   `json:"event_archive_days,omitempty"`
 	ReplayRetentionDays    int   `json:"replay_retention_days,omitempty"`
 	ReasoningRetentionDays int   `json:"reasoning_retention_days,omitempty"`
 
@@ -78,7 +79,7 @@ func loadLocalFile(path string, explicit bool) (LocalFile, error) {
 	if f.ActiveRunLimit < 0 || f.DatabaseMaxBytes < 0 || f.MinFreeBytes < 0 {
 		return f, fmt.Errorf("local config: storage limits must not be negative")
 	}
-	if f.ReplayRetentionDays < 0 || f.ReplayRetentionDays > 36500 || f.ReasoningRetentionDays < 0 || f.ReasoningRetentionDays > 36500 {
+	if f.EventArchiveDays < 0 || f.EventArchiveDays > 36500 || f.ReplayRetentionDays < 0 || f.ReplayRetentionDays > 36500 || f.ReasoningRetentionDays < 0 || f.ReasoningRetentionDays > 36500 {
 		return f, fmt.Errorf("local config: retention must be between 0 and 36500 days")
 	}
 	if f.ArtifactMaxBytes < 0 {
@@ -115,4 +116,17 @@ func kernelPath(dir string) string {
 
 func (f LocalFile) limits() localdb.Limits {
 	return localdb.Limits{MaxBytes: f.DatabaseMaxBytes, MinFreeBytes: f.MinFreeBytes}
+}
+
+func runtimeFile(dataDir, custom string) (LocalFile, error) {
+	if custom == "" {
+		custom = os.Getenv("HARNESS_LOCAL_CONFIG")
+	}
+	if custom != "" {
+		return loadLocalFile(custom, true)
+	}
+	if dataDir == "" {
+		return LocalFile{}, nil
+	}
+	return loadLocalFile(filepath.Join(dataDir, "harness.local.json"), false)
 }
