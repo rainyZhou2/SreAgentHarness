@@ -22,7 +22,7 @@ const defaultLocalAddr = "127.0.0.1:8080"
 // NATS or config file needed):
 //
 //	harness local [-data DIR] [-addr HOST:PORT]
-//	harness local init|doctor|backup|restore|merge|prune   (see runLocalSub)
+//	harness local init|doctor|backup|restore|merge|archive|prune   (see runLocalSub)
 //
 // It creates the data directory and a private bearer token on first run and
 // prints how to call the API. Without a model API key the built-in

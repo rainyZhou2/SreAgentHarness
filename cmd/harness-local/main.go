@@ -10,7 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-
+	"strings"
 	"syscall"
 
 	"go-sre-harness/internal/localapp"
@@ -24,8 +24,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	dataDir := localapp.DataDirFromEnv(os.Getenv)
-	if len(os.Args) > 1 && os.Args[1] == "merge" {
-		code := localcli.Merge(ctx, os.Args[2:], dataDir, os.Stdout, os.Stderr)
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		code := localcli.Storage(ctx, os.Args[1], os.Args[2:], dataDir, os.Stdout, os.Stderr)
 		stop()
 		os.Exit(code)
 	}

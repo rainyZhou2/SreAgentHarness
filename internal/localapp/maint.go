@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,10 +28,12 @@ import (
 // Files that never go into a backup: credentials and scratch space.
 var secretFiles = map[string]bool{"token": true, "token.json": true, "local.env": true, ".lock": true}
 
-const backupFormat = 2
+const backupFormat = 3
 
 // BackupManifest describes a backup archive.
 type BackupManifest struct {
+	DeltaFiles           int       `json:"delta_files,omitempty"`
+	SavedBytes           int64     `json:"saved_bytes,omitempty"`
 	BaseDigest           string    `json:"base_sha256,omitempty"`
 	Reused               int       `json:"reused_files,omitempty"`
 	Digest               string    `json:"sha256,omitempty"`
@@ -99,7 +102,8 @@ func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 		return m, err
 	}
 
-	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	staged := filepath.Join(tmpDir, "backup.tgz")
+	f, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return m, err
 	}
@@ -107,7 +111,6 @@ func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 	defer func() {
 		if !ok {
 			f.Close()
-			os.Remove(out)
 		}
 	}()
 	gz := gzip.NewWriter(f)
@@ -115,27 +118,39 @@ func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 	hash := sha256.New()
 
 	add := func(name, src string) error {
-		st, err := os.Stat(src)
+		st, err := os.Lstat(src)
 		if err != nil {
 			return err
+		}
+		if !st.Mode().IsRegular() || st.Size() > maxRestoreBytes-m.Bytes-(1<<20) {
+			return errors.New("unsafe or oversized backup source")
 		}
 		in, err := os.Open(src)
 		if err != nil {
 			return err
 		}
 		defer in.Close()
+		if info, err := in.Stat(); err != nil || !os.SameFile(st, info) {
+			return errors.New("backup source changed")
+		}
 		// Append-only logs can grow while we copy: take exactly the size
 		// seen now.
 		size := st.Size()
 		h := &tar.Header{Name: name, Mode: 0600, Size: size, ModTime: st.ModTime(), Typeflag: tar.TypeReg}
 		var writer io.Writer = io.MultiWriter(tw, hash)
-		if base.root != "" && strings.HasPrefix(name, "artifacts/") {
-			same, err := base.unchanged(name, in, size)
+		var bits blockMap
+		if base.root != "" && size > 0 && deltaTarget(name) {
+			bits, h.Size, err = base.changes(name, in, size)
 			if err != nil {
 				return err
 			}
-			if same {
-				h.Size = 0
+			if bits != nil {
+				h.PAXRecords = map[string]string{baseArtifact: base.digest, deltaSize: strconv.FormatInt(size, 10)}
+				m.BaseDigest = base.digest
+				m.DeltaFiles++
+				m.SavedBytes += size - h.Size
+			}
+			if h.Size == 0 {
 				h.PAXRecords = map[string]string{baseArtifact: base.digest}
 				writer = hash
 				m.Reused++
@@ -146,9 +161,12 @@ func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 			return err
 		}
 		fmt.Fprintf(hash, "%d/%s/%d/", len(name), name, size)
-		n, err := io.CopyN(writer, in, size)
 		m.Files++
-		m.Bytes += n
+		m.Bytes += size
+		if bits != nil {
+			return bits.write(tw, hash, in, size)
+		}
+		_, err = io.CopyN(writer, in, size)
 		if errors.Is(err, io.EOF) { // shrank meanwhile: pad is impossible, fail
 			return fmt.Errorf("%s changed while being copied", src)
 		}
@@ -216,6 +234,9 @@ func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 		return m, err
 	}
 	ok = true
+	if err := os.Link(staged, out); err != nil {
+		return m, fmt.Errorf("publish backup: %w", err)
+	}
 	return m, nil
 }
 
@@ -337,7 +358,8 @@ func RestoreWithBase(dataDir, archive, baseArchive string) (previous string, m B
 }
 
 func restoreArchive(dataDir, archive string, base backupBase) (previous string, m BackupManifest, err error) {
-	reused := 0
+	reused, deltas := 0, 0
+	var saved int64
 	in, err := os.Open(archive)
 	if err != nil {
 		return "", m, err
@@ -379,7 +401,7 @@ func restoreArchive(dataDir, archive string, base backupBase) (previous string, 
 			return "", m, fmt.Errorf("read backup: %w", err)
 		}
 		if h.Typeflag != tar.TypeReg {
-			continue
+			return "", m, errors.New("invalid backup entry type")
 		}
 		name := filepath.Clean(filepath.FromSlash(h.Name))
 		if !filepath.IsLocal(name) || filepath.ToSlash(name) != h.Name || name == "." || strings.HasPrefix(name, "..") || secretFiles[name] {
@@ -393,13 +415,24 @@ func restoreArchive(dataDir, archive string, base backupBase) (previous string, 
 				return "", m, errors.New("backup manifest is too large")
 			}
 		default:
-			if strings.HasPrefix(name, "controlplane.db") || strings.HasPrefix(name, "harness.db-") {
+			if name != "harness.db" && name != "harness.local.json" && !strings.HasPrefix(h.Name, "artifacts/") && !strings.HasPrefix(h.Name, "events/") {
 				return "", m, fmt.Errorf("unexpected database file %q", name)
 			}
 		}
 		var source io.Reader = tr
-		if digest := h.PAXRecords[baseArtifact]; digest != "" {
-			if digest != base.digest || h.Size != 0 || !strings.HasPrefix(h.Name, "artifacts/") {
+		encoded := h.Size
+		delta := h.PAXRecords[deltaSize]
+		digest := h.PAXRecords[baseArtifact]
+		if delta != "" {
+			size, err := strconv.ParseInt(delta, 10, 64)
+			if err != nil || size <= encoded || size > maxRestoreBytes-total || encoded <= 0 || digest == "" || digest != base.digest || !deltaTarget(h.Name) {
+				return "", m, errors.New("invalid block delta or missing matching full backup")
+			}
+			h.Size = size
+			deltas++
+			saved += size - encoded
+		} else if digest != "" {
+			if digest != base.digest || h.Size != 0 || !reusable(h.Name) {
 				return "", m, errors.New("matching full backup required for incremental restore")
 			}
 			f, err := os.Open(base.file(h.Name))
@@ -437,8 +470,19 @@ func restoreArchive(dataDir, archive string, base backupBase) (previous string, 
 				fmt.Fprintf(hash, "%d/%s/%d/", len(h.Name), h.Name, h.Size)
 				writer = io.MultiWriter(out, hash)
 			}
-			_, copyErr := io.CopyN(writer, source, h.Size)
-			return errors.Join(copyErr, out.Sync(), out.Close())
+			var copyErr error
+			if delta != "" {
+				copyErr = base.apply(name, writer, source, h.Size, encoded)
+			} else {
+				_, copyErr = io.CopyN(writer, source, h.Size)
+			}
+			if err := errors.Join(copyErr, out.Sync(), out.Close()); err != nil {
+				return err
+			}
+			if !h.ModTime.IsZero() {
+				return os.Chtimes(dst, h.ModTime, h.ModTime)
+			}
+			return nil
 		}(); err != nil {
 			return "", m, err
 		}
@@ -451,10 +495,11 @@ func restoreArchive(dataDir, archive string, base backupBase) (previous string, 
 	if err != nil {
 		return "", m, errors.New("not a harness backup: manifest.json is missing")
 	}
-	if err := json.Unmarshal(mb, &m); err != nil || (m.Format != 1 && m.Format != backupFormat) {
+	if err := json.Unmarshal(mb, &m); err != nil || (m.Format < 1 || m.Format > backupFormat) {
 		return "", m, fmt.Errorf("unsupported backup format %d", m.Format)
 	}
-	if reused != m.Reused || reused > 0 && (m.Format != backupFormat || m.BaseDigest != base.digest) || reused == 0 && m.BaseDigest != "" {
+	if deltas != m.DeltaFiles || saved != m.SavedBytes || deltas > 0 && m.Format < 3 || reused != m.Reused ||
+		reused+deltas > 0 && (m.Format < 2 || m.BaseDigest != base.digest) || reused+deltas == 0 && m.BaseDigest != "" {
 		return "", m, errors.New("inconsistent base backup manifest")
 	}
 	if m.SchemaVersion > localstore.SchemaVersion {

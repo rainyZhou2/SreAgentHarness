@@ -9,9 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"time"
 
 	"go-sre-harness/internal/localapp"
 	"go-sre-harness/internal/localcli"
@@ -23,6 +21,7 @@ const localSubUsage = `usage: harness local [flags]          run the local harne
        harness local backup [-out F] [-base FULL]   write a backup archive (no credentials inside)
        harness local restore [-base FULL] FILE      restore a backup (the old data is kept aside)
        harness local merge -out NEW_DIR   combine offline databases in a new directory without credentials
+       harness local archive           compress completed run events (-older-than 90d, -limit 1000, -yes to apply)
        harness local prune             delete old replay-only artifacts (-older-than 30d, -yes to apply)
 `
 
@@ -44,85 +43,11 @@ func runLocalSub(ctx context.Context, sub string, args []string, getenv func(str
 			return 2
 		}
 		return localDoctor(ctx, *data, *addr, *offline, getenv, stdout)
-	case "merge":
-		return localcli.Merge(ctx, args, *data, stdout, stderr)
-	case "backup":
-		base := fs.String("base", "", "full backup to reuse unchanged artifacts from")
-		out := fs.String("out", "", "archive path (default: ./harness-backup-<time>.tar.gz)")
-		if fs.Parse(args) != nil {
-			return 2
-		}
-		if *out == "" {
-			*out = "harness-backup-" + time.Now().UTC().Format("20060102T150405Z") + ".tar.gz"
-		}
-		m, err := localapp.BackupWithBase(*data, *out, *base)
-		if err != nil {
-			fmt.Fprintln(stderr, "harness local backup:", err)
-			return 1
-		}
-		fmt.Fprintf(stdout, "backup written: %s (%d files, %s of data; no tokens or API keys inside)\n", *out, m.Files, localapp.FormatBytes(m.Bytes))
-		return 0
-	case "restore":
-		base := fs.String("base", "", "full backup required by an incremental archive")
-		if fs.Parse(args) != nil || fs.NArg() != 1 {
-			fmt.Fprintln(stderr, "usage: harness local restore [-data DIR] FILE")
-			return 2
-		}
-		prev, m, err := localapp.RestoreWithBase(*data, fs.Arg(0), *base)
-		if err != nil {
-			fmt.Fprintln(stderr, "harness local restore:", err)
-			return 1
-		}
-		fmt.Fprintf(stdout, "restored %s (made %s)\n", *data, m.CreatedAt.Format(time.RFC3339))
-		if prev != "" {
-			fmt.Fprintf(stdout, "previous data kept at %s (delete it when you no longer need it)\n", prev)
-		}
-		return 0
-	case "prune":
-		age := fs.String("older-than", "30d", "delete replay-only artifacts older than this (e.g. 30d, 72h)")
-		yes := fs.Bool("yes", false, "apply; without it only report what would be deleted")
-		if fs.Parse(args) != nil {
-			return 2
-		}
-		d, err := parseAge(*age)
-		if err != nil {
-			fmt.Fprintln(stderr, "harness local prune:", err)
-			return 2
-		}
-		r, err := localapp.Prune(*data, d, !*yes)
-		if err != nil {
-			fmt.Fprintln(stderr, "harness local prune:", err)
-			return 1
-		}
-		verb := "deleted"
-		if r.DryRun {
-			verb = "would delete"
-		}
-		fmt.Fprintf(stdout, "%s %d files (%s): model prompts, raw responses and manifests older than %s. Results, steps, tool output, memories and event logs are kept.\n",
-			verb, r.Files, localapp.FormatBytes(r.Bytes), *age)
-		if r.DryRun && r.Files > 0 {
-			fmt.Fprintln(stdout, "re-run with -yes to apply")
-		}
-		return 0
+	case "merge", "backup", "restore", "prune", "archive":
+		return localcli.Storage(ctx, sub, args, *data, stdout, stderr)
 	}
 	fmt.Fprintf(stderr, "harness local: unknown command %q\n%s", sub, localSubUsage)
 	return 2
-}
-
-// parseAge accepts Go durations and a "d" (days) suffix.
-func parseAge(s string) (time.Duration, error) {
-	if n, ok := strings.CutSuffix(s, "d"); ok {
-		days, err := strconv.Atoi(n)
-		if err != nil || days <= 0 {
-			return 0, fmt.Errorf("invalid age %q", s)
-		}
-		return time.Duration(days) * 24 * time.Hour, nil
-	}
-	d, err := time.ParseDuration(s)
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("invalid age %q (use 30d or 72h)", s)
-	}
-	return d, nil
 }
 
 func localDoctor(ctx context.Context, data, addr string, offline bool, getenv func(string) string, out io.Writer) int {
