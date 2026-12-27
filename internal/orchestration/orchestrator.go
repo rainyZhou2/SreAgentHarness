@@ -192,14 +192,23 @@ func (o *Orchestrator) runQueue(ctx context.Context, q work.Queue) {
 	slots := make(chan struct{}, lim.Concurrency)
 	var inflight sync.WaitGroup
 	defer inflight.Wait()
+	var backoff cpkit.PollBackoff
 	t := time.NewTicker(o.Poll)
 	defer t.Stop()
 	for {
 		if free := cap(slots) - len(slots); free > 0 {
 			works, err := o.Store.ClaimQueue(ctx, o.Owner, q, o.now(), o.Lease, min(free, lim.Batch))
-			if err != nil && ctx.Err() == nil {
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				o.log().Warn("work orchestrator claim failed", "queue", q, "err", err)
+				if backoff.Wait(ctx, o.Poll) != nil {
+					return
+				}
+				continue
 			}
+			backoff.Reset()
 			for _, w := range works {
 				slots <- struct{}{}
 				inflight.Add(1)

@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"time"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/notify"
 )
@@ -33,19 +34,28 @@ type Publisher struct {
 }
 
 func (p *Publisher) Run(ctx context.Context) error {
-	if p.Interval == 0 {
+	if p.Interval <= 0 {
 		p.Interval = 100 * time.Millisecond
 	}
-	if p.Batch == 0 {
+	if p.Batch <= 0 {
 		p.Batch = 100
 	}
+	var backoff cpkit.PollBackoff
 	t := time.NewTicker(p.Interval)
 	defer t.Stop()
 	for {
 		n, err := p.Tick(ctx)
-		if err != nil && ctx.Err() == nil {
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			p.Log.Error("outbox publish", "err", err)
+			if err := backoff.Wait(ctx, p.Interval); err != nil {
+				return err
+			}
+			continue
 		}
+		backoff.Reset()
 		if n == p.Batch {
 			continue // backlog: drain without waiting
 		}
