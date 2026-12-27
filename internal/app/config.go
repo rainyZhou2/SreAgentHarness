@@ -28,9 +28,10 @@ import (
 // variables; everything pluggable is selected here. ${VAR} references are
 // expanded from the environment, so secrets need not live in the file.
 type File struct {
-	Settings plugin.Settings `json:"settings"`
-	Models   ModelSettings   `json:"models"`
-	Strategy StrategyConfig  `json:"strategy"`
+	Lifecycle []LifecycleConfig `json:"lifecycle,omitempty"`
+	Settings  plugin.Settings   `json:"settings"`
+	Models    ModelSettings     `json:"models"`
+	Strategy  StrategyConfig    `json:"strategy"`
 	// Plugins maps a kind (see GET /api/admin/plugins) to its plugin specs.
 	// A kind present here replaces the environment-derived default for that
 	// kind; kinds left out keep their defaults.
@@ -192,6 +193,9 @@ func merge(base, f File) (File, error) {
 		known[k.Name] = true
 	}
 	out := base
+	if f.Lifecycle != nil {
+		out.Lifecycle = f.Lifecycle
+	}
 	if out.Plugins == nil {
 		out.Plugins = map[string]plugin.Specs{}
 	} else {
@@ -351,6 +355,9 @@ func loadConfig(e Env, path string) (File, error) {
 	}
 	cfg, err := LoadFile(path, base)
 	if err != nil {
+		return File{}, err
+	}
+	if err := validateLifecycle(cfg.Lifecycle, workengine.FlagsFromEnv(e)); err != nil {
 		return File{}, err
 	}
 	if backend := e("HARNESS_ARTIFACT_BACKEND"); backend != "" {

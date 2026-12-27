@@ -226,12 +226,14 @@ func Run(ctx context.Context, mode string, getenv func(string) string, log *slog
 
 // App is an assembled harness process.
 type App struct {
-	Mode    string
-	Host    *plugin.Host
-	Store   *pg.Store
-	Server  *api.Server
-	Handler http.Handler
-	Config  File
+	sources   lifecycleSources
+	lifecycle []func(context.Context) error
+	Mode      string
+	Host      *plugin.Host
+	Store     *pg.Store
+	Server    *api.Server
+	Handler   http.Handler
+	Config    File
 
 	env              Env
 	log              *slog.Logger
@@ -394,6 +396,9 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		if _, err := plugin.BuildAll(ctx, plugin.WorkExt, h, specs["work_extension"]); err != nil {
 			return nil, err
 		}
+	}
+	if err := a.observationSources(control.GetWork); err != nil {
+		return nil, err
 	}
 	if err := applyToolOverlays(h.Tools, cfgFile.ToolOverlays, log); err != nil {
 		return nil, err
@@ -815,6 +820,9 @@ func (a *App) Run(ctx context.Context) error {
 		g.Go(func() error {
 			return (&scheduler.Publisher{Store: a.work.Outbox, Broker: a.broker, Log: log.With("component", "work_outbox")}).Run(ctx)
 		})
+		for _, run := range a.lifecycle {
+			g.Go(func() error { return run(ctx) })
+		}
 		for _, d := range a.sinks {
 			g.Go(func() error { return d.Run(ctx) })
 		}
@@ -925,7 +933,7 @@ func (a *App) buildWork(ctx context.Context, control *cpsql.Store, srv *api.Serv
 	}
 	eng.AttachContext(a.envGatherer)
 	a.work = eng
-	return nil
+	return a.buildLifecycle()
 }
 
 // buildRevision is the VCS revision and Go version embedded by the toolchain.
