@@ -259,12 +259,11 @@ export function Composer() {
 
   function detectSlash(value: string, caret: number): SlashState | null {
     const before = value.slice(0, caret);
-    const match = /(?:^|\s)\/([\p{L}\p{N}_-]*)$/u.exec(before);
+    const match = /(?:^|\s)\/([\p{L}\p{N}_.-]*)$/u.exec(before);
     if (!match) {
       return null;
     }
-    const token = match[0];
-    const start = caret - token.length + (token.startsWith(" ") ? 1 : 0);
+    const start = caret - match[1].length - 1;
     return { start, end: caret, query: match[1] ?? "" };
   }
 
@@ -272,7 +271,7 @@ export function Composer() {
     if (!slash) {
       return;
     }
-    const insertion = item.kind === "skill" ? `/${item.name} ` : `use ${item.name} {}`;
+    const insertion = item.kind === "skill" ? `/${item.name} ` : `use ${item.name} ${item.arguments}`;
     const next = draft.slice(0, slash.start) + insertion + draft.slice(slash.end);
     setDraft(draftKey, next);
     setSlash(null);
@@ -280,7 +279,8 @@ export function Composer() {
       const element = textareaRef.current;
       if (element) {
         element.focus();
-        const caret = slash.start + insertion.length;
+        const slot = item.kind === "tool" ? insertion.indexOf('""') : -1;
+        const caret = slash.start + (slot < 0 ? insertion.length : slot + 1);
         element.setSelectionRange(caret, caret);
       }
     }, 0);

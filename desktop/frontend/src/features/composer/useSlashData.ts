@@ -14,6 +14,7 @@ export interface SlashTool {
   name: string;
   description: string;
   risk: string;
+  arguments: string;
 }
 
 export type SlashItem = SlashSkill | SlashTool;
@@ -36,10 +37,29 @@ function parseSkills(raw: unknown): SlashSkill[] {
       kind: "skill",
       name: item.name,
       description: typeof spec.description === "string" ? spec.description : "",
-      manual: spec.manual === true,
+      manual: spec.mode === "manual",
     });
   }
   return out;
+}
+
+function argumentTemplate(tool: ToolInfo): string {
+  let schema = tool.input_schema;
+  if (typeof schema === "string") {
+    try {
+      schema = JSON.parse(schema);
+    } catch {
+      schema = undefined;
+    }
+  }
+  let keys: unknown[] = [];
+  if (isRecord(schema)) {
+    if (Array.isArray(schema.required)) keys = schema.required;
+    else if (isRecord(schema.properties)) keys = Object.keys(schema.properties).slice(0, 2);
+  }
+  if (!keys.length && tool.target_arg) keys = tool.target_arg.split(",");
+  const names = keys.filter((key): key is string => typeof key === "string" && !!key.trim());
+  return JSON.stringify(Object.fromEntries(names.slice(0, 64).map((key) => [key.trim(), ""])));
 }
 
 export function useSlashData(extensions: unknown, tools: ToolInfo[] | undefined) {
@@ -51,6 +71,7 @@ export function useSlashData(extensions: unknown, tools: ToolInfo[] | undefined)
         kind: "tool",
         name: tool.name,
         description: tool.description ?? "",
+        arguments: argumentTemplate(tool),
         risk: tool.risk ?? "",
       });
     }

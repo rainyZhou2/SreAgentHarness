@@ -34,6 +34,8 @@ interface UiState {
   approvalsOpen: boolean;
   worksOpen: boolean;
   toolsOpen: boolean;
+  graphRef?: string;
+  openGraph: (ref: string) => void;
   memoryOpen: boolean;
   notice: string | null;
   drafts: Record<string, string>;
@@ -135,8 +137,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   closeApprovals: () => set({ approvalsOpen: false }),
   openWorks: () => set({ worksOpen: true }),
   closeWorks: () => set({ worksOpen: false }),
-  openTools: () => set({ toolsOpen: true }),
-  closeTools: () => set({ toolsOpen: false }),
+  openTools: () => set({ toolsOpen: true, graphRef: undefined }),
+  openGraph: (ref) => set({ toolsOpen: true, graphRef: ref }),
+  closeTools: () => set({ toolsOpen: false, graphRef: undefined }),
   openMemory: () => set({ memoryOpen: true }),
   closeMemory: () => set({ memoryOpen: false }),
   showNotice: (notice) => set({ notice }),

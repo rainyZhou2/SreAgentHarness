@@ -39,7 +39,7 @@ describe("Composer", () => {
           {
             name: "deploy-check",
             enabled: true,
-            spec: { description: "Check a deployment", manual: true },
+            spec: { description: "Check a deployment", mode: "manual" },
           },
         ],
       }),
@@ -58,6 +58,21 @@ describe("Composer", () => {
         "/deploy-check ",
       );
     });
+  });
+
+  it("preserves multiline input and suggests required arguments for dotted tool names", async () => {
+    installMockBridge({
+      Tools: async () => ({ tools: [{
+        name: "metrics.query", enabled: true,
+        input_schema: { type: "object", required: ["query", "range"] },
+      }] }),
+    });
+    renderComposer();
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+    fireEvent.change(input, { target: { value: "Investigate\n/metrics.q" } });
+    fireEvent.mouseDown(await screen.findByRole("option", { name: /metrics.query/ }));
+    await waitFor(() => expect(input.value).toBe('Investigate\nuse metrics.query {"query":"","range":""}'));
+    await waitFor(() => expect(input.selectionStart).toBe(input.value.indexOf('""') + 1));
   });
 
   it("shows the current goal and run metrics above the composer", async () => {

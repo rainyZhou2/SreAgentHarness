@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 
+import { subscribeRuntimeEvent } from "../bridge/events";
 import { useI18n } from "../i18n/I18nProvider";
 import { Icon } from "../components/ui/Icon";
 import { useUiStore } from "../state/uiStore";
@@ -26,10 +27,21 @@ export function AppShell() {
   const approvalsOpen = useUiStore((state) => state.approvalsOpen);
   const worksOpen = useUiStore((state) => state.worksOpen);
   const toolsOpen = useUiStore((state) => state.toolsOpen);
+  const graphRef = useUiStore((state) => state.graphRef);
   const memoryOpen = useUiStore((state) => state.memoryOpen);
   const notice = useUiStore((state) => state.notice);
   const clearNotice = useUiStore((state) => state.clearNotice);
   const setCurrentSession = useUiStore((state) => state.setCurrentSession);
+
+  useEffect(() => subscribeRuntimeEvent("approvals:open", (payload) => {
+    const session = payload && typeof payload === "object" && "session_id" in payload ? payload.session_id : null;
+    if (typeof session === "string" && session) {
+      useUiStore.getState().closeApprovals();
+      setCurrentSession(session);
+    } else {
+      useUiStore.getState().openApprovals();
+    }
+  }), [setCurrentSession]);
 
   useEffect(() => {
     if (notice === null) {
@@ -77,7 +89,7 @@ export function AppShell() {
       {settingsSection ? <SettingsDialog initialSection={settingsSection} /> : null}
       {worksOpen ? <WorksInbox /> : null}
       {approvalsOpen ? <ApprovalInbox /> : null}
-      {toolsOpen ? <SkillsToolsDialog /> : null}
+      {toolsOpen ? <SkillsToolsDialog initialGraphRef={graphRef} /> : null}
       {memoryOpen ? <MemoryDialog /> : null}
       {notice ? (
         <div className="app-notice" role="status">
