@@ -75,14 +75,22 @@ func (s *Service) RunExperiment(ctx context.Context, tenant, actionID, objective
 }
 
 func breachedRatio(w work.Work, objective string, observed float64) (float64, bool) {
-	if w.Kind != work.KindIncident || w.Goal.Success == nil || !(observed > 0 && observed <= 1) {
+	o, ok := ratioObjective(w, objective)
+	if !ok || !(observed > 0 && observed <= 1) {
 		return 0, false
+	}
+	return o.Metric.Threshold, observed > o.Metric.Threshold
+}
+
+func ratioObjective(w work.Work, objective string) (outcome.Objective, bool) {
+	if w.Kind != work.KindIncident || w.Goal.Success == nil {
+		return outcome.Objective{}, false
 	}
 	for _, o := range w.Goal.Success.AllOf {
 		if o.ID == objective && o.Kind == outcome.KindMetric && o.Metric != nil && !o.Optional {
 			m := o.Metric
-			return m.Threshold, m.Operator == outcome.OpLTE && m.Threshold >= 0 && observed > m.Threshold
+			return o, m.Operator == outcome.OpLTE && m.Threshold >= 0 && m.Threshold < 1
 		}
 	}
-	return 0, false
+	return outcome.Objective{}, false
 }

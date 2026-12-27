@@ -1824,8 +1824,13 @@ func (d *driver) succeed(ev *outcome.Evaluation) step {
 	if d.w.Template.RepeatFrom != "" {
 		return d.completeCycle(ev)
 	}
-	return step{m: work.Mutation{Status: statusPtr(work.StatusSucceeded), Reason: strPtr("goal satisfied"), Outcome: ev,
-		Stage: intPtr(len(d.w.Template.Stages)), ClearState: true, CancelAllWatches: true}}
+	m := work.Mutation{Status: statusPtr(work.StatusSucceeded), Reason: strPtr("goal satisfied"), Outcome: ev,
+		Stage: intPtr(len(d.w.Template.Stages)), ClearState: true, CancelAllWatches: true}
+	if d.w.Template.RequireFailback && d.w.Kind == work.KindRequest {
+		m.Events = []work.NewEvent{{Type: "work.lifecycle.closed", CorrelationKey: fmt.Sprint(d.w.Generation), CausationID: ev.ID,
+			Payload: lifecycleProgress{Generation: d.w.Generation, Phase: "accepted", Verdict: "passed"}}}
+	}
+	return step{m: m}
 }
 
 func (d *driver) completeCycle(ev *outcome.Evaluation) step {
