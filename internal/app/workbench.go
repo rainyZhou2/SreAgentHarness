@@ -22,6 +22,7 @@ import (
 )
 
 const workBenchUsage = `usage:
+  harness work-bench blind-http [-rounds 1] [-seed 71] [-model alias] [-business] [-out report.json]
   harness work-bench run <case.json|dir> [-baseline summary.json] [-out results.json] [-write-baseline summary.json]
   harness work-bench compare <case.json> -variants <variants.json> [-live decision.json] [-out comparison.json]
   harness work-bench split <case.json|dir> -by <incident_batch|cutoff_time|region|version> [-holdout v1,v2] [-cutoff RFC3339] [-ratio 0.3] [-evidence-cutoff 15m] [-out split.json]
@@ -75,6 +76,13 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	fs.IntVar(&lo.Concurrency, "concurrency", lo.Concurrency, "load: concurrent clients")
 	fs.IntVar(&lo.Replicas, "replicas", lo.Replicas, "load: orchestrator replicas")
 	cmd, rest := args[0], args[1:]
+	var blind workbench.BlindOptions
+	if cmd == "blind-http" {
+		fs.IntVar(&blind.Rounds, "rounds", 1, "rounds of seven fault trials (1-16)")
+		fs.Uint64Var(&blind.Seed, "seed", 71, "fault ordering and partial outage seed")
+		fs.StringVar(&blind.Model, "model", "", "explicit model name on the configured benchmark gateway")
+		fs.BoolVar(&blind.Business, "business", false, "check a second shard and response content before confirming recovery")
+	}
 	var path string
 	if (cmd == "run" || cmd == "compare" || cmd == "playback" || cmd == "split" || cmd == "report" || cmd == "reliability") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
 		path, rest = rest[0], rest[1:]
@@ -92,6 +100,31 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	}
 	runner := &workbench.Runner{}
 	switch cmd {
+	case "blind-http":
+		if fs.NArg() != 0 || *live != "" || *variants != "" {
+			fmt.Fprintln(stderr, workBenchUsage)
+			return 2
+		}
+		if blind.Model != "" {
+			gen, closeClient, err := benchGateway([]workbench.Variant{{Model: blind.Model}}, getenv)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 2
+			}
+			defer closeClient()
+			blind.Generator = gen
+		}
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+		defer cancel()
+		report, err := workbench.RunBlindHTTP(ctx, blind)
+		if err == nil {
+			err = emit(report)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		return 0
 	case "reliability":
 		if path == "" || fs.NArg() != 0 {
 			fmt.Fprintln(stderr, workBenchUsage)

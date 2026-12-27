@@ -59,3 +59,25 @@ func TestWorkBenchCLI(t *testing.T) {
 		t.Errorf("replay without a database: %d", code)
 	}
 }
+
+func TestBlindComparisonCLI(t *testing.T) {
+	var out, stderr bytes.Buffer
+	env := func(k string) string { return "" }
+	for _, business := range []bool{false, true} {
+		out.Reset()
+		args := []string{"blind-http", "-rounds", "1", "-seed", "75", fmt.Sprintf("-business=%t", business)}
+		if code := WorkBench(t.Context(), args, env, &out, &stderr); code != 0 {
+			t.Fatal(code, stderr.String())
+		}
+		var result workbench.BlindReport
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Trials) != 7 || result.Success.Count != 2 || result.Missed.Count != 1 || business != (result.FalseRecovery.Count == 0) {
+			t.Fatal(result)
+		}
+	}
+	if WorkBench(t.Context(), []string{"blind-http", "-model", "unknown"}, env, &out, &stderr) == 0 {
+		t.Fatal("live comparison silently used baseline")
+	}
+}
