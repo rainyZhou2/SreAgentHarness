@@ -18,13 +18,13 @@ import (
 // no migration. When one does, bump SchemaVersion and append a function to
 // schemaMigrations: it upgrades from version index+1 to index+2. An upgrade
 // first takes a consistent SQLite snapshot; old binaries reject the new version.
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 // currentSchema is SchemaVersion; a variable so tests can simulate a later build.
 var currentSchema = SchemaVersion
 
 // schemaMigrations[i] upgrades version i+1 to i+2 inside the version transaction.
-var schemaMigrations = []func(context.Context, *sql.Tx, string) error{migrateLocalEvents, migrateMemoryGovernance, migrateSearch, migrateHistory}
+var schemaMigrations = []func(context.Context, *sql.Tx, string) error{migrateLocalEvents, migrateMemoryGovernance, nil, migrateHistory, migrateRecall}
 
 // ErrNewerSchema marks a database written by a newer harness.
 var ErrNewerSchema = errors.New("local database was written by a newer harness")
@@ -131,6 +131,10 @@ func ensureSchema(db *sql.DB, path string) (*Upgrade, error) {
 	}
 	defer tx.Rollback()
 	for v := cur; v < currentSchema; v++ {
+		// v6 rebuilds the derived search index directly from memory objects.
+		if v == 3 && currentSchema >= 6 {
+			continue
+		}
 		if v-1 >= len(schemaMigrations) || schemaMigrations[v-1] == nil {
 			return nil, fmt.Errorf("no migration from schema v%d", v)
 		}

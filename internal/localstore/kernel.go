@@ -882,13 +882,6 @@ func (s *Store) finishParentLocked(child domain.Run, status, resultRef, errMsg s
 	}
 }
 
-func max(a, b time.Duration) time.Duration {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func (e effectRec) matches(l domain.Lease, target string) bool {
 	return e.TenantID == l.TenantID && e.RunID == l.RunID && e.StepID == l.StepID && e.Target == target
 }

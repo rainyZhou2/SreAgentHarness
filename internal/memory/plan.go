@@ -49,7 +49,7 @@ func (r *Retriever) PlanMemories(ctx context.Context, tenantID, goal string, ser
 		}
 	}
 	cands, err := r.Store.MemoryCandidates(ctx, CandidateQuery{TenantID: tenantID, Services: services, Text: goal,
-		EmbeddingModel: descriptor.Model, EmbeddingDescriptor: descriptor, MaxSensitivity: "internal", Shards: shards, Limit: 300})
+		QueryEmbedding: q, EmbeddingModel: descriptor.Model, EmbeddingDescriptor: descriptor, MaxSensitivity: "internal", Shards: shards, Limit: 300})
 	if err != nil {
 		return nil, domain.Retryable(err, 0)
 	}

@@ -109,6 +109,11 @@ func (s *Store) commitBufferLocked(ctx context.Context, buf *stateBuf) error {
 		if _, err := tx.ExecContext(ctx, query, op.kind, op.id, op.parent, op.seq, op.data); err != nil {
 			return fmt.Errorf("persist %s: %w", op.kind, err)
 		}
+		if op.kind == "memory" {
+			if err := indexMemory(ctx, tx, s.memories[op.id]); err != nil {
+				return fmt.Errorf("index memory: %w", err)
+			}
+		}
 	}
 	for key := range buf.dels {
 		kind, id := splitObjectKey(key)

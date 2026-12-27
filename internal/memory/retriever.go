@@ -20,6 +20,7 @@ type CandidateQuery struct {
 	Services            []string
 	IncidentID          string
 	Text                string
+	QueryEmbedding      []float32 `json:"-"`
 	EmbeddingModel      string
 	EmbeddingDescriptor EmbeddingDescriptor
 	MaxSensitivity      string // public | internal | restricted
@@ -162,7 +163,7 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 		}
 	}
 	cands, err := r.Store.MemoryCandidates(ctx, CandidateQuery{TenantID: tenantID, Services: services,
-		IncidentID: incident, Text: query, EmbeddingModel: descriptor.Model, EmbeddingDescriptor: descriptor, MaxSensitivity: "internal",
+		IncidentID: incident, Text: query, QueryEmbedding: queryEmbedding, EmbeddingModel: descriptor.Model, EmbeddingDescriptor: descriptor, MaxSensitivity: "internal",
 		Shards: shards, Limit: 500})
 	if err != nil {
 		return SearchResult{}, domain.Retryable(err, 0)

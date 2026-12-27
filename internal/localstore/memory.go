@@ -2,7 +2,6 @@ package localstore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -81,29 +80,28 @@ func (s *Store) CreateMemory(ctx context.Context, m memory.NewMemory) (memory.Me
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return createLocked(ctx, s, func() (memory.Memory, bool, error) {
-		for _, rec := range s.memories {
-			cur := rec.Mem
-			if cur.TenantID == m.TenantID && cur.Scope == m.Scope && cur.ScopeID == m.ScopeID &&
-				cur.ContentHash == m.ContentHash && cur.Status != memory.Revoked && cur.Status != memory.Superseded {
-				return s.reinforceLocked(rec, m.SourceRefs), false, nil
-			}
+		duplicate, found, err := s.sameContent(ctx, m.TenantID, m.Scope, m.ScopeID, m.ContentHash, "")
+		if err != nil {
+			return memory.Memory{}, false, err
 		}
-		// A near-identical memory with the same subject is reinforced instead
-		// of duplicated (newest first, at least as validated as the new one).
-		var near *memoryRec
-		for _, rec := range s.memories {
-			cur := rec.Mem
-			if cur.TenantID != m.TenantID || cur.Scope != m.Scope || cur.ScopeID != m.ScopeID || cur.Subject != m.Subject ||
-				memory.StatusRank(cur.Status) < 0 || memory.StatusRank(cur.Status) < memory.StatusRank(m.Status) {
-				continue
-			}
-			if memory.NearDuplicate(m, cur, rec.Embeddings[newMemoryEmbeddingKey(m)]) && (near == nil || cur.UpdatedAt.After(near.Mem.UpdatedAt)) {
-				r := rec
-				near = &r
-			}
+		if found {
+			return s.reinforceLocked(duplicate, m.SourceRefs), false, nil
 		}
-		if near != nil {
-			return s.reinforceLocked(*near, m.SourceRefs), false, nil
+		key := newMemoryEmbeddingKey(m)
+		var near memoryRec
+		err = s.visitMemories(ctx, memoriesBySubject, func(rec memoryRec) bool {
+			rank := memory.StatusRank(rec.Mem.Status)
+			if rank >= 0 && rank >= memory.StatusRank(m.Status) && memory.NearDuplicate(m, rec.Mem, rec.Embeddings[key]) {
+				near = rec
+				return false
+			}
+			return true
+		}, m.TenantID, m.Scope, m.ScopeID, m.Subject)
+		if err != nil {
+			return memory.Memory{}, false, err
+		}
+		if near.Mem.ID != "" {
+			return s.reinforceLocked(near, m.SourceRefs), false, nil
 		}
 		now := now()
 		mem := memory.Memory{ID: newID(), TenantID: m.TenantID, Scope: m.Scope, ScopeID: m.ScopeID, Type: m.Type,
@@ -115,7 +113,7 @@ func (s *Store) CreateMemory(ctx context.Context, m memory.NewMemory) (memory.Me
 			EmbeddingVersion: m.EmbeddingDescriptor.Version, Applicability: m.Applicability}
 		memory.ApplyOwnerPreferencePublication(&mem, now)
 		rec := memoryRec{Mem: mem, ACL: initialMemoryACL(m, mem.ID)}
-		if key := newMemoryEmbeddingKey(m); len(m.Embedding) > 0 && key != "" {
+		if len(m.Embedding) > 0 && key != "" {
 			rec.Embeddings = map[string][]float32{key: m.Embedding}
 			if m.EmbeddingDescriptor.Valid() {
 				rec.EmbeddingDescriptors = map[string]memory.EmbeddingDescriptor{key: m.EmbeddingDescriptor}
@@ -143,21 +141,20 @@ func (s *Store) reinforceLocked(rec memoryRec, sources []string) memory.Memory {
 var _ memory.Updater = (*Store)(nil)
 var _ memory.PersonalStore = (*Store)(nil)
 
-func (s *Store) LiveMemoryBySubject(_ context.Context, tenantID, scope, scopeID, subject string) (memory.Memory, bool, error) {
+func (s *Store) LiveMemoryBySubject(ctx context.Context, tenantID, scope, scopeID, subject string) (memory.Memory, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var best memory.Memory
 	found := false
-	for _, rec := range s.memories {
-		m := rec.Mem
-		if m.TenantID != tenantID || m.Scope != scope || m.ScopeID != scopeID || m.Subject != subject ||
-			memory.StatusRank(m.Status) < 0 {
-			continue
+	err := s.visitMemories(ctx, memoriesBySubject, func(rec memoryRec) bool {
+		rank := memory.StatusRank(rec.Mem.Status)
+		if rank >= 0 && (!found || rank > memory.StatusRank(best.Status)) {
+			best, found = rec.Mem, true
 		}
-		if !found || memory.StatusRank(m.Status) > memory.StatusRank(best.Status) ||
-			(memory.StatusRank(m.Status) == memory.StatusRank(best.Status) && m.UpdatedAt.After(best.UpdatedAt)) {
-			best, found = m, true
-		}
+		return rank < memory.StatusRank(memory.Approved)
+	}, tenantID, scope, scopeID, subject)
+	if err != nil {
+		return memory.Memory{}, false, err
 	}
 	return best, found, nil
 }
@@ -182,11 +179,12 @@ func (s *Store) UpdateMemory(ctx context.Context, r memory.Revision) (memory.Mem
 		if p.ContentHash == cur.ContentHash && p.Title == cur.Title {
 			return cur, nil
 		}
-		for id, o := range s.memories {
-			if id != cur.ID && o.Mem.TenantID == cur.TenantID && o.Mem.Scope == cur.Scope && o.Mem.ScopeID == cur.ScopeID &&
-				o.Mem.ContentHash == p.ContentHash && o.Mem.Status != memory.Revoked && o.Mem.Status != memory.Superseded {
-				return memory.Memory{}, &domain.RejectedError{Reason: "duplicate_content_of_" + id}
-			}
+		duplicate, found, err := s.sameContent(ctx, cur.TenantID, cur.Scope, cur.ScopeID, p.ContentHash, cur.ID)
+		if err != nil {
+			return memory.Memory{}, err
+		}
+		if found {
+			return memory.Memory{}, &domain.RejectedError{Reason: "duplicate_content_of_" + duplicate.Mem.ID}
 		}
 		cur.Title, cur.Content, cur.ContentRef, cur.ContentHash = p.Title, p.Content, p.ContentRef, p.ContentHash
 		updatedAt := now()
@@ -229,17 +227,16 @@ func (s *Store) PersonalMemories(ctx context.Context, tenantID, userID string, l
 		limit = memory.MaxPersonalMemories
 	}
 	var out []memory.Memory
-	for _, rec := range s.memories {
+	at := now()
+	err := s.visitMemories(ctx, "SELECT id FROM memory_keys WHERE tenant=? AND scope='user' AND owner=? ORDER BY updated DESC,id DESC", func(rec memoryRec) bool {
 		m := rec.Mem
-		if m.TenantID == tenantID && m.Scope == "user" && m.ScopeID == userID &&
-			memory.RecallStatus(m.Status, m.Type) && s.memoryReadableLocked(ctx, rec) &&
-			(m.ExpiresAt == nil || m.ExpiresAt.After(now())) {
+		if memory.RecallStatus(m.Status, m.Type) && s.memoryReadableLocked(ctx, rec) && (m.ExpiresAt == nil || m.ExpiresAt.After(at)) {
 			out = append(out, m)
 		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
-	if len(out) > limit {
-		out = out[:limit]
+		return len(out) < limit
+	}, tenantID, userID)
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -331,10 +328,11 @@ func (s *Store) ListMemories(ctx context.Context, tenantID string, f contracts.M
 func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) ([]memory.Candidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 500
+	if q.Limit <= 0 || q.Limit > 500 {
+		q.Limit = 500
 	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	allowed := map[string]bool{"public": true, "internal": true}
 	if q.MaxSensitivity == "restricted" {
 		allowed["restricted"] = true
@@ -349,55 +347,43 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 	for _, sh := range q.Shards {
 		shards[sh] = true
 	}
-	text := strings.ToLower(strings.TrimSpace(q.Text))
-	// Tokenize splits CJK text into bigrams, so Chinese queries match by part.
-	terms := uniqueTerms(memory.Tokenize(text), 32)
-	matches, err := s.searchMemory(ctx, q.TenantID, terms)
-	if err != nil {
-		return nil, err
-	}
 	embeddingKey := q.EmbeddingDescriptor.Key()
 	if embeddingKey == "" {
 		embeddingKey = q.EmbeddingModel
 	}
-	var out []memory.Candidate
-	for _, rec := range s.memories {
+	at := now()
+	eligible := func(rec memoryRec) bool {
 		m := rec.Mem
 		if m.TenantID != q.TenantID || !memory.RecallStatus(m.Status, m.Type) || !allowed[m.Sensitivity] ||
 			!s.memoryReadableLocked(ctx, rec) {
-			continue
+			return false
 		}
-		if m.ExpiresAt != nil && !m.ExpiresAt.After(now()) {
-			continue
+		if m.ExpiresAt != nil && !m.ExpiresAt.After(at) {
+			return false
 		}
 		switch m.Scope {
 		case "organization", "agent":
 		case "service":
 			if !services[m.ScopeID] {
-				continue
+				return false
 			}
 		case "incident":
 			if q.IncidentID == "" || m.ScopeID != q.IncidentID {
-				continue
+				return false
 			}
 		default:
-			continue
+			return false
 		}
+		return true
+	}
+	return s.recall(ctx, q, eligible, func(rec memoryRec) memory.Candidate {
+		m := rec.Mem
 		shardWeight := 1.0
 		if len(shards) > 0 {
 			shardWeight = 0
 			for _, sh := range s.shards[m.ID] {
 				if shards[sh.ShardKey] && sh.Weight > shardWeight {
 					shardWeight = sh.Weight
-				}
-			}
-		}
-		rank := 0.0
-		if text != "" && (matches == nil || matches[m.ID]) {
-			hay := strings.ToLower(m.Title + "\n" + m.Content + "\n" + m.Subject)
-			for _, term := range terms {
-				if strings.Contains(hay, term) {
-					rank++
 				}
 			}
 		}
@@ -409,18 +395,8 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 				m.EmbeddingDescriptor = legacy
 			}
 		}
-		out = append(out, memory.Candidate{Memory: m, FTSRank: rank, ShardWeight: shardWeight})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].FTSRank == out[j].FTSRank {
-			return out[i].UpdatedAt.After(out[j].UpdatedAt)
-		}
-		return out[i].FTSRank > out[j].FTSRank
+		return memory.Candidate{Memory: m, ShardWeight: shardWeight}
 	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
 }
 
 func (s *Store) PutServiceDependency(ctx context.Context, tenantID, service, dependsOn, relation string) error {
@@ -677,8 +653,6 @@ func containsString(xs []string, want string) bool {
 	return false
 }
 
-var _ = json.Marshal
-
 func uniqueTerms(in []string, max int) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -696,7 +670,7 @@ func uniqueTerms(in []string, max int) []string {
 
 var _ memory.IndexStore = (*Store)(nil)
 
-func (s *Store) MemoriesToIndex(_ context.Context, descriptor memory.EmbeddingDescriptor, limit int) ([]memory.IndexItem, error) {
+func (s *Store) MemoriesToIndex(ctx context.Context, descriptor memory.EmbeddingDescriptor, limit int) ([]memory.IndexItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !descriptor.Valid() {
@@ -704,22 +678,26 @@ func (s *Store) MemoriesToIndex(_ context.Context, descriptor memory.EmbeddingDe
 	}
 	key := descriptor.Key()
 	var out []memory.IndexItem
-	for _, rec := range s.memories {
+	if limit <= 0 {
+		return nil, nil
+	}
+	limit = min(limit, 1000)
+	err := s.visitMemories(ctx, "SELECT id FROM memory_keys ORDER BY id", func(rec memoryRec) bool {
 		m := rec.Mem
 		switch m.Status {
 		case memory.StatusCandidate, memory.Verified, memory.Approved, memory.Contested, memory.Stale:
 		default:
-			continue
+			return true
 		}
 		if _, ok := rec.Embeddings[key]; ok {
-			continue
+			return true
 		}
 		out = append(out, memory.IndexItem{TenantID: m.TenantID, ID: m.ID, Version: m.Version, Title: m.Title,
 			Content: m.Content, Subject: m.Subject, NeedEmbedding: true})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	if len(out) > limit {
-		out = out[:limit]
+		return len(out) < limit
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
