@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/action"
@@ -31,6 +32,12 @@ import (
 var t0 = time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
 
 func forEachStore(t *testing.T, fn func(t *testing.T, s *Store)) {
+	t.Helper()
+	runStoreContract(t, false, fn)
+}
+
+// Cross-tenant scans must not compete with recovery rows from other tests.
+func runStoreContract(t *testing.T, isolated bool, fn func(t *testing.T, s *Store)) {
 	t.Run("sqlite", func(t *testing.T) {
 		s, err := OpenSQLite(filepath.Join(t.TempDir(), "cp.db"))
 		if err != nil {
@@ -50,6 +57,25 @@ func forEachStore(t *testing.T, fn func(t *testing.T, s *Store)) {
 			t.Fatal(err)
 		}
 		defer pool.Close()
+		if isolated {
+			admin := pool
+			schema := pgx.Identifier{"contract_" + cpkit.NewID()}.Sanitize()
+			if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if _, err := admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+					t.Error(err)
+				}
+			}()
+			cfg := admin.Config()
+			cfg.ConnConfig.RuntimeParams["search_path"] = schema
+			pool, err = pgxpool.NewWithConfig(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+		}
 		if err := migrations.Apply(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
@@ -488,7 +514,7 @@ func TestWorldAsOf(t *testing.T) {
 
 // T10/T24: action records, plan dedup, CAS, target locks.
 func TestActionStore(t *testing.T) {
-	forEachStore(t, func(t *testing.T, s *Store) {
+	runStoreContract(t, true, func(t *testing.T, s *Store) {
 		ctx, tn := context.Background(), tenant()
 		w := mustCreate(t, s, tn)
 		if _, err := s.ApplyWork(ctx, work.Mutation{TenantID: tn, WorkID: w.ID, ExpectedVersion: w.Version,

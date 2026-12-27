@@ -231,26 +231,44 @@ func adjudicate(scope DecisionScope, envs []ResultEnvelope, ledger []Record, at 
 		h.Status = d.HypothesisStatus()
 		out = append(out, *h)
 	}
-	if err := ValidateDecisionBatch(out); err != nil {
+	if _, err := DecisionAuditParts(out); err != nil {
 		return syn, nil, err
 	}
 	return syn, out, nil
 }
 
-// ValidateDecisionBatch reserves space for the Work audit event envelope.
-func ValidateDecisionBatch(hypotheses []Hypothesis) error {
-	decisions := make([]*DecisionVerdict, 0, len(hypotheses))
+// DecisionAuditParts keeps each verdict replayable in one event and bounds
+// the aggregate write amplification of a single Work transaction.
+func DecisionAuditParts(hypotheses []Hypothesis) ([][]*DecisionVerdict, error) {
+	const maxBytes, maxParts = 48 << 10, 8
+	parts := [][]*DecisionVerdict{{}}
+	size := 2
 	for _, h := range hypotheses {
-		decisions = append(decisions, h.Decision)
+		if h.Decision == nil {
+			return nil, fmt.Errorf("%w: missing decision", ErrInvalid)
+		}
+		raw, err := json.Marshal(h.Decision)
+		if err != nil {
+			return nil, fmt.Errorf("%w: decision audit payload: %v", ErrInvalid, err)
+		}
+		if len(raw)+2 > maxBytes {
+			return nil, fmt.Errorf("%w: single decision exceeds 48 KiB", ErrDecisionLimit)
+		}
+		if size+len(raw)+1 > maxBytes && size > 2 {
+			if len(parts) == maxParts {
+				return nil, fmt.Errorf("%w: decision audit exceeds %d events", ErrDecisionLimit, maxParts)
+			}
+			parts = append(parts, nil)
+			size = 2
+		}
+		i := len(parts) - 1
+		if size > 2 {
+			size++
+		}
+		parts[i] = append(parts[i], h.Decision)
+		size += len(raw)
 	}
-	raw, err := json.Marshal(decisions)
-	if err != nil {
-		return fmt.Errorf("%w: decision audit payload: %v", ErrInvalid, err)
-	}
-	if len(raw) > 48<<10 {
-		return fmt.Errorf("%w: decision audit batch exceeds 48 KiB", ErrDecisionLimit)
-	}
-	return nil
+	return parts, nil
 }
 
 // ValidateAdjudication binds a submitted hypothesis to the durable evidence

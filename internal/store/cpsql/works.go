@@ -403,7 +403,7 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 				return err
 			}
 		}
-		decisionEvent, err := s.writeDecisionBatch(ctx, tx, w, m, now)
+		decisionEvents, err := s.writeDecisionBatch(ctx, tx, w, m, now)
 		if err != nil {
 			return err
 		}
@@ -570,8 +570,8 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			}
 			evs = append(append([]work.NewEvent{}, evs...), updates...)
 		}
-		if decisionEvent != nil {
-			evs = append(append([]work.NewEvent{}, evs...), *decisionEvent)
+		if len(decisionEvents) > 0 {
+			evs = append(append([]work.NewEvent{}, evs...), decisionEvents...)
 		}
 		if w.Status != from {
 			evs = append([]work.NewEvent{{Type: "work.status_changed", Payload: map[string]any{

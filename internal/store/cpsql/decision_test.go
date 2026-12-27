@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -314,6 +316,54 @@ func TestDecisionObservationAtomicity(t *testing.T) {
 		}
 		if got, err := s.ListEvidence(ctx, w.TenantID, w.ID, 20); err != nil || len(got) != 1 {
 			t.Fatal("evidence", got, err)
+		}
+	})
+}
+
+func TestDecisionAuditSpansEventsAtomically(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx, tn := t.Context(), tenant()
+		w := mustCreate(t, s, tn)
+		scope := evidence.DecisionScope{TenantID: tn, WorkID: w.ID, Generation: w.Generation}
+		var envs []evidence.ResultEnvelope
+		for i := range 42 {
+			envs = append(envs, evidence.ResultEnvelope{RunID: cpkit.NewID(), AgentRole: "investigator", Status: "COMPLETED", Hypotheses: []evidence.ResultHypothesis{{Statement: fmt.Sprintf("cause %d %s", i, strings.Repeat("x", 900))}}})
+		}
+		syn, hs, err := evidence.Adjudicate(scope, envs, nil, t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := decisionMutation(t, w)
+		m.Findings, m.Hypotheses = syn.Findings, hs
+		if _, err := s.ApplyWork(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		evs, err := s.ListWorkEvents(ctx, tn, w.ID, w.LastSeq, 100)
+		if err != nil || len(evs) < 3 {
+			t.Fatalf("events=%d err=%v", len(evs), err)
+		}
+		count := 0
+		for i, e := range evs[1:] {
+			var v struct {
+				Part      int                        `json:"part"`
+				Parts     int                        `json:"parts"`
+				Decisions []evidence.DecisionVerdict `json:"decisions"`
+			}
+			if json.Unmarshal(e.Payload, &v) != nil || e.Type != "work.decision_adjudicated" || len(e.Payload) > 64<<10 || v.Part != i+1 || v.Parts != len(evs)-1 || len(v.Decisions) == 0 {
+				t.Fatalf("invalid audit part %d", i)
+			}
+			for _, d := range v.Decisions {
+				if count >= len(hs) || !d.CurrentFor(scope, hs[count].Key) {
+					t.Fatalf("invalid decision %d", count)
+				}
+				count++
+			}
+		}
+		if count != len(hs) {
+			t.Fatalf("decisions %d, want %d", count, len(hs))
+		}
+		if _, err := s.ApplyWork(ctx, m); !errors.Is(err, work.ErrVersionConflict) {
+			t.Fatalf("retry: %v", err)
 		}
 	})
 }
