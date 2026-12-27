@@ -278,17 +278,40 @@ type promSeries struct {
 	Value  float64
 }
 
-func (p promAPI) instant(ctx context.Context, expr string, at time.Time) ([]promSeries, error) {
+func (p promAPI) instantResult(ctx context.Context, expr string, at time.Time) (promMatrix, error) {
 	var m promMatrix
 	q := url.Values{"query": {expr}}
 	if !at.IsZero() {
 		q.Set("time", strconv.FormatInt(at.Unix(), 10))
 	}
 	if err := p.c.Get(ctx, "/api/v1/query", q, &m); err != nil {
-		return nil, err
+		return m, err
 	}
 	if m.Status != "success" {
-		return nil, fmt.Errorf("prometheus: %s", m.Error)
+		return m, fmt.Errorf("prometheus: %s", m.Error)
+	}
+	return m, nil
+}
+
+func (p promAPI) checkedScalar(ctx context.Context, expr string, at time.Time) (float64, error) {
+	m, err := p.instantResult(ctx, expr, at)
+	if err != nil {
+		return 0, err
+	}
+	if len(m.Warnings) != 0 || m.Data.ResultType != "vector" || len(m.Data.Result) != 1 || len(m.Data.Result[0].Metric) != 0 {
+		return 0, fmt.Errorf("prometheus: missing, partial or ambiguous aggregate")
+	}
+	s, err := sampleOf(m.Data.Result[0].Value)
+	if err != nil || !s.T.Equal(at.Truncate(time.Second)) || math.IsNaN(s.V) || math.IsInf(s.V, 0) {
+		return 0, fmt.Errorf("prometheus: invalid aggregate or evaluation timestamp")
+	}
+	return s.V, nil
+}
+
+func (p promAPI) instant(ctx context.Context, expr string, at time.Time) ([]promSeries, error) {
+	m, err := p.instantResult(ctx, expr, at)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]promSeries, 0, len(m.Data.Result))
 	for _, r := range m.Data.Result {
@@ -332,6 +355,10 @@ func (p promAPI) rangeQuery(ctx context.Context, expr string, q outcome.MetricQu
 	return p.rangeWithInterval(ctx, expr, q, 0)
 }
 func (p promAPI) rangeWithInterval(ctx context.Context, expr string, q outcome.MetricQuery, interval int64) (outcome.MetricResult, error) {
+	return p.readRange(ctx, expr, q, interval, nil)
+}
+
+func (p promAPI) readRange(ctx context.Context, expr string, q outcome.MetricQuery, interval int64, valid func(float64) bool) (outcome.MetricResult, error) {
 	span := q.End.Sub(q.Start)
 	if err := validatePromRange(span); err != nil {
 		return outcome.MetricResult{}, err
@@ -353,9 +380,19 @@ func (p promAPI) rangeWithInterval(ctx context.Context, expr string, q outcome.M
 		return outcome.MetricResult{}, fmt.Errorf("query returned %d series, want 1", len(m.Data.Result))
 	}
 	var res outcome.MetricResult
+	if valid != nil && (len(m.Warnings) != 0 || m.Data.ResultType != "matrix") {
+		return res, fmt.Errorf("prometheus: partial or invalid range for %s", q.Query)
+	}
 	if len(m.Data.Result) == 1 {
-		for _, v := range m.Data.Result[0].Values {
+		series := m.Data.Result[0]
+		if valid != nil && (len(series.Metric) != 0 || int64(len(series.Values)) != 1+(q.End.Unix()-q.Start.Unix())/step) {
+			return res, fmt.Errorf("prometheus: incomplete or unexpected series for %s", q.Query)
+		}
+		for n, v := range series.Values {
 			s, err := sampleOf(v)
+			if valid != nil && (err != nil || !s.T.Equal(time.Unix(q.Start.Unix()+int64(n)*step, 0)) || math.IsInf(s.V, 0) || math.IsNaN(s.V) || !valid(s.V)) {
+				return res, fmt.Errorf("prometheus: invalid value or timestamp for %s", q.Query)
+			}
 			if err != nil {
 				return outcome.MetricResult{}, err
 			}

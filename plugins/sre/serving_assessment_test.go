@@ -3,18 +3,23 @@ package sre
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"go-sre-harness/internal/mitigation"
+	"go-sre-harness/internal/outcome"
 )
 
 type servingAssessment struct {
-	Engine           string                         `json:"engine"`
-	Service          string                         `json:"service"`
-	Observed         time.Time                      `json:"observed_at"`
-	Metrics          snapshot                       `json:"metrics"`
-	WithinLatencySLO bool                           `json:"within_latency_slo"`
-	Forecasts        map[string]mitigation.Forecast `json:"pool_forecasts"`
+	IngressMode       string                         `json:"ingress_mode,omitempty"`
+	IngressWindow     outcome.Verdict                `json:"ingress_window,omitempty"`
+	IngressObjectives map[string]outcome.Verdict     `json:"ingress_objectives,omitempty"`
+	Engine            string                         `json:"engine"`
+	Service           string                         `json:"service"`
+	Observed          time.Time                      `json:"observed_at"`
+	Metrics           snapshot                       `json:"metrics"`
+	WithinLatencySLO  bool                           `json:"within_latency_slo"`
+	Forecasts         map[string]mitigation.Forecast `json:"pool_forecasts"`
 }
 
 func (i *inference) assessServing(ctx context.Context, s InferenceService) (servingAssessment, error) {
@@ -36,6 +41,28 @@ func (i *inference) assessServing(ctx context.Context, s InferenceService) (serv
 			return a, fmt.Errorf("end-to-end latency metric required")
 		}
 		a.WithinLatencySLO = a.WithinLatencySLO && *snap.E2Ep95 <= s.E2ESLO
+	}
+	if s.Ingress != nil {
+		a.IngressMode = s.Ingress.Mode
+		spec := outcome.Spec{Version: 1}
+		for _, obj := range ingressRecoveryGoal(s).AllOf {
+			if strings.HasPrefix(obj.Metric.Query, "ingress_") {
+				spec.AllOf = append(spec.AllOf, obj)
+			}
+		}
+		if err := spec.Normalize(); err != nil {
+			return a, fmt.Errorf("ingress assessment: %w", err)
+		}
+		e := outcome.Evaluator{Metrics: outcome.MetricSourceMap{"inference": i}}
+		result := e.Evaluate(ctx, spec, outcome.Input{Now: a.Observed})
+		a.IngressWindow = result.RawVerdict
+		a.IngressObjectives = make(map[string]outcome.Verdict)
+		for _, obj := range result.Objectives {
+			a.IngressObjectives[obj.ID] = obj.Verdict
+		}
+		if a.IngressMode == IngressModeEnforce && a.IngressWindow != outcome.Satisfied {
+			return a, fmt.Errorf("ingress window %s: %v", a.IngressWindow, a.IngressObjectives)
+		}
 	}
 	for _, name := range []string{"prefill", "decode"} {
 		pool, q := s.Prefill, snap.PrefillQueue

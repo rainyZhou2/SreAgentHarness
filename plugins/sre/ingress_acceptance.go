@@ -255,7 +255,13 @@ func (s InferenceService) exprIngress(query string) (string, bool, error) {
 		id := strings.TrimPrefix(query, "ingress_stratum_ratio:")
 		for _, st := range ing.Strata {
 			if st.ID == id {
-				return ing.freshRatio(ing.stratumSelector(st), st.MinEffectiveRPS), true, nil
+				slice := ing.stratumSelector(st)
+				ratio := ing.freshRatio(slice, st.MinEffectiveRPS)
+				// Each stratum is a subset. Overlapping strata must not be summed.
+				allSat, subSat := ing.satisfiedExpr(sel), ing.satisfiedExpr(slice)
+				consistent := fmt.Sprintf("(%s <= %s + 1e-9) and ((%s - %s) <= (%s - %s) + 1e-9)",
+					subSat, allSat, ing.effectiveExpr(slice), subSat, ing.effectiveExpr(sel), allSat)
+				return ratio + " and " + consistent, true, nil
 			}
 		}
 		return "", true, fmt.Errorf("inference: %s has no ingress stratum %q", s.Ref, id)
@@ -277,6 +283,10 @@ func IngressRecoveryGoal(s InferenceService) (outcome.Spec, error) {
 	if cp.Ingress == nil {
 		return outcome.Spec{}, fmt.Errorf("inference: %s has no ingress configuration", s.Ref)
 	}
+	return ingressRecoveryGoal(cp), nil
+}
+
+func ingressRecoveryGoal(cp InferenceService) outcome.Spec {
 	ing := cp.Ingress
 	spec := InferenceSuccess(cp)
 	window := spec.StableFor
@@ -300,7 +310,7 @@ func IngressRecoveryGoal(s InferenceService) (outcome.Spec, error) {
 	for j := range spec.AllOf {
 		spec.AllOf[j].Freshness = cpkit.Duration(inferenceFreshness)
 	}
-	return spec, nil
+	return spec
 }
 
 // recoveryGoals returns the authoritative and optional shadow outcome specs
@@ -310,10 +320,7 @@ func recoveryGoals(s InferenceService) (outcome.Spec, *outcome.Spec) {
 	if s.Ingress == nil {
 		return legacy, nil
 	}
-	ingress, err := IngressRecoveryGoal(s)
-	if err != nil {
-		return legacy, nil
-	}
+	ingress := ingressRecoveryGoal(s)
 	if s.Ingress.Mode == IngressModeEnforce {
 		return ingress, &legacy
 	}

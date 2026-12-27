@@ -158,7 +158,7 @@ func freshInference(expr, sel string, metrics ...string) string {
 }
 
 func freshSeries(expr, series string) string {
-	return fmt.Sprintf("%s and (min(timestamp(%s)) >= time() - %d)", expr, series, inferenceFreshness/time.Second)
+	return fmt.Sprintf("%s and (min(timestamp(%s)) >= time() - %d) and (max(timestamp(%s)) <= time())", expr, series, inferenceFreshness/time.Second, series)
 }
 
 func (s InferenceService) ttftCount() string {
@@ -653,6 +653,10 @@ func (i *inference) QueryRange(ctx context.Context, q outcome.MetricQuery) (outc
 	expr, err := s.expr(q.Query)
 	if err != nil {
 		return outcome.MetricResult{}, err
+	}
+	if strings.HasPrefix(q.Query, "ingress_") {
+		ratio := q.Query == "ingress_satisfied_ratio" || strings.HasPrefix(q.Query, "ingress_stratum_ratio:")
+		return i.p.readRange(ctx, expr, q, 0, func(v float64) bool { return v >= 0 && (!ratio || v <= 1) })
 	}
 	return i.p.rangeQuery(ctx, expr, q)
 }

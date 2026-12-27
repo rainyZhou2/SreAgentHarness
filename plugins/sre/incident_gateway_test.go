@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -106,9 +105,13 @@ func TestIncidentSignedDeployment(t *testing.T) {
 			v = "0.9"
 		}
 		if strings.Contains(q, "timestamp(") {
-			v = strconv.FormatInt(time.Now().Unix(), 10)
+			v = r.URL.Query().Get("time")
 		}
-		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{vec(v, map[string]string{})}}})
+		sample := vec(v, map[string]string{})
+		if at := r.URL.Query().Get("time"); at != "" {
+			sample["value"] = []any{json.Number(at), v}
+		}
+		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{sample}}})
 	})
 	cfg := gatewayProbe{Prometheus: capability.HTTPConfig{URL: server.URL}, Ingress: IngressConfig{Selector: `service="checkout"`, Strata: []IngressStratum{{ID: "west", Selector: `region="west"`}}}}
 	data, err := json.Marshal(cfg)

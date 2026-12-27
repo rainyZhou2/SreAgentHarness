@@ -89,13 +89,17 @@ func runInferenceBreach(t *testing.T, scenario string) {
 				v = "0.8"
 			}
 			if strings.Contains(expr, "timestamp(") {
-				v = strconv.FormatInt(time.Now().Unix(), 10)
+				v = r.URL.Query().Get("time")
 			}
 		}
 		if r.URL.Query().Get("query") == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))" {
 			v = strconv.FormatInt(time.Now().Unix(), 10)
 		}
-		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{vec(v, map[string]string{})}}})
+		sample := vec(v, map[string]string{})
+		if at := r.URL.Query().Get("time"); at != "" {
+			sample["value"] = []any{json.Number(at), v}
+		}
+		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{sample}}})
 	})
 	svc := InferenceService{Ref: "service://prod/model", Engine: "vllm", Selector: `namespace="prod"`, TTFTSLO: 0.5, TPOTSLO: 0.05, GPUsPerReplica: 1, Cost: &CostModel{GPUHourUSD: 4, MaxHourlyUSD: 64}, Prefill: &ServingPool{Ref: "deployment://prod/checkout", Selector: `role="prefill"`, MaxReplicas: 8}}
 	if ingress {

@@ -10,7 +10,7 @@ import (
 	"go-sre-harness/internal/work"
 )
 
-// WorkTemplates ships the TTFT incident scenario.
+// WorkTemplates ships the inference incident scenarios.
 func (i *inference) WorkTemplates() []work.Template {
 	return append([]work.Template{InferenceLatencyTemplate(), InferenceContinuousTemplate()}, InferenceIncidentTemplates()...)
 }
@@ -27,12 +27,12 @@ func InferenceContinuousTemplate() work.Template {
 	return t
 }
 
-// InferenceLatencyTemplate is the TTFT scenario: diagnose, mitigate with
-// one approved action, verify TTFT against the SLO, review.
+// InferenceLatencyTemplate verifies the configured service objectives after mitigation.
 func InferenceLatencyTemplate() work.Template {
 	return work.Template{ID: "inference-latency", Version: 2, RequireMachineSuccess: true, Kind: work.KindIncident, Stages: []work.Stage{
-		{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Time-to-first-token on ${subjects} " +
-			"breaches its SLO (\"${title}\"). ${goal.description}\nUse inference.diagnose first, then gpu.status, " +
+		{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Investigate ${title} on ${subjects}. ${goal.intent}. ${goal.description}\n" +
+			"Identify the actual trigger (TTFT, TPOT or stream interruption). Check ingress demand, satisfaction and required strata. " +
+			"Use inference.diagnose first, then gpu.status, " +
 			"prometheus.query and gitops.history/argocd change events to confirm the cause (gpu_fault, kv_cache_pressure, " +
 			"capacity, prefill_saturation, decode_backpressure or regression). Use submit_conclusion.proposed_action " +
 			"with name, target and object args only for a supported mitigation. For separate pools use serving.scale_prefill " +
@@ -44,7 +44,8 @@ func InferenceLatencyTemplate() work.Template {
 		{ID: "verify", Type: work.StageVerify, Phase: "verify", OnFailure: "investigate", OnTimeout: work.OnFailBlock,
 			Verify: &work.VerifySpec{RecheckEvery: cpkit.Duration(time.Minute), Timeout: cpkit.Duration(30 * time.Minute)}},
 		{ID: "review", Type: work.StageRun, Phase: "review", OnFailure: work.OnFailSkip, Run: &work.RunSpec{Goal: "Write a " +
-			"postmortem candidate for the TTFT breach on ${subjects}: timeline, cause class, mitigation and its measured effect, " +
+			"postmortem candidate for ${title} on ${subjects}. ${goal.intent}. Identify the TTFT, TPOT or stream trigger, " +
+			"timeline, evidence, mitigation and its measured effect on ingress and backend SLOs, " +
 			"capacity follow-ups (replica floor, KV cache sizing, autoscaling on queue depth).\nInvestigation: ${stage.investigate.summary}"}},
 	}}
 }
@@ -67,7 +68,7 @@ func recoveryGoal(s InferenceService) outcome.Spec {
 	return spec
 }
 
-// InferenceIncidentTemplates adds an opt-in parallel TTFT incident graph. The caller must supply the service's machine
+// InferenceIncidentTemplates adds an opt-in parallel inference incident graph. The caller must supply the service's machine
 // recovery goal (for example TTFTSuccess); inference.diagnose and the existing
 // Action adapters provide observations and controlled proposals, not success.
 func InferenceIncidentTemplates() []work.Template {
@@ -78,7 +79,7 @@ func InferenceIncidentTemplates() []work.Template {
 	mitigation.Stages = mitigation.Stages[:3]
 	rca := work.Template{ID: "inference-rca", Version: 2, Kind: work.KindIncident, Queue: work.QueueBackground,
 		Stages: []work.Stage{
-			{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Investigate the root cause of the inference TTFT incident on ${subjects}. ${goal.description}\nUse read-only inference.diagnose, GPU, metrics and change evidence. Record hypotheses and causal evidence; distinguish trigger, root cause and contributing factors. Recovery and a successful mitigation do not prove a root cause. State unknown or inconclusive when evidence is insufficient. Do not perform production writes."}},
+			{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Investigate ${title} on ${subjects}. ${goal.intent}. ${goal.description} Identify the triggering TTFT, TPOT or stream SLO and compare ingress and backend evidence.\nUse read-only inference.diagnose, GPU, metrics and change evidence. Record hypotheses and causal evidence; distinguish trigger, root cause and contributing factors. Recovery and a successful mitigation do not prove a root cause. State unknown or inconclusive when evidence is insufficient. Do not perform production writes."}},
 			{ID: "review", Type: work.StageConfirm, Phase: "review", Confirm: &work.ConfirmSpec{Prompt: "Review the RCA evidence and its current Decision verdict. Confirm that the investigation is complete, including an explicitly inconclusive result when appropriate. This does not verify service recovery."}},
 		}}
 	parent := work.Template{ID: "inference-incident", Version: 2, Kind: work.KindIncident, Queue: work.QueueIncident, RequireMachineSuccess: true,

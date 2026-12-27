@@ -485,3 +485,7 @@ ANTHROPIC_API_KEY=sk-ant-... go run ./cmd/plancheck -goal "restart checkout afte
 ### Release packaging
 
 Pushing a `v*` tag publishes the command-line binary for linux/darwin/windows and the desktop app (macOS `.dmg`/`.zip`, Linux `.tar.gz`, Windows `.zip`) with `SHA256SUMS.txt`. The macOS app is ad-hoc signed, not notarized, and the Windows build is unsigned, so the OS asks for confirmation on first launch. Build locally with `desktop/build.sh && desktop/package.sh` (`DESKTOP_VERSION=v1.2.3` sets the version).
+
+### Inference ingress acceptance
+
+Configure ingress counters at the user-facing boundary. Shadow mode keeps the legacy objective authoritative during calibration. Enforce mode requires sufficient effective traffic, fresh unambiguous counters and a consistent satisfaction ratio for the service and each configured stratum. Strata can overlap. An individual subset cannot contain more satisfied or unsatisfied requests than the service. A future timestamp, partial data, invalid ratio or conflicting counters prevents a positive decision. Keep the active objective unchanged for in-flight incidents and switch modes for new incidents after checking shadow results.

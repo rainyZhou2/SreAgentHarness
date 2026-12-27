@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -132,7 +131,7 @@ func TestServingScalePinnedPhysicalTarget(t *testing.T) {
 				value = "0.95"
 			}
 			if strings.Contains(query, "timestamp(") {
-				value = strconv.FormatInt(time.Now().Unix(), 10)
+				value = r.URL.Query().Get("time")
 			}
 			if failure == "zero" && strings.Contains(query, "gateway_requests_total") {
 				value = "0"
@@ -143,7 +142,7 @@ func TestServingScalePinnedPhysicalTarget(t *testing.T) {
 			if failure == "missing-region" && strings.Contains(query, "west") {
 				return kubeResponse(200, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
 			}
-			return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%s"]}]}}`, value))
+			return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[%s,"%s"]}]}}`, r.URL.Query().Get("time"), value))
 		})}})
 		if err != nil {
 			t.Fatal(err)

@@ -71,6 +71,9 @@ func TestReadOnlyServingEnvironment(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if a.IngressMode != "" {
+					t.Logf("sample %d, ingress %s window %s, objectives %v", j+1, a.IngressMode, a.IngressWindow, a.IngressObjectives)
+				}
 				results = append(results, a)
 				t.Logf("sample %d, latency within target %v, pool forecasts %+v", j+1, a.WithinLatencySLO, a.Forecasts)
 			}
