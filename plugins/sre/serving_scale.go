@@ -108,6 +108,12 @@ func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, erro
 		return sp, err
 	}
 	if sp.to > sp.cur {
+		if p.CompensatesID == "" && len(sp.svc.DiagnosticSignals) > 0 {
+			_, blocked := a.i.readLayers(ctx, sp.svc, time.Now().UTC().Truncate(time.Second))
+			if blocked != "" {
+				return sp, capability.NotApplied("scale-out needs healthy layer evidence: %s", blocked)
+			}
+		}
 		sp.resources, err = a.scaleOutBudget(ctx, sp)
 		return sp, err
 	}

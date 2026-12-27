@@ -82,9 +82,10 @@ type InferenceService struct {
 	Prefill *ServingPool `json:"prefill,omitempty"`
 	Decode  *ServingPool `json:"decode,omitempty"`
 	// GPUsPerReplica and Cost feed the cost guard and the cost queries.
-	GPUsPerReplica int            `json:"gpus_per_replica,omitempty"`
-	Cost           *CostModel     `json:"cost,omitempty"`
-	Ingress        *IngressConfig `json:"ingress,omitempty"`
+	GPUsPerReplica    int                `json:"gpus_per_replica,omitempty"`
+	Cost              *CostModel         `json:"cost,omitempty"`
+	Ingress           *IngressConfig     `json:"ingress,omitempty"`
+	DiagnosticSignals []DiagnosticSignal `json:"diagnostic_signals,omitempty"`
 }
 
 // TrainingConfig configures training-job collection and distributed training
@@ -371,6 +372,10 @@ type gpuRow struct {
 func gpuKey(l map[string]string) string { return l["Hostname"] + "/" + l["gpu"] }
 
 func (g *gpuCap) rows(ctx context.Context, filter string) ([]*gpuRow, error) {
+	return g.rowsAt(ctx, filter, time.Time{})
+}
+
+func (g *gpuCap) rowsAt(ctx context.Context, filter string, at time.Time) ([]*gpuRow, error) {
 	byKey := map[string]*gpuRow{}
 	var keys []string
 	for _, m := range []struct{ name, metric string }{{"util", "DCGM_FI_DEV_GPU_UTIL"}, {"mem", "DCGM_FI_DEV_FB_USED"},
@@ -381,7 +386,10 @@ func (g *gpuCap) rows(ctx context.Context, filter string) ([]*gpuRow, error) {
 		if filter != "" {
 			expr += "{" + filter + "}"
 		}
-		ss, err := g.p.instant(ctx, expr, time.Time{})
+		if !at.IsZero() {
+			expr = fmt.Sprintf("%[1]s and (timestamp(%[1]s) >= time() - %[2]d) and (timestamp(%[1]s) <= time())", expr, inferenceFreshness/time.Second)
+		}
+		ss, err := g.p.instant(ctx, expr, at)
 		if err != nil {
 			return nil, err
 		}
@@ -680,6 +688,10 @@ type snapshot struct {
 }
 
 func (i *inference) snapshot(ctx context.Context, s InferenceService) (snapshot, error) {
+	return i.snapshotAt(ctx, s, time.Time{})
+}
+
+func (i *inference) snapshotAt(ctx context.Context, s InferenceService, at time.Time) (snapshot, error) {
 	var snap snapshot
 	for _, q := range []struct {
 		name string
@@ -687,7 +699,7 @@ func (i *inference) snapshot(ctx context.Context, s InferenceService) (snapshot,
 	}{{"ttft_p95", &snap.TTFTp95}, {"queue_depth", &snap.Queue}, {"running", &snap.Running},
 		{"kv_cache_usage", &snap.KVCache}, {"gen_tokens_per_s", &snap.GenTokens}} {
 		expr, _ := s.expr(q.name)
-		v, ok, err := i.p.scalar(ctx, expr)
+		v, ok, err := i.p.scalarAt(ctx, expr, at)
 		if err != nil {
 			return snap, err
 		}
@@ -695,7 +707,7 @@ func (i *inference) snapshot(ctx context.Context, s InferenceService) (snapshot,
 			*q.dst = &v
 		}
 	}
-	i.snapshotDiagnosis(ctx, s, &snap)
+	i.snapshotDiagnosis(ctx, s, &snap, at)
 	return snap, nil
 }
 
@@ -738,7 +750,7 @@ func (i *inference) collect(ctx context.Context, now time.Time) (capability.Obse
 			if *snap.TTFTp95 > s.TTFTSLO {
 				state = "breach"
 				ttftBreached = true
-				d := diagnose(s, snap, nil)
+				d := latencyAlertDiagnosis(s, snap)
 				payload, _ := json.Marshal(map[string]any{"snapshot": snap, "slo_seconds": s.TTFTSLO, "diagnosis": d})
 				o.Events = append(o.Events, eventing.Envelope{ID: "ttft:" + ref + ":" + bucket, Source: "inference",
 					Type: "inference.ttft_breach", SubjectRef: ref, DedupKey: "ttft:" + ref + ":" + bucket, OccurredAt: now,
@@ -753,7 +765,7 @@ func (i *inference) collect(ctx context.Context, now time.Time) (capability.Obse
 			if *snap.TPOTp95 > s.TPOTSLO {
 				tpotState = "breach"
 				if !ttftBreached {
-					d := diagnose(s, snap, nil)
+					d := latencyAlertDiagnosis(s, snap)
 					payload, _ := json.Marshal(map[string]any{"snapshot": snap, "tpot_slo_seconds": s.TPOTSLO, "diagnosis": d})
 					o.Events = append(o.Events, eventing.Envelope{ID: "tpot:" + ref + ":" + bucket, Source: "inference",
 						Type: "inference.tpot_breach", SubjectRef: ref, DedupKey: "tpot:" + ref + ":" + bucket, OccurredAt: now,
@@ -768,14 +780,7 @@ func (i *inference) collect(ctx context.Context, now time.Time) (capability.Obse
 			streamState := "ok"
 			if *snap.StreamBreakRatio > s.StreamBreakSLO {
 				streamState = "breach"
-				d := Diagnosis{
-					Cause:     "stream_interruption",
-					Evidence:  []string{fmt.Sprintf("stream break ratio %.4f (SLO %.4f)", *snap.StreamBreakRatio, s.StreamBreakSLO)},
-					Suggested: "check decode backpressure, worker OOM/restarts and gateway idle timeouts",
-				}
-				if s.Decode != nil {
-					d.Suggested = "serving.scale_decode on " + s.Decode.Ref + " or check worker restarts / gateway timeouts"
-				}
+				d := streamDiagnosis(s, snap)
 				payload, _ := json.Marshal(map[string]any{"snapshot": snap, "stream_break_slo_ratio": s.StreamBreakSLO, "diagnosis": d})
 				o.Events = append(o.Events, eventing.Envelope{ID: "stream:" + ref + ":" + bucket, Source: "inference",
 					Type: "inference.stream_break", SubjectRef: ref, DedupKey: "stream:" + ref + ":" + bucket, OccurredAt: now,
@@ -788,12 +793,32 @@ func (i *inference) collect(ctx context.Context, now time.Time) (capability.Obse
 	return o, firstErr
 }
 
-// Diagnosis is the deterministic first-pass classification of a TTFT
+// Diagnosis is the deterministic first-pass classification of an inference
 // breach. It is evidence for the investigating agent, not a decision.
 type Diagnosis struct {
-	Cause     string   `json:"cause"`
-	Evidence  []string `json:"evidence"`
-	Suggested string   `json:"suggested_action,omitempty"`
+	Cause        string                    `json:"cause"`
+	Evidence     []string                  `json:"evidence"`
+	Suggested    string                    `json:"suggested_action,omitempty"`
+	Layers       map[string]*layerEvidence `json:"layers,omitempty"`
+	ScaleBlocked string                    `json:"scale_blocked,omitempty"`
+}
+
+func latencyAlertDiagnosis(s InferenceService, snap snapshot) Diagnosis {
+	// Stream interruptions have a separate event even during a latency breach.
+	snap.StreamBreakRatio = nil
+	d := diagnose(s, snap, nil)
+	if len(s.DiagnosticSignals) > 0 {
+		d.Suggested = "use inference.diagnose to check service-scoped layer evidence before proposing a mitigation"
+	}
+	return d
+}
+
+func streamDiagnosis(s InferenceService, snap snapshot) Diagnosis {
+	return Diagnosis{
+		Cause:     "stream_interruption",
+		Evidence:  []string{fmt.Sprintf("stream break ratio %.4f (SLO %.4f)", *snap.StreamBreakRatio, s.StreamBreakSLO)},
+		Suggested: "check decode backpressure, worker OOM/restarts and gateway idle timeouts",
+	}
 }
 
 // diagnose classifies a breach:
@@ -809,9 +834,12 @@ func diagnose(s InferenceService, snap snapshot, gpus []*gpuRow) Diagnosis {
 		if criticalXID[int(g.XID)] {
 			d.Cause = "gpu_fault"
 			d.Evidence = append(d.Evidence, fmt.Sprintf("GPU %s/%s reports XID %d", g.Host, g.Index, int(g.XID)))
-			d.Suggested = "node.cordon on node://" + strings.ToLower(g.Host)
+			d.Suggested = "verify the affected pod, GPU UUID and fault onset"
 			return d
 		}
+	}
+	if s.StreamBreakSLO > 0 && snap.StreamBreakRatio != nil && *snap.StreamBreakRatio > s.StreamBreakSLO {
+		return streamDiagnosis(s, snap)
 	}
 	if d2, ok := diagnosePD(s, snap); ok {
 		return d2
@@ -851,7 +879,7 @@ func (i *inference) RegisterTools(r capability.ToolRegistry) error {
 	}
 	return r.AddTool(&tools.Func{Desc: tools.Descriptor{Name: "inference.diagnose", Version: "2", Risk: domain.RiskR0, Trust: "T3",
 		Source: "native", TargetArg: "service",
-		Description: "Serving state of an inference service (TTFT p95, queue, KV cache, throughput, GPU faults) with ranked mitigation options. Estimates require approval and fresh preflight before action.",
+		Description: "Serving state (TTFT, TPOT, stream interruptions, queue, KV cache), optional GPU, NCCL, network and storage evidence with ranked mitigation options. Estimates require approval and fresh preflight before action.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"service":{"type":"string","description":"the configured ref, e.g. deployment://prod/llama"}},` +
 			`"required":["service"],"additionalProperties":false}`)},
 		Fn: i.toolDiagnose})
@@ -870,7 +898,10 @@ func (i *inference) toolDiagnose(ctx context.Context, _ string, args json.RawMes
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v (configured: %v)", domain.ErrNotDispatched, err, i.order)
 	}
-	snap, err := i.snapshot(ctx, s)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	at := time.Now().UTC().Truncate(time.Second)
+	snap, err := i.snapshotAt(ctx, s, at)
 	if err != nil {
 		return nil, err
 	}
@@ -878,11 +909,24 @@ func (i *inference) toolDiagnose(ctx context.Context, _ string, args json.RawMes
 	var gpus []*gpuRow
 	if ns, name, ok := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(ref, "deployment://"), "service://"), "/"); ok {
 		g := &gpuCap{p: i.p, cfg: GPUConfig{MaxGPUs: 256}}
-		gpus, _ = g.rows(ctx, `namespace="`+labelValue(ns)+`",pod=~"`+regexp.QuoteMeta(name)+`-.*"`)
+		gpuCtx, cancelGPU := context.WithTimeout(ctx, 3*time.Second)
+		gpus, err = g.rowsAt(gpuCtx, `namespace="`+labelValue(ns)+`",pod=~"`+labelValue(regexp.QuoteMeta(name))+`-.*"`, at)
+		cancelGPU()
 	}
 	d := diagnose(s, snap, gpus)
+	if err != nil || len(gpus) == 0 {
+		d.Evidence = append(d.Evidence, "DCGM pod mapping unavailable")
+	}
+	i.correlate(ctx, s, at, &d)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plans := i.options(ctx, s, snap, d)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return json.Marshal(map[string]any{"service": ref, "engine": s.Engine, "slo_seconds": s.TTFTSLO, "state": snap,
-		"gpus": len(gpus), "diagnosis": d, "plans": i.options(ctx, s, snap, d)})
+		"tpot_slo_seconds": s.TPOTSLO, "stream_break_slo_ratio": s.StreamBreakSLO, "evaluated_at": at, "gpus": len(gpus), "diagnosis": d, "plans": plans})
 }
 
 // ================= Training jobs =================

@@ -47,7 +47,7 @@ func TestIncidentSignedGatewayAndReadback(t *testing.T) {
 }
 
 func TestIncidentSignedDriftAfterApproval(t *testing.T) {
-	for _, change := range []string{"generation", "controller", "gateway"} {
+	for _, change := range []string{"generation", "controller", "gateway", "storage"} {
 		t.Run(change, func(t *testing.T) { runInferenceBreach(t, change) })
 	}
 }
@@ -81,7 +81,7 @@ func runInferenceBreach(t *testing.T, scenario string) {
 		v := "6"
 		if expr := r.URL.Query().Get("query"); strings.Contains(expr, "gateway_") {
 			gatewayReads.Add(1)
-			if unavailable.Load() && strings.Contains(expr, "west") {
+			if scenario == "gateway" && unavailable.Load() && strings.Contains(expr, "west") {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -90,6 +90,12 @@ func runInferenceBreach(t *testing.T, scenario string) {
 			}
 			if strings.Contains(expr, "timestamp(") {
 				v = r.URL.Query().Get("time")
+			}
+		}
+		if strings.Contains(r.URL.Query().Get("query"), "storage_latency") {
+			v = "0.01"
+			if unavailable.Load() {
+				v = "1.2"
 			}
 		}
 		if r.URL.Query().Get("query") == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))" {
@@ -102,6 +108,9 @@ func runInferenceBreach(t *testing.T, scenario string) {
 		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": []any{sample}}})
 	})
 	svc := InferenceService{Ref: "service://prod/model", Engine: "vllm", Selector: `namespace="prod"`, TTFTSLO: 0.5, TPOTSLO: 0.05, GPUsPerReplica: 1, Cost: &CostModel{GPUHourUSD: 4, MaxHourlyUSD: 64}, Prefill: &ServingPool{Ref: "deployment://prod/checkout", Selector: `role="prefill"`, MaxReplicas: 8}}
+	if scenario == "storage" {
+		svc.DiagnosticSignals = []DiagnosticSignal{{Layer: "storage", Metric: "storage_latency", Max: 0.1}}
+	}
 	if ingress {
 		svc.Ingress = ingressTestService(IngressModeEnforce, IngressStratum{ID: "west", Selector: `region="west"`}).Ingress
 	}
@@ -235,7 +244,7 @@ func runInferenceBreach(t *testing.T, scenario string) {
 		fk.mu.Lock()
 		fk.gen++
 		fk.mu.Unlock()
-	case "gateway":
+	case "gateway", "storage":
 		unavailable.Store(true)
 	}
 	if err := s.WakeWork(ctx, "acme", w.ID, "approval", "user", "approver", nil); err != nil {

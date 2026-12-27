@@ -489,3 +489,7 @@ Pushing a `v*` tag publishes the command-line binary for linux/darwin/windows an
 ### Inference ingress acceptance
 
 Configure ingress counters at the user-facing boundary. Shadow mode keeps the legacy objective authoritative during calibration. Enforce mode requires sufficient effective traffic, fresh unambiguous counters and a consistent satisfaction ratio for the service and each configured stratum. Strata can overlap. An individual subset cannot contain more satisfied or unsatisfied requests than the service. A future timestamp, partial data, invalid ratio or conflicting counters prevents a positive decision. Keep the active objective unchanged for in-flight incidents and switch modes for new incidents after checking shadow results.
+
+### Cross-layer inference diagnostics
+
+An inference service can bind up to eight unique gauges or recording rules via `diagnostic_signals`, for example `[{"layer":"nccl","metric":"service_collective_wait_seconds","max":0.04}]`. Allowed layers are `gpu`, `nccl`, `network` and `storage`. Map each signal to that service’s selector, specify a nonnegative maximum in the rule’s units and validate its freshness independently. The diagnosis reports supporting, contradicting and unknown readings plus follow-up checks. An unhealthy or unknown configured signal blocks ordinary pool expansion, including dispatch after approval. Correlation alone does not establish causality. For optional Kubernetes service discovery see [topology](topology.zh-CN.md).

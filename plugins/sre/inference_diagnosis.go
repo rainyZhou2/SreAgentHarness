@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,6 +85,7 @@ func (s InferenceService) metric(key string) string {
 
 func (s InferenceService) clone() InferenceService {
 	s.Metrics = maps.Clone(s.Metrics)
+	s.DiagnosticSignals = slices.Clone(s.DiagnosticSignals)
 	if s.Prefill != nil {
 		p := *s.Prefill
 		s.Prefill = &p
@@ -105,6 +107,9 @@ func (s InferenceService) clone() InferenceService {
 }
 
 func (s InferenceService) validateDiagnosis() error {
+	if err := validateSignals(s.DiagnosticSignals); err != nil {
+		return err
+	}
 	for k, v := range s.Metrics {
 		if !metricNameRe.MatchString(v) {
 			return fmt.Errorf("metrics.%s is not a metric name", k)
@@ -271,13 +276,13 @@ func (s InferenceService) exprDiagnosis(query string) (string, bool, error) {
 
 // snapshotDiagnosis reads the optional signals. A signal that cannot be read is
 // left out: the diagnosis then says less, it does not guess.
-func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, snap *snapshot) {
+func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, snap *snapshot, at time.Time) {
 	read := func(query string, dst **float64) {
 		expr, err := s.expr(query)
 		if err != nil {
 			return
 		}
-		if v, ok, err := i.p.scalar(ctx, expr); err == nil && ok {
+		if v, ok, err := i.p.scalarAt(ctx, expr, at); err == nil && ok {
 			*dst = &v
 		}
 	}
@@ -307,9 +312,8 @@ func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, s
 
 // diagnosePD tells where a prefill/decode-separated service is short
 // (design §14.4): TTFT is governed by the prefill path, TPOT by decode.
-//   - decode_backpressure: TPOT breaches its SLO, or the decode pool is
-//     backed up — streaming tokens are late, and scaling prefill would not
-//     help;
+//   - decode_backpressure: a confirmed decode backlog. TPOT alone can
+//     also reflect slow collectives or I/O, so it cannot justify scale-out.
 //   - prefill_saturation: the prefill pool is backed up while TPOT holds —
 //     requests wait before their first token.
 //
@@ -339,7 +343,10 @@ func diagnosePD(s InferenceService, snap snapshot) (Diagnosis, bool) {
 		d.Evidence = append(d.Evidence, fmt.Sprintf("prefix cache hit rate %.0f%%", *snap.CacheHitRate*100))
 	}
 	switch {
-	case tpotBreach || decodeBacked:
+	case tpotBreach && !decodeBacked:
+		d.Cause = "decode_latency"
+		d.Suggested = "check decode capacity, NCCL collective stalls and worker I/O before attributing a TPOT breach to backlog"
+	case decodeBacked:
 		d.Cause = "decode_backpressure"
 		d.Suggested = "deployment.scale (add replicas)"
 		if s.Decode != nil {

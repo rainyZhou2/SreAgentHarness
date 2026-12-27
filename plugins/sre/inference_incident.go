@@ -27,12 +27,16 @@ func InferenceContinuousTemplate() work.Template {
 	return t
 }
 
+const layerInvestigation = "Compare diagnosis.layers for GPU, NCCL, network and storage. Record supporting, contradicting and unknown signals. " +
+	"Respect scale_blocked. Verify pod ownership and timing independently. A last XID, host wait or coincident spike alone cannot establish causality. " +
+	"When a request trace is available, use inference.trace to compare affected and healthy workers. "
+
 // InferenceLatencyTemplate verifies the configured service objectives after mitigation.
 func InferenceLatencyTemplate() work.Template {
 	return work.Template{ID: "inference-latency", Version: 2, RequireMachineSuccess: true, Kind: work.KindIncident, Stages: []work.Stage{
 		{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Investigate ${title} on ${subjects}. ${goal.intent}. ${goal.description}\n" +
 			"Identify the actual trigger (TTFT, TPOT or stream interruption). Check ingress demand, satisfaction and required strata. " +
-			"Use inference.diagnose first, then gpu.status, " +
+			"Use inference.diagnose first. " + layerInvestigation + "Then use gpu.status, " +
 			"prometheus.query and gitops.history/argocd change events to confirm the cause (gpu_fault, kv_cache_pressure, " +
 			"capacity, prefill_saturation, decode_backpressure or regression). Use submit_conclusion.proposed_action " +
 			"with name, target and object args only for a supported mitigation. For separate pools use serving.scale_prefill " +
@@ -79,7 +83,7 @@ func InferenceIncidentTemplates() []work.Template {
 	mitigation.Stages = mitigation.Stages[:3]
 	rca := work.Template{ID: "inference-rca", Version: 2, Kind: work.KindIncident, Queue: work.QueueBackground,
 		Stages: []work.Stage{
-			{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Investigate ${title} on ${subjects}. ${goal.intent}. ${goal.description} Identify the triggering TTFT, TPOT or stream SLO and compare ingress and backend evidence.\nUse read-only inference.diagnose, GPU, metrics and change evidence. Record hypotheses and causal evidence; distinguish trigger, root cause and contributing factors. Recovery and a successful mitigation do not prove a root cause. State unknown or inconclusive when evidence is insufficient. Do not perform production writes."}},
+			{ID: "investigate", Type: work.StageRun, Phase: "investigate", Run: &work.RunSpec{Goal: "Investigate ${title} on ${subjects}. ${goal.intent}. ${goal.description} Identify the triggering TTFT, TPOT or stream SLO and compare ingress and backend evidence.\nUse read-only inference.diagnose, GPU, metrics and change evidence. " + layerInvestigation + "Record hypotheses and causal evidence. Distinguish trigger, root cause and contributing factors. Recovery and a successful mitigation do not prove a root cause. State unknown or inconclusive when evidence is insufficient. Do not perform production writes."}},
 			{ID: "review", Type: work.StageConfirm, Phase: "review", Confirm: &work.ConfirmSpec{Prompt: "Review the RCA evidence and its current Decision verdict. Confirm that the investigation is complete, including an explicitly inconclusive result when appropriate. This does not verify service recovery."}},
 		}}
 	parent := work.Template{ID: "inference-incident", Version: 2, Kind: work.KindIncident, Queue: work.QueueIncident, RequireMachineSuccess: true,
