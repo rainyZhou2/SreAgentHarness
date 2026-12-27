@@ -386,12 +386,21 @@ func envDefaults(e Env) (File, error) {
 	p["artifact_store"] = one("fs", map[string]any{"root": e.str("HARNESS_ARTIFACT_DIR", "./data/artifacts")})
 	p["policy"] = one("default", nil)
 	if url := e("HARNESS_NATS_URL"); url != "" {
-		p["broker"] = one("nats", map[string]any{"url": url})
-		p["stream_bus"] = one("nats", map[string]any{"url": url})
-		p["event_bus"] = one("nats", map[string]any{"url": url,
+		broker := map[string]any{"url": url}
+		events := map[string]any{"url": url,
 			"stream":    e.str("HARNESS_EVENT_STREAM", "HARNESS_EVENTS"),
 			"max_age":   e.dur("HARNESS_EVENT_STREAM_MAX_AGE", time.Hour).String(),
-			"max_bytes": e.int64("HARNESS_EVENT_STREAM_MAX_BYTES", 2<<30)})
+			"max_bytes": e.int64("HARNESS_EVENT_STREAM_MAX_BYTES", 2<<30)}
+		if raw := strings.TrimSpace(e("HARNESS_JETSTREAM_REPLICAS")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 || n > 5 {
+				return File{}, fmt.Errorf("HARNESS_JETSTREAM_REPLICAS must be between 1 and 5")
+			}
+			broker["replicas"], events["replicas"] = n, n
+		}
+		p["broker"] = one("nats", broker)
+		p["stream_bus"] = one("nats", map[string]any{"url": url})
+		p["event_bus"] = one("nats", events)
 	} else {
 		p["broker"] = one("local", nil)
 		p["stream_bus"] = one("local", nil)

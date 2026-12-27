@@ -14,10 +14,12 @@ import (
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventbus"
 	"go-sre-harness/internal/eventlog"
+	"go-sre-harness/internal/jetstreamcfg"
 )
 
 // NATSConfig configures the JetStream-backed bus.
 type NATSConfig struct {
+	Replicas   int
 	URL        string
 	Stream     string
 	MaxAge     time.Duration
@@ -63,7 +65,7 @@ func ConnectNATS(ctx context.Context, cfg NATSConfig) (*NATS, error) {
 		return nil, err
 	}
 	b := &NATS{nc: nc, js: js, stream: cfg.Stream, log: cfg.Log}
-	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+	if err := jetstreamcfg.Ensure(ctx, js, jetstream.StreamConfig{Replicas: cfg.Replicas,
 		Name:       cfg.Stream,
 		Subjects:   []string{"harness.events.>"},
 		Retention:  jetstream.LimitsPolicy,

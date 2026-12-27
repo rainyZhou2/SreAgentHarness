@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"go-sre-harness/internal/jetstreamcfg"
 	"go-sre-harness/internal/notify"
 )
 
@@ -19,26 +22,39 @@ type JetStream struct {
 	MaxBatch int
 }
 
-// ConnectJetStream connects and ensures the stream exists. The broker may come
-// up after the harness (or be restarting), so setup is retried with backoff
-// until ctx ends; the database stays the source of truth meanwhile.
-func ConnectJetStream(ctx context.Context, url string) (*JetStream, error) {
+func canRetrySetup(err error) bool {
+	if errors.Is(err, jetstreamcfg.ErrConfig) || errors.Is(err, nats.ErrAuthorization) || errors.Is(err, jetstream.ErrJetStreamNotEnabledForAccount) {
+		return false
+	}
+	var api *jetstream.APIError
+	return !errors.As(err, &api) || api.Code >= 500 || api.Code == 429 || errors.Is(err, jetstream.ErrStreamNotFound)
+}
+
+func ConnectJetStream(ctx context.Context, url string, replicas int) (*JetStream, error) {
+	if err := jetstreamcfg.Validate(replicas); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	backoff := 200 * time.Millisecond
 	for {
-		j, err := connectOnce(ctx, url)
-		if err == nil {
-			return j, nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		j, err := connectOnce(ctx, url, replicas)
+		if err == nil || !canRetrySetup(err) {
+			return j, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("%w (last error: %v)", ctx.Err(), err)
-		case <-time.After(backoff):
+		case <-time.After(backoff/2 + rand.N(backoff/2)):
 		}
 		backoff = min(backoff*2, 5*time.Second)
 	}
 }
 
-func connectOnce(ctx context.Context, url string) (*JetStream, error) {
+func connectOnce(ctx context.Context, url string, replicas int) (*JetStream, error) {
 	nc, err := nats.Connect(url, nats.Name("go-sre-harness"), nats.MaxReconnects(-1))
 	if err != nil {
 		return nil, err
@@ -50,7 +66,7 @@ func connectOnce(ctx context.Context, url string) (*JetStream, error) {
 	}
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err = js.CreateOrUpdateStream(sctx, jetstream.StreamConfig{
+	err = jetstreamcfg.Ensure(sctx, js, jetstream.StreamConfig{Replicas: replicas,
 		Name: notify.StreamName, Subjects: []string{"harness.run.>"}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Duplicates: 2 * time.Minute,
 	})
@@ -58,7 +74,7 @@ func connectOnce(ctx context.Context, url string) (*JetStream, error) {
 		nc.Close()
 		return nil, err
 	}
-	_, err = js.CreateOrUpdateStream(sctx, jetstream.StreamConfig{
+	err = jetstreamcfg.Ensure(sctx, js, jetstream.StreamConfig{Replicas: replicas,
 		Name: notify.WorkStreamName, Subjects: []string{"harness.work.>"}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Duplicates: 2 * time.Minute,
 	})
@@ -86,32 +102,7 @@ func (j *JetStream) Run(ctx context.Context, h notify.Handler) error {
 	if err != nil {
 		return err
 	}
-	it, err := cons.Messages(jetstream.PullMaxMessages(j.MaxBatch))
-	if err != nil {
-		return err
-	}
-	go func() { <-ctx.Done(); it.Stop() }()
-	for {
-		msg, err := it.Next()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, jetstream.ErrMsgIteratorClosed) {
-				return ctx.Err()
-			}
-			return err
-		}
-		id, perr := notify.RunIDOf(msg.Data())
-		if perr != nil {
-			_ = msg.Term()
-			continue
-		}
-		h(ctx, id, func(ack bool, after time.Duration) {
-			if ack {
-				_ = msg.Ack()
-			} else {
-				_ = msg.NakWithDelay(max(after, 100*time.Millisecond))
-			}
-		})
-	}
+	return j.consume(ctx, cons, notify.RunIDOf, h)
 }
 
 func (j *JetStream) RunWork(ctx context.Context, h notify.WorkHandler) error {
@@ -122,29 +113,52 @@ func (j *JetStream) RunWork(ctx context.Context, h notify.WorkHandler) error {
 	if err != nil {
 		return err
 	}
-	it, err := cons.Messages(jetstream.PullMaxMessages(j.MaxBatch))
+	return j.consume(ctx, cons, notify.WorkIDOf, notify.Handler(h))
+}
+
+func pullNext(ctx context.Context, it jetstream.MessagesContext) (jetstream.Msg, error) {
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		msg, err := it.Next(jetstream.NextContext(ctx))
+		if !errors.Is(err, jetstream.ErrNoHeartbeat) || attempt >= 6 {
+			return msg, err
+		}
+		slog.WarnContext(ctx, "JetStream heartbeat missed, renewing pull", "attempt", attempt)
+	}
+}
+
+func (j *JetStream) consume(ctx context.Context, cons jetstream.Consumer, decode func([]byte) (string, error), h notify.Handler) error {
+	it, err := cons.Messages(jetstream.PullMaxMessages(j.MaxBatch), jetstream.PullHeartbeat(5*time.Second))
 	if err != nil {
 		return err
 	}
-	go func() { <-ctx.Done(); it.Stop() }()
+	defer it.Stop()
 	for {
-		msg, err := it.Next()
+		msg, err := pullNext(ctx, it)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, jetstream.ErrMsgIteratorClosed) {
+			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
 		}
-		id, parseErr := notify.WorkIDOf(msg.Data())
+		id, parseErr := decode(msg.Data())
 		if parseErr != nil {
-			_ = msg.Term()
+			if err := msg.Term(); err != nil {
+				slog.WarnContext(ctx, "JetStream termination failed", "err", err)
+			}
 			continue
 		}
 		h(ctx, id, func(ack bool, after time.Duration) {
+			var err error
 			if ack {
-				_ = msg.Ack()
+				err = msg.Ack()
 			} else {
-				_ = msg.NakWithDelay(max(after, 100*time.Millisecond))
+				err = msg.NakWithDelay(max(after, 100*time.Millisecond))
+			}
+			if err != nil {
+				slog.WarnContext(ctx, "JetStream acknowledgement failed", "ack", ack, "err", err)
 			}
 		})
 	}

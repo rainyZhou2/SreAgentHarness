@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -22,7 +23,26 @@ type NATSConfig struct {
 	URL string `json:"url"`
 }
 
+type ReplicaCount int
+
+func (n *ReplicaCount) UnmarshalJSON(data []byte) error {
+	var value int
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value < 1 || value > 5 {
+		return errors.New("replicas must be between 1 and 5")
+	}
+	*n = ReplicaCount(value)
+	return nil
+}
+
+type BrokerConfig struct {
+	URL      string       `json:"url"`
+	Replicas ReplicaCount `json:"replicas,omitempty"`
+}
 type EventBusConfig struct {
+	Replicas   ReplicaCount    `json:"replicas,omitempty"`
 	URL        string          `json:"url"`
 	Stream     string          `json:"stream,omitempty"`
 	MaxAge     plugin.Duration `json:"max_age,omitempty"`
@@ -53,16 +73,16 @@ func init() {
 			return localBroker{b}, nil
 		}))
 	plugin.Register(plugin.Broker, plugin.Define("nats", "v1.0.0", "NATS JetStream work queue",
-		plugin.StrictConfig[NATSConfig](),
+		plugin.StrictConfig[BrokerConfig](),
 		func(ctx context.Context, _ *plugin.Host, c plugin.Config) (plugin.Component[plugin.MessageBroker], error) {
-			var cfg NATSConfig
+			var cfg BrokerConfig
 			if err := c.Decode(&cfg); err != nil {
 				return plugin.Component[plugin.MessageBroker]{}, err
 			}
 			if cfg.URL == "" {
 				return plugin.Component[plugin.MessageBroker]{}, errors.New("url is required")
 			}
-			broker, err := jetstreambus.ConnectJetStream(ctx, cfg.URL)
+			broker, err := jetstreambus.ConnectJetStream(ctx, cfg.URL, int(cfg.Replicas))
 			if err != nil {
 				return plugin.Component[plugin.MessageBroker]{}, err
 			}
@@ -111,7 +131,7 @@ func init() {
 				return plugin.Component[eventbus.Bus]{}, errors.New("url is required")
 			}
 			bus, err := eventnats.ConnectNATS(ctx, eventnats.NATSConfig{
-				URL: cfg.URL, Stream: cfg.Stream, MaxAge: cfg.MaxAge.D(), MaxBytes: cfg.MaxBytes,
+				URL: cfg.URL, Replicas: int(cfg.Replicas), Stream: cfg.Stream, MaxAge: cfg.MaxAge.D(), MaxBytes: cfg.MaxBytes,
 				Duplicates: cfg.Duplicates.D(), Log: h.Log,
 			})
 			if err != nil {
