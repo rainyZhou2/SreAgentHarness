@@ -269,3 +269,14 @@
   margin-top: 4px;
   accent-color: var(--color-accent);
 }
+
+.md .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.3em;
+}
+
+.md-code summary {
+  padding: 0.4rem 0.8rem;
+  cursor: pointer;
+}

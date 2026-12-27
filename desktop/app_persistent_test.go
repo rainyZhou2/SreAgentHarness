@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -69,15 +67,5 @@ func TestWatchRunCommitsPersistentCursor(t *testing.T) {
 			t.Fatalf("cursor=%+v ok=%v", cursor, ok)
 		}
 		time.Sleep(time.Millisecond)
-	}
-}
-
-func TestWatchActiveDoesNotOverridePersistentCursor(t *testing.T) {
-	data, err := os.ReadFile("frontend/dist/app.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "api().WatchRun(t.run_id, 0)") {
-		t.Fatal("watchActive must leave resume position to the persistent cursor")
 	}
 }

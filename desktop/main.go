@@ -3,7 +3,7 @@
 package main
 
 import (
-	_ "embed"
+	"embed"
 	"io/fs"
 	"log"
 	"os"
@@ -21,16 +21,11 @@ import (
 //go:embed assets/appicon.png
 var appIcon []byte
 
-func desktopAssets(ui string) (fs.FS, error) {
-	root := frontendRoot
-	if ui == "legacy" {
-		root = "frontend/dist"
-	}
-	return fs.Sub(frontendAssets, root)
-}
+//go:embed frontend/bundle
+var frontendAssets embed.FS
 
 func main() {
-	assets, err := desktopAssets(os.Getenv("DESKTOP_UI"))
+	assets, err := fs.Sub(frontendAssets, "frontend/bundle")
 	if err != nil {
 		log.Fatal(err)
 	}

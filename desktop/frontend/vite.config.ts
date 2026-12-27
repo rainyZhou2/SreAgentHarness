@@ -1,13 +1,11 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 
-// The desktop shell embeds the production bundle from dist-next. The legacy
-// dist directory is served by older releases and must not be touched here.
 export default defineConfig({
   base: "./",
   plugins: [react()],
   build: {
-    outDir: "dist-next",
+    outDir: "bundle",
     emptyOutDir: true,
     sourcemap: false,
     rollupOptions: {
@@ -15,9 +13,9 @@ export default defineConfig({
         // Keep the vendor split stable for WebView caching; the app chunk
         // holds only UI code.
         manualChunks: {
-          "react-vendor": ["react", "react-dom"],
+          "react-vendor": ["react", "react-dom", "react-dom/client"],
           "data-vendor": ["@tanstack/react-query", "zustand", "zod"],
-          "markdown-vendor": ["react-markdown", "remark-gfm"],
+          "markdown-vendor": ["react-markdown", "remark-gfm", "remark-math", "rehype-katex", "katex"],
         },
       },
     },

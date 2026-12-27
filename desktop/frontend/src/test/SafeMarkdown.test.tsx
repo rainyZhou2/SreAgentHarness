@@ -28,3 +28,22 @@ describe("SafeMarkdown", () => {
     expect(screen.getByText("ts")).toBeInTheDocument();
   });
 });
+
+it("typesets inline and display math without trusting commands", () => {
+  const { container } = renderWithProviders(
+    <SafeMarkdown text={"$a^2$\n\n$$\nx=y\n$$\n\n$\\href{javascript:alert(1)}{link}$"} />,
+  );
+  expect(container.querySelector(".katex")).not.toBeNull();
+  expect(container.querySelector(".katex-display")).not.toBeNull();
+  expect(container.querySelector("a")).toBeNull();
+});
+
+it("isolates diagrams from the desktop and retains a readable source", () => {
+  const source = 'flowchart LR\nA --> B\n</script><script>alert(1)</script>';
+  renderWithProviders(<SafeMarkdown text={"```mermaid\n" + source + "\n```"} />);
+  const frame = screen.getByTitle("Mermaid diagram");
+  expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+  expect(frame.getAttribute("srcdoc")).not.toContain("alert(1)");
+  expect(frame.getAttribute("srcdoc")).toContain("default-src 'none'");
+  expect(screen.getByText(/A --> B/)).toBeInTheDocument();
+});

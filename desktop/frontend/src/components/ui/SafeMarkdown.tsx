@@ -1,5 +1,9 @@
 import { useState, type MouseEvent, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
+import { Diagram } from "./Diagram";
 import remarkGfm from "remark-gfm";
 
 import { bridge, hasAppBridge } from "../../bridge/bridge";
@@ -149,7 +153,15 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           {copied ? t("markdown.copied") : t("markdown.copy")}
         </button>
       </div>
-      <pre>{children}</pre>
+      {language?.toLowerCase() === "mermaid" ? (
+        <>
+          <Diagram key={code} source={code} />
+          <details>
+            <summary>{t("markdown.source")}</summary>
+            <pre>{children}</pre>
+          </details>
+        </>
+      ) : <pre>{children}</pre>}
     </div>
   );
 }
@@ -174,7 +186,9 @@ const components: Components = {
 export function SafeMarkdown({ text }: { text: string }) {
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[[rehypeKatex, { trust: false, maxSize: 20, maxExpand: 500 }]]}
+        components={components}>
         {text}
       </ReactMarkdown>
     </div>
