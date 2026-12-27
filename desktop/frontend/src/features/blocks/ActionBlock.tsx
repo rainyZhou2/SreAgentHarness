@@ -4,6 +4,7 @@ import { useState } from "react";
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
 import type { ActionBlockData } from "../../bridge/types";
+import { commandStatus } from "../../bridge/workflow";
 import { ErrorMessage } from "../../components/ui/ErrorState";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -23,6 +24,7 @@ import "./ActionBlock.css";
 type Decision = "approve" | "reject";
 
 type Outcome =
+  | { kind: "pending" }
   | { kind: "confirmed"; decision: Decision }
   | { kind: "failed"; error: DesktopError; decision: Decision }
   | { kind: "conflict"; error: DesktopError; decision: Decision }
@@ -43,7 +45,7 @@ function isExpired(expiresAt: string | null | undefined): boolean {
     return false;
   }
   const time = Date.parse(expiresAt);
-  return Number.isFinite(time) && time < Date.now();
+  return !Number.isFinite(time) || time <= Date.now();
 }
 
 /**
@@ -78,7 +80,8 @@ export function ActionBlock({
   const mayHaveDispatched = data.may_have_dispatched === true;
   const controlAllowed = (control: Decision): boolean =>
     Array.isArray(controls) && controls.includes(control);
-  const canAct = waiting && !expired && approvalID !== undefined && actionHash !== "" && !offline;
+  const canAct = waiting && !expired && !!approvalID && !!actionHash && runVersion > 0 && !offline &&
+    outcome?.kind !== "pending" && outcome?.kind !== "confirmed";
 
   const mutation = useMutation({
     mutationFn: (variables: { decision: Decision; reason: string }) => {
@@ -94,11 +97,18 @@ export function ActionBlock({
       setReason("");
       if (result.status === "UNKNOWN") {
         setOutcome({ kind: "unknown", message: t("run.controlUnknown") });
+      } else if (result.status === "REJECTED") {
+        const reason = commandStatus(result.raw)?.reject_reason || t("approvals.failed");
+        setOutcome({ kind: "failed", error: toDesktopError(reason), decision: variables.decision });
+      } else if (result.status === "PENDING") {
+        setOutcome({ kind: "pending" });
       } else {
         setOutcome({ kind: "confirmed", decision: variables.decision });
         onRecorded?.(data.action_id, variables.decision);
       }
       void queryClient.invalidateQueries({ queryKey: qk.projection(scope, runId) });
+      void queryClient.invalidateQueries({ queryKey: qk.runSteps(scope, runId) });
+      void queryClient.invalidateQueries({ queryKey: qk.approvals(scope) });
       void queryClient.invalidateQueries({
         predicate: (query) =>
           query.queryKey[0] === "transcript" && query.queryKey[1] === scope,
@@ -133,7 +143,7 @@ export function ActionBlock({
   }
 
   function confirmDecision() {
-    if (!pending) {
+    if (!pending || !canAct || !controlAllowed(pending) || isExpired(data.expires_at) || mutation.isPending) {
       return;
     }
     mutation.mutate({ decision: pending, reason: reason.trim() });
@@ -147,7 +157,9 @@ export function ActionBlock({
     >
       <div className="block-head">
         <span className="block-title" id={`action-title-${data.action_id}`}>
-          {t(data.risk === "R0" ? "action.toolReview" : "action.title")}
+          {data.tool_name === "plan.review" ? (locale === "zh" ? "计划审批" : "Plan approval")
+            : data.tool_name === "flow.approval" ? (locale === "zh" ? "流程审批" : "Flow approval")
+            : t(data.risk === "R0" ? "action.toolReview" : "action.title")}
         </span>
         <div className="action-block__badges">
           <StatusBadge tone={actionStateTone(data.state)} label={t(actionStateKey(data.state))} />
@@ -212,6 +224,7 @@ export function ActionBlock({
         </div>
       ) : null}
 
+      {outcome?.kind === "pending" && <p className="note" role="status">{t("run.controlAccepted")}</p>}
       {outcome?.kind === "confirmed" ? (
         <p className="action-block__success" role="status">
           {outcome.decision === "approve"
@@ -241,7 +254,7 @@ export function ActionBlock({
         </div>
       ) : null}
 
-      {pending ? (
+      {pending && canAct && controlAllowed(pending) ? (
         <div className="action-confirm" role="group" aria-label={t("action.controls")}>
           <h3>
             {pending === "approve" ? t("action.confirmApproveTitle") : t("action.confirmRejectTitle")}

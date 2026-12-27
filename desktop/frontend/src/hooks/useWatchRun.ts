@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { bridge } from "../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../bridge/errors";
-import { getRunCursor } from "./useRunEvents";
 
 /**
  * Follows one run's durable event stream. Go replaces any previous watch, so
@@ -17,8 +16,9 @@ export function useWatchRun(runID: string | undefined, enabled: boolean) {
     async (targetRunID: string) => {
       setError(null);
       try {
-        await bridge.watchRun(targetRunID, getRunCursor(targetRunID));
+        await bridge.watchRun(targetRunID, 0);
       } catch (cause) {
+        if (activeRun.current !== targetRunID) return;
         setError(toDesktopError(cause));
       }
     },
@@ -26,10 +26,7 @@ export function useWatchRun(runID: string | undefined, enabled: boolean) {
   );
 
   useEffect(() => {
-    if (!enabled) {
-      return;
-    }
-    if (!runID) {
+    if (!enabled || !runID) {
       activeRun.current = undefined;
       void bridge.unwatchRun().catch(() => undefined);
       return;

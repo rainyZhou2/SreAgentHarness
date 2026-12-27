@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 
+import { parseSteps } from "../../bridge/workflow";
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
 import type { RunStep, RunThought } from "../../bridge/types";
@@ -62,27 +63,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function parseSteps(raw: unknown): RunStep[] {
-  if (!isRecord(raw) || !Array.isArray(raw.steps)) {
-    return [];
-  }
-  const out: RunStep[] = [];
-  for (const item of raw.steps) {
-    if (
-      !isRecord(item) ||
-      typeof item.id !== "string" ||
-      typeof item.seq !== "number" ||
-      typeof item.kind !== "string" ||
-      typeof item.executor_name !== "string" ||
-      typeof item.status !== "string"
-    ) {
-      continue;
-    }
-    out.push(item as unknown as RunStep);
-  }
-  return out.sort((left, right) => left.seq - right.seq);
-}
-
 function pretty(value: unknown): string {
   if (value === undefined || value === null) {
     return "";
@@ -113,6 +93,14 @@ function useRunSteps(runID: string, refetchInterval: number | false = false) {
   });
 }
 
+function Capability({ label, reference }: { label: string; reference: string }) {
+  const openGraph = useUiStore((state) => state.openGraph);
+  const content = label ? `${label}: ${reference}` : reference;
+  return /^(memory|tool|skill|mcp-server|run):/.test(reference)
+    ? <button type="button" className="btn btn-sm mono" onClick={() => openGraph(reference)}>{content}</button>
+    : <span className="chip mono">{content}</span>;
+}
+
 function TraceThoughtView({ thought }: { thought: RunThought }) {
   const { t } = useI18n();
   const kindKey = THOUGHT_KIND_KEYS[thought.kind] ?? "trace.thoughtKind.unknown";
@@ -137,9 +125,7 @@ function TraceThoughtView({ thought }: { thought: RunThought }) {
         <div className="trace-thought__refs">
           <span className="trace-label">{t("trace.references")}</span>
           {thought.refs.map((ref) => (
-            <span className="chip mono" key={`${ref.relation}-${ref.ref}`} title={ref.ref}>
-              {ref.relation}: {ref.ref}
-            </span>
+            <Capability key={`${ref.relation}-${ref.ref}`} label={ref.relation} reference={ref.ref} />
           ))}
         </div>
       ) : null}
@@ -217,7 +203,7 @@ export function ToolStepList({ runID, stepIDs }: { runID: string; stepIDs: strin
   );
 }
 
-function TraceStep({ step }: { step: RunStep }) {
+export function TraceStep({ step }: { step: RunStep }) {
   const { t, locale } = useI18n();
   const kindKey = STEP_KIND_KEYS[step.kind] ?? "trace.stepKind.reason";
   const thoughts = step.thoughts ?? [];
@@ -256,9 +242,7 @@ function TraceStep({ step }: { step: RunStep }) {
           <div className="trace-step__capabilities">
             <span className="trace-label">{t("trace.capabilities")}</span>
             {step.capabilities.map((capability) => (
-              <span className="chip mono" key={`${capability.role}-${capability.ref}`}>
-                {capability.role}: {capability.ref}
-              </span>
+              <Capability key={`${capability.role}-${capability.ref}`} label={capability.role} reference={capability.ref} />
             ))}
           </div>
         ) : null}

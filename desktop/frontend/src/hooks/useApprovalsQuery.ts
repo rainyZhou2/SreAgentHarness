@@ -9,7 +9,7 @@ export function useApprovalsQuery(scope: string, enabled: boolean) {
     queryFn: () => bridge.pendingApprovals(),
     enabled,
     staleTime: 3_000,
-    refetchInterval: 8_000,
+    refetchInterval: window.runtime?.EventsOn ? false : 8_000,
     refetchOnWindowFocus: true,
   });
 }

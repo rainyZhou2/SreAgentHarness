@@ -10,13 +10,15 @@ import { StatePanel } from "../../components/ui/StatePanel";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useWorkViewQuery, useWorksQuery, type WorksFilter } from "../../hooks/useWorksQuery";
 import { useI18n } from "../../i18n/I18nProvider";
-import type { MessageKey } from "../../i18n/messages";
-import { formatRelativeTime } from "../../lib/format";
+import { formatDateTime, formatRelativeTime } from "../../lib/format";
 import { qk } from "../../lib/queryKeys";
 import { workStatusKey, workStatusTone } from "../../lib/status";
 import { useUiStore } from "../../state/uiStore";
 import { useConnection } from "../connect/ConnectionContext";
 import type { AssignmentRequest } from "./HandoffPanel";
+import { isClosed, WorkControls, type WorkCommand } from "./WorkControls";
+import { WorkHistoryPanel } from "./WorkHistoryPanel";
+import { WorkActionControls } from "./WorkActionControls";
 import "./WorksInbox.css";
 
 const DutyPanel = lazy(async () => ({ default: (await import("./DutyPanel")).DutyPanel }));
@@ -24,18 +26,6 @@ const ReliabilityPanel = lazy(() => import("./ReliabilityPanel"));
 const HandoffPanel = lazy(async () => ({ default: (await import("./HandoffPanel")).HandoffPanel }));
 
 const FILTERS: WorksFilter[] = ["active", "closed", "all"];
-const SAFE_CONTROLS = new Set(["pause", "resume", "wake", "reopen"]);
-
-const CONTROL_LABELS: Record<string, MessageKey> = {
-  pause: "works.pause",
-  resume: "works.resume",
-  wake: "works.wake",
-  reopen: "works.reopen",
-};
-
-function controlLabel(control: string): MessageKey {
-  return CONTROL_LABELS[control] ?? "works.controls";
-}
 
 function goalText(work: WorkSummary): string {
   const description = work.goal?.description?.trim();
@@ -58,7 +48,7 @@ function riskToneClass(risk?: string): string {
 
 export function WorksInbox() {
   const { t, locale } = useI18n();
-  const { scope } = useConnection();
+  const { scope, offline } = useConnection();
   const closeWorks = useUiStore((state) => state.closeWorks);
   const showNotice = useUiStore((state) => state.showNotice);
   const queryClient = useQueryClient();
@@ -66,43 +56,35 @@ export function WorksInbox() {
   const [filter, setFilter] = useState<WorksFilter>("active");
   const [selected, setSelected] = useState<string | null>(null);
   const [commandError, setCommandError] = useState<DesktopError | null>(null);
-  const query = useWorksQuery(scope, true, filter);
-  const view = useWorkViewQuery(scope, selected);
+  const query = useWorksQuery(scope, !offline, filter);
   const works = query.data?.items ?? [];
+  const view = useWorkViewQuery(scope, selected, offline);
 
+  const firstID = works[0]?.id;
   useEffect(() => {
-    if (works.length === 0) {
-      setSelected(null);
-      return;
-    }
-    if (selected === null || !works.some((work) => work.id === selected)) {
-      setSelected(works[0]?.id ?? null);
-    }
-  }, [works, selected]);
+    if (!selected && firstID) setSelected(firstID);
+  }, [firstID, selected]);
 
   const command = useMutation({
-    mutationFn: (control: string | { duty: Record<string, unknown> } | AssignmentRequest) => {
-      if (typeof control !== "string" && "assignment" in control) {
-        const { id, type, version, assignment } = control;
-        return bridge.workCommand(id, type, version, { assignment });
+    mutationFn: (request: WorkCommand | AssignmentRequest) => {
+      if ("assignment" in request) {
+        return bridge.workCommand(request.id, request.type, request.version, { assignment: request.assignment });
       }
       const work = view.data?.work;
-      if (typeof control !== "string") {
-        return bridge.workCommand(work?.id ?? "", "incident", work?.version ?? 0, { incident: control.duty });
-      }
-      return bridge.workCommand(work?.id ?? selected ?? "", control, work?.version ?? 0);
+      if (!work?.version || work.version < 1 || !Number.isSafeInteger(work.version) || work.id !== selected || offline) throw new Error(t("works.commandFailed"));
+      return bridge.workCommand(work.id, request.type, work.version, request.payload, request.reason);
     },
     onSuccess: (result) => {
-      if (result.status === "UNKNOWN") {
+      if (result.status !== "APPLIED" && result.status !== "PENDING") {
         setCommandError(toDesktopError(new Error(t("works.commandFailed"))));
         return;
       }
       setCommandError(null);
       showNotice(t("works.commandAccepted"));
+    },
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: qk.works(scope) });
-      if (selected !== null) {
-        void queryClient.invalidateQueries({ queryKey: qk.work(scope, selected) });
-      }
+      if (selected !== null) return queryClient.invalidateQueries({ queryKey: qk.work(scope, selected) });
     },
     onError: (cause) => {
       const normalized = toDesktopError(cause);
@@ -112,8 +94,7 @@ export function WorksInbox() {
   });
 
   const detail: WorkViewData | undefined = view.data;
-  const work = detail?.work ?? works.find((item) => item.id === selected);
-  const controls = (detail?.controls ?? []).filter((control) => SAFE_CONTROLS.has(control));
+  const work = detail?.work;
   const actions = detail?.actions ?? [];
   const approvalCards = detail?.approval_cards ?? {};
   const invalidated = (detail?.invalidated_recommendations ?? []).filter(
@@ -123,23 +104,7 @@ export function WorksInbox() {
       ) || (work?.goal?.subject_refs ?? []).includes(inv.target),
   );
 
-  const decideAction = useMutation({
-    mutationFn: (input: { actionID: string; approve: boolean; intentHash: string }) =>
-      bridge.decideWorkAction(input.actionID, input.approve, input.intentHash),
-    onSuccess: () => {
-      setCommandError(null);
-      showNotice(t("works.commandAccepted"));
-      void queryClient.invalidateQueries({ queryKey: qk.works(scope) });
-      if (selected !== null) {
-        void queryClient.invalidateQueries({ queryKey: qk.work(scope, selected) });
-      }
-    },
-    onError: (cause) => {
-      const normalized = toDesktopError(cause);
-      setCommandError(normalized);
-      showNotice(`${t("approvals.failed")}: ${normalized.message}`);
-    },
-  });
+  const busy = offline || view.isFetching || command.isPending || view.isError;
 
   return (
     <Dialog icon="pulse" title={t("works.title")} onClose={closeWorks} wide className="dialog--works">
@@ -157,8 +122,9 @@ export function WorksInbox() {
                 type="button"
                 role="tab"
                 aria-selected={filter === value}
+                disabled={command.isPending}
                 className="works-list__filter"
-                onClick={() => setFilter(value)}
+                onClick={() => { setFilter(value); setSelected(null); setCommandError(null); }}
               >
                 {value === "active"
                   ? t("works.filterActive")
@@ -169,7 +135,8 @@ export function WorksInbox() {
             ))}
           </div>
 
-          {query.isPending ? (
+          {offline && <p className="note note--warning">{t("connection.offline")}</p>}
+          {query.isPending && !offline ? (
             <StatePanel tone="loading" title={t("works.loading")} compact />
           ) : null}
           {query.isError ? (
@@ -193,6 +160,7 @@ export function WorksInbox() {
                     type="button"
                     className="works-list__item"
                     data-active={selected === item.id}
+                    disabled={command.isPending}
                     aria-current={selected === item.id ? "true" : undefined}
                     onClick={() => {
                       setSelected(item.id);
@@ -206,8 +174,15 @@ export function WorksInbox() {
                         label={t(workStatusKey(item.status))}
                       />
                       <span className="works-list__kind">{item.kind}</span>
+                      {item.queue && <span>{item.queue}</span>}
+                      {item.stage !== undefined && item.template?.stages?.[item.stage] && (
+                        <span>{item.stage + 1}/{item.template.stages.length} · {item.template.stages[item.stage].id}</span>
+                      )}
                       <span>{formatRelativeTime(item.updated_at, locale)}</span>
                     </span>
+                    {item.goal?.subject_refs?.length ? (
+                      <span className="works-list__title note">{item.goal.subject_refs.slice(0, 3).join(", ")}</span>
+                    ) : null}
                     {item.reason ? <span className="works-list__reason">{item.reason}</span> : null}
                   </button>
                 </li>
@@ -223,7 +198,7 @@ export function WorksInbox() {
               <ReliabilityPanel key={scope} initial={work?.goal?.subject_refs?.find((ref) => ref.startsWith("service://")) ?? ""} />
             </Suspense>}
           </details>
-          {detail === undefined && selected !== null && view.isPending ? (
+          {detail === undefined && selected !== null && view.isPending && !offline ? (
             <StatePanel tone="loading" title={t("works.loading")} compact />
           ) : null}
           {view.isError ? (
@@ -235,7 +210,7 @@ export function WorksInbox() {
               </button>
             </div>
           ) : null}
-          {query.isSuccess && !works.length && !query.data.skipped && (
+          {query.isSuccess && !selected && !works.length && !query.data.skipped && (
             <StatePanel
               tone="empty"
               icon="layers"
@@ -261,14 +236,24 @@ export function WorksInbox() {
                 <span>
                   {t("works.runs")}: {work.runs_started ?? 0}
                 </span>
+                {work.queue && <span>{work.queue}</span>}
+                {work.generation !== undefined && <span>{locale === "zh" ? "代次" : "Generation"} {work.generation}</span>}
+                {work.created_at && <span>{locale === "zh" ? "创建于" : "Opened"} {formatDateTime(work.created_at, locale)}</span>}
+                {detail?.history?.meta?.closed_at && <span>{locale === "zh" ? "关闭于" : "Closed"} {formatDateTime(detail.history.meta.closed_at, locale)}</span>}
                 {work.version !== undefined ? <span className="mono">v{work.version}</span> : null}
               </div>
 
+              {work.reason && <p className="note">{work.reason}</p>}
+              {detail && !detail.incident && (
+                <button type="button" className="btn btn-sm works-refresh" disabled={busy} onClick={() => void view.refetch()}>
+                  {t("common.refresh")}
+                </button>
+              )}
               {detail?.incident && !view.isError ? (
                 <Suspense fallback={<span>{t("common.loading")}</span>}>
                   <HandoffPanel
                     incident={detail.incident}
-                    refreshing={view.isFetching || command.isPending || detail.work.id !== selected}
+                    refreshing={busy || detail.work.id !== selected}
                     assign={(request) => command.mutate(request)}
                     onRefresh={() => void view.refetch()}
                   />
@@ -281,17 +266,17 @@ export function WorksInbox() {
                     key={`${work.id}-${work.generation}-${work.version}`}
                     duty={detail.incident.duty}
                     times={detail.incident.symptom_seconds}
-                    busy={!work.version || command.isPending || view.isFetching}
-                    readOnly={!work.version || ["SUCCEEDED", "FAILED", "CANCELLED"].includes(work.status)}
-                    submit={(payload) => command.mutate({ duty: payload })}
+                    busy={!work.version || busy}
+                    readOnly={!work.version || isClosed(work.status)}
+                    submit={(incident) => command.mutate({ type: "incident", payload: { incident } })}
                   />
                 </Suspense>
               ) : null}
 
-              {goalText(work) !== "" ? (
+              {goalText(work) !== "" || work.goal?.subject_refs?.length ? (
                 <section>
                   <h4>{t("works.goal")}</h4>
-                  <p>{goalText(work)}</p>
+                  {goalText(work) && <p>{goalText(work)}</p>}
                   {work.goal?.subject_refs?.length ? (
                     <p className="works-detail__subjects">
                       <span className="works-detail__subjects-label">{t("works.subjects")}:</span>
@@ -326,24 +311,11 @@ export function WorksInbox() {
                 </section>
               ) : null}
 
-              {controls.length > 0 ? (
-                <section>
-                  <h4>{t("works.controls")}</h4>
-                  <div className="works-detail__controls">
-                    {controls.map((control) => (
-                      <button
-                        key={control}
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => command.mutate(control)}
-                        disabled={command.isPending}
-                      >
-                        {command.isPending ? t("common.submitting") : t(controlLabel(control))}
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              ) : null}
+              {detail && !view.isError && (
+                <WorkControls key={`${work.id}:${work.version}`} detail={detail} busy={busy}
+                  submit={command.mutate}
+                  openWork={(id) => { setFilter("all"); setSelected(id); setCommandError(null); }} />
+              )}
 
               {commandError ? <ErrorMessage error={commandError} /> : null}
 
@@ -372,7 +344,6 @@ export function WorksInbox() {
                   <ul className="works-actions">
                     {actions.map((action: WorkAction) => {
                       const card: ActionApprovalCard | undefined = approvalCards[action.id];
-                      const intentHash = card?.intent_hash ?? action.intent_hash ?? "";
                       const prov = card?.preview?.provenance;
                       return (
                         <li key={action.id} className="works-actions__card">
@@ -453,38 +424,9 @@ export function WorksInbox() {
                             </div>
                           ) : null}
 
-                          {action.state === "WAITING_APPROVAL" && intentHash !== "" ? (
-                            <div className="works-detail__controls works-actions__decisions">
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-sm"
-                                disabled={decideAction.isPending}
-                                onClick={() =>
-                                  decideAction.mutate({
-                                    actionID: action.id,
-                                    approve: true,
-                                    intentHash,
-                                  })
-                                }
-                              >
-                                {t("approvals.approve")}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-sm"
-                                disabled={decideAction.isPending}
-                                onClick={() =>
-                                  decideAction.mutate({
-                                    actionID: action.id,
-                                    approve: false,
-                                    intentHash,
-                                  })
-                                }
-                              >
-                                {t("approvals.reject")}
-                              </button>
-                            </div>
-                          ) : null}
+                          <WorkActionControls key={`${action.id}:${action.state}:${action.intent_hash}`}
+                            workID={work.id} generation={work.generation} action={action} card={card} plan={detail?.history?.plans[action.id]}
+                            busy={busy || !!detail?.errors?.actions} />
                         </li>
                       );
                     })}
@@ -542,7 +484,9 @@ export function WorksInbox() {
                 </section>
               ) : null}
 
-              {detail?.errors ? (
+              {detail?.history && <WorkHistoryPanel history={detail.history} work={work}
+                eventsUnavailable={!!detail.errors?.events} />}
+              {detail?.errors || detail?.history?.partial ? (
                 <p className="note note--warning">{t("common.partialData")}</p>
               ) : null}
             </>

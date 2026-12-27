@@ -73,3 +73,35 @@
 .run-view__notice-id {
   color: var(--color-text-muted);
 }
+
+.run-workflow,
+.run-workflow__section {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.run-workflow__section {
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  border-radius: var(--radius-md);
+}
+
+.run-workflow pre {
+  font-size: 12px;
+  white-space: pre-wrap;
+  max-height: 300px;
+  overflow: auto;
+  background: var(--color-surface-muted);
+  padding: 10px;
+  border-radius: 6px;
+}
+
+.run-workflow summary { cursor: pointer; }
+.run-workflow__node { border-left: 2px solid var(--color-border); padding-left: 10px; }
+.run-workflow__node[data-current="true"] { border-color: var(--color-accent); }
+.run-workflow__toggle { align-self: flex-start; color: var(--color-text-muted); }

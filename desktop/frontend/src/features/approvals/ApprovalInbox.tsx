@@ -42,7 +42,7 @@ export function ApprovalInbox() {
         reason.trim(),
       ),
     onSuccess: (result, next) => {
-      if (result.status === "UNKNOWN") {
+      if (result.status === "UNKNOWN" || result.status === "REJECTED") {
         setError(toDesktopError(new Error(t("approvals.conflict"))));
         return;
       }
@@ -145,6 +145,13 @@ export function ApprovalInbox() {
                       {t("approvals.session")}: {approval.session_title}
                     </span>
                   ) : null}
+                  {approval.initiator_id && <span>{approval.initiator_id}</span>}
+                  {approval.session_id && (
+                    <button type="button" className="btn btn-sm" disabled={mutation.isPending} onClick={() => {
+                      useUiStore.getState().setCurrentSession(approval.session_id!);
+                      closeApprovals();
+                    }}>{locale === "zh" ? "打开对话" : "Open chat"}</button>
+                  )}
                   <span>{t("approvals.required", { count: approval.required_approvals })}</span>
                   <span className="mono approval-card__hash" title={approval.action_hash}>
                     {approval.action_hash}

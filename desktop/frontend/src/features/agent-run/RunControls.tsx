@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
+import { commandStatus } from "../../bridge/workflow";
 import { ErrorMessage } from "../../components/ui/ErrorState";
 import { useI18n } from "../../i18n/I18nProvider";
 import { qk } from "../../lib/queryKeys";
@@ -38,8 +39,14 @@ export function RunControls({
 
   const mutation = useMutation({
     mutationFn: (command: RunCommand) => bridge.command(runId, command, {}, "", runVersion),
-    onSuccess: () => {
-      setNotice({ kind: "accepted" });
+    onSuccess: (result) => {
+      if (result.status === "REJECTED") {
+        setNotice({ kind: "failed", error: toDesktopError(commandStatus(result.raw)?.reject_reason || t("run.controlFailed")) });
+      } else if (result.status === "UNKNOWN") {
+        setNotice({ kind: "unknown", error: toDesktopError(t("run.controlUnknown")) });
+      } else {
+        setNotice({ kind: "accepted" });
+      }
       setConfirmingStop(false);
       void queryClient.invalidateQueries({ queryKey: qk.projection(scope, runId) });
       void queryClient.invalidateQueries({
@@ -68,10 +75,10 @@ export function RunControls({
     return null;
   }
 
-  const canPause = normalized === "RUNNING";
+  const canPause = ["RUNNING", "QUEUED", "WAITING_APPROVAL", "WAITING_INPUT", "WAITING_CHILDREN"].includes(normalized);
   const canResume = normalized === "PAUSED";
   const canStop = isActiveRunStatus(status) && normalized !== "CANCELLING";
-  const busy = mutation.isPending;
+  const busy = mutation.isPending || offline || runVersion <= 0;
 
   return (
     <div className="run-controls" aria-label={t("run.controls")} role="group">

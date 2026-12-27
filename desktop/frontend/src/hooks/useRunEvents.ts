@@ -7,6 +7,7 @@ import {
   asRunStreamErrorPayload,
   subscribeRuntimeEvent,
 } from "../bridge/events";
+import type { ParsedProjection } from "../bridge/types";
 import { qk } from "../lib/queryKeys";
 import { useStreamStore } from "../state/streamStore";
 
@@ -14,27 +15,6 @@ const INVALIDATE_DELAY_MS = 200;
 const DELTA_FLUSH_MS = 60;
 
 const TERMINAL_EVENT_TYPES = new Set(["run.completed", "run.failed", "run.cancelled"]);
-
-const runCursors = new Map<string, number>();
-const runSessions = new Map<string, string>();
-
-export function recordRunCursor(runID: string, seq: number | undefined): void {
-  if (seq === undefined || !Number.isFinite(seq)) {
-    return;
-  }
-  runCursors.set(runID, Math.max(runCursors.get(runID) ?? 0, seq));
-}
-
-export function getRunCursor(runID: string): number {
-  return runCursors.get(runID) ?? 0;
-}
-
-/** Learns run → session ownership from projections so events can refresh the transcript. */
-export function indexRunSession(runID: string, sessionID: string | undefined): void {
-  if (sessionID !== undefined && sessionID !== "") {
-    runSessions.set(runID, sessionID);
-  }
-}
 
 /**
  * Bridges the Wails runtime events into the query cache and the streaming
@@ -72,7 +52,7 @@ export function useRunEvents(scope: string | null): void {
 
     const refreshRun = (runID: string) => {
       void queryClient.invalidateQueries({ queryKey: qk.projection(scope, runID) });
-      const sessionID = runSessions.get(runID);
+      const sessionID = queryClient.getQueryData<ParsedProjection>(qk.projection(scope, runID))?.sessionId;
       if (sessionID !== undefined) {
         void queryClient.invalidateQueries({ queryKey: qk.transcript(scope, sessionID) });
       }
@@ -101,13 +81,13 @@ export function useRunEvents(scope: string | null): void {
         return;
       }
       const { run_id: runID, event } = parsed;
-      recordRunCursor(runID, event.event_seq);
       const eventType = event.event_type ?? "";
       const terminal = TERMINAL_EVENT_TYPES.has(eventType);
       scheduleRefresh(runID, terminal);
       if (terminal) {
         void queryClient.invalidateQueries({ queryKey: qk.sessions(scope) });
         void queryClient.invalidateQueries({ queryKey: qk.runSteps(scope, runID) });
+        deltaBuffers.delete(runID);
         useStreamStore.getState().clearStream(runID);
       }
     });
@@ -119,7 +99,6 @@ export function useRunEvents(scope: string | null): void {
       }
       const { run_id: runID, delta } = parsed;
       const text = delta.event?.text ?? "";
-      recordRunCursor(runID, delta.delta_seq);
       if (text === "") {
         return;
       }
