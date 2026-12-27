@@ -1,3 +1,4 @@
+import { WorkTimeline } from "./WorkTimeline";
 import type { WorkSummary } from "../../bridge/types";
 import type { WorkHistory } from "../../bridge/workflow";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -11,89 +12,14 @@ const priority: Record<string, number> = {
   INCONCLUSIVE: 3,
   REFUTED: 4,
 };
-const eventNames: Record<string, [string, string]> = {
-  "work.created": ["Work created", "创建任务"],
-  "work.started": ["Work started", "开始任务"],
-  "work.status_changed": ["Status changed", "状态变更"],
-  "work.event_attached": ["Signal attached", "关联信号"],
-  "work.runs_started": ["Investigation started", "开始调查"],
-  "work.stage_completed": ["Stage completed", "阶段完成"],
-  "work.stage_failed": ["Stage failed", "阶段失败"],
-  "work.action_proposed": ["Action proposed", "提出操作"],
-  "work.action_executed": ["Action executed", "执行操作"],
-  "work.blocked": ["Work blocked", "任务受阻"],
-  "work.confirmed": ["Human confirmation", "人工确认"],
-  "work.replanned": ["Replanned", "重新规划"],
-  "work.goal_amended": ["Goal amended", "目标已更新"],
-  "work.watch_fired": ["Wait satisfied", "等待条件满足"],
-  dispatched: ["Dispatched", "已下发"],
-  verdict: ["Verdict", "结论"],
-};
-
-function timeline({ events, plans, outcomes }: WorkHistory) {
-  type Entry = { at: string; type: string; summary: string; actor?: string; count: number; until?: string };
-  const entries: Entry[] = [];
-  for (const event of events) {
-    if (event.type === "work.wake" || event.type === "work.command_applied") continue;
-    const summary = [
-      "type",
-      "subject_ref",
-      "stage_id",
-      "from",
-      "to",
-      "verdict",
-      "state",
-      "decision",
-      "reason",
-      "error",
-      "comment",
-    ]
-      .map((key) => event.payload?.[key])
-      .filter((value) => typeof value === "number" || (typeof value === "string" && !!value))
-      .join(" · ");
-    entries.push({
-      at: event.occurred_at,
-      type: event.type,
-      count: 1,
-      summary: summary.length > 240 ? summary.slice(0, 239) + "…" : summary,
-      actor: event.actor_type === "user" ? event.actor_id : undefined,
-    });
-  }
-  for (const action of Object.values(plans)) {
-    if (action.dispatched_at)
-      entries.push({
-        at: action.dispatched_at,
-        type: "dispatched",
-        count: 1,
-        summary: [action.action_name, action.target_ref].filter(Boolean).join(" → ") || action.id,
-      });
-  }
-  let previous = "";
-  for (const outcome of [...outcomes].reverse()) {
-    if (outcome.verdict === previous) continue;
-    previous = outcome.verdict;
-    entries.push({ at: outcome.evaluated_at, type: "verdict", summary: outcome.verdict, count: 1 });
-  }
-  const merged: Entry[] = [];
-  for (const row of entries.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) {
-    const last = merged.at(-1);
-    if (last && last.type === row.type && last.actor === row.actor && last.summary === row.summary) {
-      last.until = row.at;
-      last.count++;
-    } else merged.push(row);
-  }
-  return merged;
-}
 
 function Scorecard({ score, closed }: { score: NonNullable<WorkHistory["evaluation"]>; closed: boolean }) {
   const { locale } = useI18n();
   const zh = locale === "zh";
   const ratio =
-    score.supported_conclusions === 0
-      ? 1
-      : score.supported_conclusions && score.grounded_conclusions !== undefined
-        ? score.grounded_conclusions / score.supported_conclusions
-        : undefined;
+    score.supported_conclusions && score.grounded_conclusions !== undefined
+      ? score.grounded_conclusions / score.supported_conclusions
+      : undefined;
   const fields = [
     [zh ? "证据支持率" : "Grounding", ratio === undefined ? "—" : Math.round(ratio * 100) + "%"],
     [
@@ -151,13 +77,12 @@ export function WorkHistoryPanel({
   work: WorkSummary;
   eventsUnavailable: boolean;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const zh = locale === "zh";
   const outcomes = history.outcomes.filter(
     (item) => !item.generation || !work.generation || item.generation === work.generation,
   );
   const latest = outcomes[0];
-  const rows = timeline(history);
   const hypotheses = [...history.hypotheses].sort(
     (a, b) => (priority[a.status] ?? 9) - (priority[b.status] ?? 9),
   );
@@ -178,6 +103,15 @@ export function WorkHistoryPanel({
             <p className="note">
               {zh ? "持续达标自" : "Holding since"} {formatDateTime(latest.satisfied_since, locale)}
             </p>
+          )}
+          {latest.observed_through && (
+            <p className="note">{t("works.observedThrough")} {formatDateTime(latest.observed_through, locale)}</p>
+          )}
+          {!!latest.evidence_refs?.length && (
+            <details className="work-plan">
+              <summary>{t("works.evidenceRefs")} ({latest.evidence_refs.length})</summary>
+              {latest.evidence_refs.map((ref) => <div key={ref}><code>{ref}</code></div>)}
+            </details>
           )}
           {latest.objectives?.length ? (
             <table className="works-objectives">
@@ -229,36 +163,18 @@ export function WorkHistoryPanel({
                 {item.supporting_evidence_refs?.length ?? 0} {zh ? "支持" : "for"} ·{" "}
                 {item.refuting_evidence_refs?.length ?? 0} {zh ? "反对" : "against"}
               </span>
+              {([["supporting", item.supporting_evidence_refs], ["refuting", item.refuting_evidence_refs]] as const)
+                .map(([side, refs]) => refs?.length ? (
+                  <details key={side} className="work-plan">
+                    <summary>{t(`handoff.${side}`)}</summary>
+                    {refs.map((ref) => <div key={ref}><code>{ref}</code></div>)}
+                  </details>
+                ) : null)}
             </div>
           ))}
         </section>
       )}
-      <section>
-        <h4>{zh ? "时间线" : "Timeline"}</h4>
-        {eventsUnavailable ? (
-          <p className="note note--warning">{zh ? "无法读取任务事件。" : "Work events are unavailable."}</p>
-        ) : (
-          rows.length === 0 && <p className="note">{zh ? "暂无事件" : "No events yet."}</p>
-        )}
-        <ol className="works-timeline">
-          {rows.map((item, index) => (
-            <li key={index}>
-              <time dateTime={item.at} title={item.at}>
-                {formatDateTime(item.at, locale)}
-              </time>
-              <div>
-                <strong>{eventNames[item.type]?.[zh ? 1 : 0] ?? item.type}</strong> {item.summary}{" "}
-                {item.actor}
-                {item.count > 1 && (
-                  <span className="chip" title={formatDateTime(item.until, locale)}>
-                    ×{item.count}
-                  </span>
-                )}
-              </div>
-            </li>
-          ))}
-        </ol>
-      </section>
+      <WorkTimeline history={history} eventsUnavailable={eventsUnavailable} />
     </>
   );
 }

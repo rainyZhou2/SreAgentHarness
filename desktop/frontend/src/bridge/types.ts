@@ -176,6 +176,7 @@ export interface WorkAttributionView {
     target?: string;
     change_effect?: string;
     contribution: string;
+    reasons?: string[];
   }>;
 }
 

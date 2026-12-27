@@ -184,6 +184,7 @@ const workOutcomeSchema = z.object({
 
 const workActionSchema = z
   .object({
+    work_id: z.string().optional(),
     id: z.string().min(1),
     name: z.string().optional(),
     action_name: z.string().optional(),
@@ -253,6 +254,7 @@ const workAttributionSchema = z
           target: z.string().optional(),
           change_effect: z.string().optional(),
           contribution: z.string(),
+          reasons: z.array(z.string()).optional(),
         }),
       )
       .optional(),
@@ -499,11 +501,14 @@ export function parseWorkView(raw: unknown): WorkViewData {
     : view && Array.isArray(view.actions)
       ? view.actions
       : [];
+  const history = parseWorkHistory(record);
   const actions: WorkAction[] = [];
   for (const item of actionsRaw) {
     const parsed = workActionSchema.safeParse(item);
-    if (parsed.success) {
+    if (parsed.success && (item.work_id === undefined || item.work_id === summary.id)) {
       actions.push(parsed.data);
+    } else {
+      history.partial = true;
     }
   }
   const stagesRaw = view && Array.isArray(view.stages) ? view.stages : work.data.template?.stages ?? [];
@@ -528,9 +533,14 @@ export function parseWorkView(raw: unknown): WorkViewData {
   if (record.experience && typeof record.experience === "object") {
     const exp = record.experience as Record<string, unknown>;
     const parsedAttr = workAttributionSchema.safeParse(exp.attribution);
-    if (parsedAttr.success) {
+    if (parsedAttr.success &&
+      (exp.work_id === undefined || exp.work_id === summary.id) &&
+      (exp.generation === undefined || exp.generation === summary.generation)) {
       attribution = parsedAttr.data;
+    } else if (exp.attribution != null) {
+      history.partial = true;
     }
+    if (exp.incomplete === true) history.partial = true;
   }
   const invalidated: InvalidatedRecommendationView[] = [];
   if (Array.isArray(record.invalidated_recommendations)) {
@@ -542,7 +552,7 @@ export function parseWorkView(raw: unknown): WorkViewData {
     }
   }
   return {
-    history: parseWorkHistory(record),
+    history,
     work: summary,
     ...(incident ? { incident } : {}),
     ...(typeof view?.waiting_on === "string" ? { waiting_on: view.waiting_on } : {}),

@@ -15,7 +15,9 @@ SRE Harness uses [Wails v2](https://wails.io) and the system WebView. Run the bu
 - Open tasks, approvals, skills and tools, or memory from the sidebar. The header shows connection status and a theme switch. Open settings at the bottom left for account, language, models, network and governance. Available actions depend on server roles.
 - Open **Skills & tools** to probe MCP servers, configure HTTP tools and search providers, or install playbooks from the gallery. Admins can edit extensions. Leave existing secret fields blank to keep the stored values. Team admins can also inspect plugins.
 - The graph connects capabilities, services, memories and runs. Admins can manage declared relations. Use **Memory** to update preferences, review verified memories and evaluate cleanup suggestions.
-- Task details include history, hypotheses, evaluation and postmortems. Server permissions govern approvals and resolution of uncertain actions.
+- In an incident, use **Overview** to check change effect, service recovery and root cause separately. **Attribution** shows the server's assessment of each action. Approvals and resolution of uncertain effects require server permissions.
+- In **Evidence**, search by source, ID or hypothesis. Filter for counterevidence or gaps to inspect both sides together. The observation interval, capture time and expiry have different meanings. Status reflects the server snapshot shown in the handoff.
+- **Timeline** sorts the loaded task events, dispatches and goal evaluations by time. Filter by category or search for an ID or actor. The desktop request includes up to the first 500 events and 100 recent evaluations. Missing or limited history is flagged.
 - Configure notifications, inbox refresh frequency and translucency under **General**. Check health or export client diagnostics under **About & diagnostics**.
 
 ## Build and run

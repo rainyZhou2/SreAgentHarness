@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { bridge } from "../../bridge/bridge";
 import { toDesktopError, type DesktopError } from "../../bridge/errors";
@@ -59,6 +59,17 @@ export function WorksInbox() {
   const query = useWorksQuery(scope, !offline, filter);
   const works = query.data?.items ?? [];
   const view = useWorkViewQuery(scope, selected, offline);
+
+  const detailPane = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (detailPane.current) detailPane.current.scrollTop = 0;
+  }, [selected]);
+
+  function jump(section: string) {
+    const target = detailPane.current?.querySelector<HTMLElement>(`[data-work-section="${section}"]`);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "start" });
+  }
 
   const firstID = works[0]?.id;
   useEffect(() => {
@@ -191,7 +202,7 @@ export function WorksInbox() {
           ) : null}
         </aside>
 
-        <section className="works-detail" aria-label={t("works.title")}>
+        <section ref={detailPane} className="works-detail" aria-label={t("works.title")}>
           <details className="works-handoff works-review" onToggle={(e) => setReviewOpen(e.currentTarget.open)}>
             <summary>{t("review.title")}</summary>
             {reviewOpen && <Suspense fallback={<p>{t("common.loading")}</p>}>
@@ -243,6 +254,20 @@ export function WorksInbox() {
                 {work.version !== undefined ? <span className="mono">v{work.version}</span> : null}
               </div>
 
+              {detail?.errors || detail?.history?.partial ? (
+                <p role="status" className="note note--warning">{t("common.partialData")}</p>
+              ) : null}
+              {detail?.incident && !view.isError && (
+                <nav className="works-jump" aria-label={t("works.sections")}>
+                  <button type="button" onClick={() => jump("handoff")}>{t("works.overview")}</button>
+                  {!!detail.incident.rca.candidates?.length && (
+                    <button type="button" onClick={() => jump("evidence")}>{t("works.evidence")}</button>
+                  )}
+                  <button type="button" onClick={() => jump("actions")}>{t("works.actions")}</button>
+                  {detail.attribution && <button type="button" onClick={() => jump("attribution")}>{t("works.contributions")}</button>}
+                  <button type="button" onClick={() => jump("timeline")}>{t("timeline.title")}</button>
+                </nav>
+              )}
               {work.reason && <p className="note">{work.reason}</p>}
               {detail && !detail.incident && (
                 <button type="button" className="btn btn-sm works-refresh" disabled={busy} onClick={() => void view.refetch()}>
@@ -252,7 +277,9 @@ export function WorksInbox() {
               {detail?.incident && !view.isError ? (
                 <Suspense fallback={<span>{t("common.loading")}</span>}>
                   <HandoffPanel
+                    key={`${work.id}:${work.generation}`}
                     incident={detail.incident}
+                    changeEffect={detail.attribution?.change_effect}
                     refreshing={busy || detail.work.id !== selected}
                     assign={(request) => command.mutate(request)}
                     onRefresh={() => void view.refetch()}
@@ -336,10 +363,10 @@ export function WorksInbox() {
                 </section>
               ) : null}
 
-              <section>
+              <section data-work-section="actions" tabIndex={-1}>
                 <h4>{t("works.actions")}</h4>
                 {actions.length === 0 ? (
-                  <p className="note">{t("works.noActions")}</p>
+                  <p className="note">{t(detail?.errors?.actions ? "common.notAvailable" : "works.noActions")}</p>
                 ) : (
                   <ul className="works-actions">
                     {actions.map((action: WorkAction) => {
@@ -435,7 +462,7 @@ export function WorksInbox() {
               </section>
 
               {detail?.attribution ? (
-                <section>
+                <section data-work-section="attribution" tabIndex={-1}>
                   <h4>{t("works.attribution")}</h4>
                   <div className="works-attribution-grid">
                     <div className="works-attribution-cell">
@@ -450,21 +477,22 @@ export function WorksInbox() {
                       </span>
                       <strong className="mono">{detail.attribution.user_recovery}</strong>
                     </div>
-                    {detail.attribution.actions?.[0]?.contribution ? (
-                      <div className="works-attribution-cell">
-                        <span className="works-attribution-cell__label">
-                          {t("works.attr.contribution")}
-                        </span>
-                        <strong className="mono">
-                          {detail.attribution.actions[0].contribution}
-                        </strong>
-                      </div>
-                    ) : null}
                     <div className="works-attribution-cell">
                       <span className="works-attribution-cell__label">{t("works.attr.rca")}</span>
                       <strong className="mono">{detail.attribution.root_cause}</strong>
                     </div>
                   </div>
+                  {detail.attribution.actions?.map((item) => (
+                    <div className="works-contribution" key={item.action_id}>
+                      <code>{item.action_id}</code>
+                      <span>{[item.action_name, item.target].filter(Boolean).join(" → ")}</span>
+                      <div>
+                        {t("works.attr.applied")} · <b>{item.change_effect || t("common.unknown")}</b>
+                        {" · "}{t("works.attr.contribution")} · <b>{item.contribution}</b>
+                      </div>
+                      {item.reasons?.map((reason, index) => <p className="note" key={index}>{reason}</p>)}
+                    </div>
+                  ))}
                 </section>
               ) : null}
 
@@ -484,11 +512,8 @@ export function WorksInbox() {
                 </section>
               ) : null}
 
-              {detail?.history && <WorkHistoryPanel history={detail.history} work={work}
+              {detail?.history && <WorkHistoryPanel key={`${work.id}:${work.generation}`} history={detail.history} work={work}
                 eventsUnavailable={!!detail.errors?.events} />}
-              {detail?.errors || detail?.history?.partial ? (
-                <p className="note note--warning">{t("common.partialData")}</p>
-              ) : null}
             </>
           )}
         </section>

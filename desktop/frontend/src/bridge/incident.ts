@@ -55,7 +55,12 @@ export const incidentHandoffSchema = z.object({
   work_id: id,
   generation: z.number().int().positive(),
   projected_at: timestamp,
-  recovery: status,
+  recovery: status.extend({
+    outcome: z.object({
+      work_id: id, evaluation_id: id.optional(), verdict: id, raw_verdict: z.string(),
+      evaluated_at: timestamp, satisfied_since: timestamp.optional(), reasons: z.array(z.string()).optional(),
+    }).optional(),
+  }),
   rca: status.extend({
     candidates: z.array(candidate).max(50).optional(),
     candidates_truncated: z.boolean().optional(),

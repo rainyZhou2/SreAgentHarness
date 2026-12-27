@@ -4,6 +4,7 @@ import type { IncidentHandoff } from "../../bridge/incident";
 import { useI18n } from "../../i18n/I18nProvider";
 import { en, type MessageKey } from "../../i18n/messages";
 import { workStatusKey } from "../../lib/status";
+import { IncidentEvidence } from "./IncidentEvidence";
 
 export interface AssignmentRequest {
   id: string;
@@ -15,11 +16,12 @@ export interface AssignmentRequest {
 interface Props {
   assign: (request: AssignmentRequest) => void;
   incident: IncidentHandoff;
+  changeEffect?: string;
   refreshing: boolean;
   onRefresh: () => void;
 }
 
-export function HandoffPanel({ incident, refreshing, onRefresh, assign }: Props) {
+export function HandoffPanel({ incident, changeEffect, refreshing, onRefresh, assign }: Props) {
   const { t, locale } = useI18n();
   const { handoff, projected_at, remediation, rca } = incident;
   const { whoami, offline } = useConnection();
@@ -35,7 +37,7 @@ export function HandoffPanel({ incident, refreshing, onRefresh, assign }: Props)
     : handoff.checks;
 
   return (
-    <section className="works-handoff">
+    <section className="works-handoff" data-work-section="handoff" tabIndex={-1}>
       <header>
         <h4>{t("handoff.title")}</h4>
         <time dateTime={projected_at}>{new Date(projected_at).toLocaleString(locale)}</time>
@@ -43,52 +45,16 @@ export function HandoffPanel({ incident, refreshing, onRefresh, assign }: Props)
           {t("common.refresh")}
         </button>
       </header>
-      <dl>
-        <div><dt>{t("handoff.recovery")}</dt><dd>{label(incident.recovery.status)}</dd></div>
-        <div><dt>{t("handoff.rca")}</dt><dd>{label(incident.rca.status)}</dd></div>
+      <dl className="works-handoff__status">
+        <div><dt>{t("works.attr.applied")}</dt><dd>{changeEffect ? label(changeEffect) : t("common.notAvailable")}</dd></div>
+        <div><dt>{t("handoff.recovery")}</dt><dd data-verdict={incident.recovery.status}>{label(incident.recovery.status)}</dd></div>
+        <div><dt>{t("handoff.rca")}</dt><dd data-verdict={incident.rca.status}>{label(incident.rca.status)}</dd></div>
         <div><dt>{t("handoff.review")}</dt><dd>{label(incident.postmortem.status)}</dd></div>
         {remediation && <div><dt>{t("handoff.accepted")}</dt>
           <dd>{remediation.total ? `${remediation.accepted} / ${remediation.total}` : t("handoff.noItems")}</dd>
         </div>}
       </dl>
-      {rca.candidates?.map((item) => (
-        <details open className="works-investigation" key={`${item.work_id}-${item.hypothesis_key}`}>
-          <summary><span>{item.statement}</span> · {label(item.verdict ?? "INVESTIGATING")}</summary>
-          {item.category && <>{label(item.category)} · </>}<code>{item.work_id}</code>
-          {(["supporting", "refuting"] as const).map((side) => (
-            <div key={side}>
-              <b>{t(`handoff.${side}`)}</b>
-              {item[side]?.length ? (
-                <ul>{item[side].map((obs) => (
-                  <li key={obs.id}>
-                    {obs.summary && <span>{obs.summary}</span>} {obs.source} · <code>{obs.id}</code> · {label(obs.state)}
-                    {obs.relation && <> · {label(obs.relation)}</>}
-                    <div>{t("handoff.captured")} <time dateTime={obs.captured_at}>{new Date(obs.captured_at).toLocaleString(locale)}</time>
-                      {" · "}{obs.expires_at
-                        ? <>{t("handoff.expires")} <time dateTime={obs.expires_at}>{new Date(obs.expires_at).toLocaleString(locale)}</time></>
-                        : <span>{t("handoff.noExpiry")}</span>}
-                    </div>
-                  </li>
-                ))}</ul>
-              ) : <span> · {t("handoff.none")}</span>}
-            </div>
-          ))}
-          {item.gaps?.length ? <strong>{t("handoff.gaps")} · {item.gaps.map(label).join(" · ")}</strong> : null}
-          {item.read_only_checks?.length ? <div><b>{t("handoff.checkPlan")}</b>
-            <ol>{item.read_only_checks.map((check) => (
-              <li key={check.tool}>
-                <code>{check.tool}</code> · <time dateTime={check.planned_at}>{new Date(check.planned_at).toLocaleString(locale)}</time>
-                {check.signals?.length ? <> · {check.signals.join(" · ")}</> : null}
-              </li>
-            ))}</ol>
-          </div> : null}
-          {item.next_checks?.length ? <div>{t("handoff.nextChecks")}
-            <ol>{item.next_checks.map((check, index) => <li key={index}>{check}</li>)}</ol>
-          </div> : null}
-          {item.truncated && <strong>{label("READ_FULL_HISTORY")}</strong>}
-        </details>
-      ))}
-      {rca.candidates_truncated && <strong>{label("READ_FULL_HISTORY")}</strong>}
+      {incident.recovery.outcome && <RecoveryCheck outcome={incident.recovery.outcome} />}
       {checks.length > 0 && (
         <ol>
           {checks.map((code) => (
@@ -130,6 +96,31 @@ export function HandoffPanel({ incident, refreshing, onRefresh, assign }: Props)
           </ul>
         </details>
       ) : null}
+      <IncidentEvidence rca={rca} label={label} />
+    </section>
+  );
+}
+
+function RecoveryCheck({ outcome }: { outcome: NonNullable<IncidentHandoff["recovery"]["outcome"]> }) {
+  const { t, locale } = useI18n();
+  return (
+    <section className="works-recovery" aria-label={t("handoff.check")}>
+      <h4>{t("handoff.check")}</h4>
+      <div>
+        <b>{outcome.verdict}</b>
+        {outcome.raw_verdict && outcome.raw_verdict !== outcome.verdict && (
+          <> · {t("handoff.rawVerdict")} <code>{outcome.raw_verdict}</code></>
+        )}
+        {" · "}<time dateTime={outcome.evaluated_at}>{new Date(outcome.evaluated_at).toLocaleString(locale)}</time>
+      </div>
+      {outcome.satisfied_since && (
+        <div>{t("handoff.holding")} <time dateTime={outcome.satisfied_since}>{new Date(outcome.satisfied_since).toLocaleString(locale)}</time></div>
+      )}
+      {outcome.reasons?.map((reason, index) => <p key={index}>{reason}</p>)}
+      <div className="note">
+        <code>{outcome.work_id}</code>
+        {outcome.evaluation_id && <> / <code>{outcome.evaluation_id}</code></>}
+      </div>
     </section>
   );
 }

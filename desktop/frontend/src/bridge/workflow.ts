@@ -12,6 +12,7 @@ const owner = { work_id: id.optional() };
 const actionPlan = z.object({
   ...owner,
   id,
+  generation: count,
   action_name: text,
   target_ref: text,
   stage_id: text,
@@ -30,6 +31,8 @@ const actionPlan = z.object({
 });
 const event = z.object({
   ...owner,
+  work_seq: count,
+  event_id: text,
   type: id,
   occurred_at: timestamp,
   actor_type: text,
@@ -53,6 +56,8 @@ const outcome = z.object({
   stage: text,
   evaluated_at: timestamp,
   satisfied_since: timestamp.nullish(),
+  observed_through: timestamp.nullish(),
+  evidence_refs: strings,
   reasons: strings,
   missing: strings,
   objectives: z
@@ -114,13 +119,16 @@ export function parseWorkHistory(raw: Record<string, unknown>) {
   }
   const evaluation = raw.evaluation == null ? undefined : list(score, [raw.evaluation])[0];
   const plans = list(actionPlan, raw.actions);
+  const events = list(event, raw.events);
+  const outcomes = list(outcome, raw.outcomes);
   return {
     meta: meta.data,
     evaluation,
     plans: Object.fromEntries(plans.map((item) => [item.id, item])),
-    events: list(event, raw.events),
+    events,
     hypotheses: list(hypothesis, raw.hypotheses),
-    outcomes: list(outcome, raw.outcomes),
+    outcomes,
+    atHistoryLimit: events.length >= 500 || outcomes.length >= 100,
     partial,
   };
 }
