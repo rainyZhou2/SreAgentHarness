@@ -61,7 +61,10 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int, claimFor time.Durati
 		}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) MarkPublished(ctx context.Context, id string) error {

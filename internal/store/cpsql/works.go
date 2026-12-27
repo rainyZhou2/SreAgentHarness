@@ -871,7 +871,10 @@ func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, 
 		}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Fairness orders the Works of one queue at claim time (design §6.3). The
