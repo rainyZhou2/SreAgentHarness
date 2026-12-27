@@ -22,7 +22,11 @@ import (
 func (s *Store) ClaimStep(ctx context.Context, runID, workerID string, ttl time.Duration) (domain.Lease, error) {
 	var lease domain.Lease
 	var outcome error
-	err := s.inKernelTx(ctx, func(tx pgx.Tx) error {
+	opts := pgx.TxOptions{}
+	if s.cfg.MaxRunningPerTenant > 0 {
+		opts.IsoLevel = pgx.ReadCommitted
+	}
+	err := s.kernelTx(ctx, opts, func(tx pgx.Tx) error {
 		r, err := s.lockRun(ctx, tx, "", runID)
 		if err != nil {
 			return err
@@ -102,9 +106,15 @@ func (s *Store) claim(ctx context.Context, r *runTx, workerID string, ttl time.D
 	}
 
 	if s.cfg.MaxRunningPerTenant > 0 {
+		if err := lockTenantLeases(ctx, r.tx, r.run.TenantID); err != nil {
+			return domain.Lease{}, nil, err
+		}
+		// The count needs a fresh READ COMMITTED snapshot after the preceding holder commits.
 		var running int
-		if err := r.tx.QueryRow(ctx, `SELECT COUNT(*) FROM agent_runs WHERE tenant_id=$1 AND status='RUNNING'
-			AND lease_until > $2 AND id <> $3`, r.run.TenantID, r.now, r.run.ID).Scan(&running); err != nil {
+		if err := r.tx.QueryRow(ctx, `SELECT statement_timestamp(), COUNT(*) FROM (
+			SELECT 1 FROM agent_runs WHERE tenant_id=$1 AND status='RUNNING'
+			AND lease_until > statement_timestamp() AND id <> $2 LIMIT $3) live`,
+			r.run.TenantID, r.run.ID, s.cfg.MaxRunningPerTenant).Scan(&r.now, &running); err != nil {
 			return domain.Lease{}, nil, err
 		}
 		if running >= s.cfg.MaxRunningPerTenant {
@@ -383,15 +393,37 @@ func (s *Store) recoverExpired(ctx context.Context, r *runTx) error {
 	return nil
 }
 
+func lockTenantLeases(ctx context.Context, tx pgx.Tx, tenant string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7242002, hashtext($1))`, tenant)
+	return err
+}
+
 // RenewLease extends a live lease without touching run.version (§14.2). It
 // returns the desired state so the worker can cooperatively cancel.
 func (s *Store) RenewLease(ctx context.Context, lease domain.Lease, ttl time.Duration) (domain.DesiredState, error) {
 	var desired domain.DesiredState
-	err := s.pool.QueryRow(ctx, `UPDATE agent_runs SET lease_until = now() + $4 * interval '1 millisecond'
-		WHERE id=$1 AND fence_token=$2 AND lease_owner=$3 AND status='RUNNING' AND lease_until > now()
-		RETURNING desired_state`, lease.RunID, lease.FenceToken, lease.WorkerID, ttl.Milliseconds()).Scan(&desired)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", domain.ErrLeaseLost
+	renew := func(q querier) error {
+		err := q.QueryRow(ctx, `UPDATE agent_runs SET lease_until = clock_timestamp() + $4 * interval '1 millisecond'
+			WHERE id=$1 AND fence_token=$2 AND lease_owner=$3 AND status='RUNNING' AND lease_until > clock_timestamp()
+			AND tenant_id=$5 RETURNING desired_state`, lease.RunID, lease.FenceToken, lease.WorkerID, ttl.Milliseconds(), lease.TenantID).Scan(&desired)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrLeaseLost
+		}
+		return err
 	}
+	if s.cfg.MaxRunningPerTenant <= 0 {
+		err := renew(s.pool)
+		return desired, err
+	}
+	err := s.kernelTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		// Use the same run -> tenant lock order as ClaimStep.
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM agent_runs WHERE id=$1 AND tenant_id=$2 FOR UPDATE`, lease.RunID, lease.TenantID); err != nil {
+			return err
+		}
+		if err := lockTenantLeases(ctx, tx, lease.TenantID); err != nil {
+			return err
+		}
+		return renew(tx)
+	})
 	return desired, err
 }

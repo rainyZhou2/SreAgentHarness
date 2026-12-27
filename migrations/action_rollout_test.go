@@ -1,7 +1,6 @@
-package migrations_test
+package migrations
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
@@ -13,15 +12,11 @@ import (
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
-	"go-sre-harness/migrations"
 )
 
-func TestActionRecoveryPreservesCompensationAcrossReplicaVersions(t *testing.T) {
-	pool := freshDB(t)
-	ctx := context.Background()
-	if err := migrations.ApplyUntil(ctx, pool, "0042_event_source_coverage"); err != nil {
-		t.Fatal(err)
-	}
+func TestUpgradePreservesCompensationBindings(t *testing.T) {
+	pool := previousDatabase(t, 52)
+	ctx := t.Context()
 	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { _ = store.Close() })
 	var template work.Template
@@ -45,18 +40,20 @@ func TestActionRecoveryPreservesCompensationAcrossReplicaVersions(t *testing.T) 
 			id, w.TenantID, w.ID, id, record)
 		return id, err
 	}
+	execSQL(t, pool, "ALTER TABLE work_actions DISABLE TRIGGER action_compensation_binding")
 	legacy, err := create(`{"compensates_id":"original"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := migrations.Apply(ctx, pool); err != nil {
+	execSQL(t, pool, "ALTER TABLE work_actions ENABLE TRIGGER action_compensation_binding")
+	if err := AdoptBaseline(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	requireBlocked := func(err error) {
 		t.Helper()
 		var pgErr *pgconn.PgError
 		if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
-			t.Fatalf("expected a compensation compatibility constraint violation, got %v", err)
+			t.Fatalf("expected a compensation binding constraint violation, got %v", err)
 		}
 	}
 	_, err = create(`{"compensates_id":"original"}`)
@@ -68,14 +65,9 @@ func TestActionRecoveryPreservesCompensationAcrossReplicaVersions(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, err := pool.Exec(ctx, `UPDATE agent_works SET lease_owner='legacy', lease_until=now()+interval '1 minute'
-		WHERE tenant_id=$1 AND id=$2`, w.TenantID, w.ID)
-	if err != nil || claim.RowsAffected() != 0 {
-		t.Fatalf("legacy scheduler claimed guarded compensation Work: %v (%v)", claim, err)
-	}
-	claimed, err := store.ClaimQueue(ctx, "compatible", "", time.Now().Add(time.Second), time.Minute, 1)
+	claimed, err := store.ClaimQueue(ctx, "scheduler", "", time.Now().Add(time.Second), time.Minute, 1)
 	if err != nil || len(claimed) != 1 || claimed[0].ID != w.ID {
-		t.Fatalf("compatible scheduler did not claim the Work: %+v (%v)", claimed, err)
+		t.Fatalf("scheduler did not claim the Work: %+v (%v)", claimed, err)
 	}
 	_, err = pool.Exec(ctx, `UPDATE work_actions SET state='DISPATCHED', record=record-'restore_effect_key' WHERE id=$1`, guarded)
 	requireBlocked(err)
@@ -92,10 +84,5 @@ func TestActionRecoveryPreservesCompensationAcrossReplicaVersions(t *testing.T) 
 	_, err = pool.Exec(ctx, `UPDATE work_actions SET state=$1 WHERE id=$2`, action.StateVerified, guarded)
 	if err != nil {
 		t.Fatal(err)
-	}
-	claim, err = pool.Exec(ctx, `UPDATE agent_works SET lease_owner='legacy', lease_until=now()+interval '1 minute'
-		WHERE tenant_id=$1 AND id=$2`, w.TenantID, w.ID)
-	if err != nil || claim.RowsAffected() != 1 {
-		t.Fatalf("settled compensation still excluded legacy scheduling: %v (%v)", claim, err)
 	}
 }

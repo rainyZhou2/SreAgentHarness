@@ -9,6 +9,6 @@
 - Package the CLI, desktop apps, container image and Helm chart. Introduce Apache-2.0 licensing and bilingual contribution guidance.
 - 提供命令行、桌面端、容器镜像和 Helm 发布流程，加入 Apache-2.0 许可及双语贡献指南。
 
-These changes add no database migration. Check [runtime compatibility](docs/reference.md#postgresql-runtime-rollback) before rolling back deployed binaries. Single-decision plans remain supported.
+PostgreSQL now starts at `0053_baseline`. Existing databases require an [offline upgrade and verified backup](docs/reference.md#postgresql-runtime-rollback). Single-decision plans remain supported.
 
-本次未新增数据库迁移。回退二进制前请检查[运行时兼容性](docs/reference.zh-CN.md#postgresql-运行时回滚)。单轮决策配置继续可用。
+PostgreSQL 统一使用 `0053_baseline`。存量库须先[验证备份并离线升级](docs/reference.zh-CN.md#postgresql-运行时回滚)。单轮决策配置继续可用。

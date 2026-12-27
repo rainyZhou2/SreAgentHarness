@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -111,7 +112,7 @@ func (s *Store) pinnedMemories(ctx context.Context, tenantID, runID, _ string, b
 			(m.scope='user' AND EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=$1
 			AND r.tenant_id=$2 AND r.initiator_type='user' AND r.initiator_id=m.scope_id)))
 		AND m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at > now())`+memoryACLPredicate(4)+`
-		ORDER BY h.rank`, runID, tenantID, beforeSeq, memorySubjects(ctx))
+		ORDER BY h.rank`, runID, tenantID, beforeSeq, memorySubjects(ctx, tenantID))
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +577,7 @@ func (s *Store) PersonalMemories(ctx context.Context, tenantID, userID string, l
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+memoryCols+` FROM agent_memories m WHERE tenant_id=$1 AND scope='user'
 		AND scope_id=$2 AND status IN ('VERIFIED','APPROVED') AND (expires_at IS NULL OR expires_at > now())`+memoryACLPredicate(4)+`
-		ORDER BY updated_at DESC LIMIT $3`, tenantID, userID, limit, memorySubjects(ctx))
+		ORDER BY updated_at DESC LIMIT $3`, tenantID, userID, limit, memorySubjects(ctx, tenantID))
 	if err != nil {
 		return nil, err
 	}
@@ -588,24 +589,48 @@ func (s *Store) GetMemory(ctx context.Context, tenantID, id string) (memory.Memo
 		return memory.Memory{}, domain.ErrNotFound
 	}
 	return scanMemory(s.pool.QueryRow(ctx, `SELECT `+memoryCols+` FROM agent_memories m WHERE tenant_id=$1 AND id=$2`+
-		memoryACLPredicate(3), tenantID, id, memorySubjects(ctx)))
+		memoryACLPredicate(3), tenantID, id, memorySubjects(ctx, tenantID)))
 }
 
 type MemoryFilter = contracts.MemoryFilter
 
 func (s *Store) ListMemories(ctx context.Context, tenantID string, f MemoryFilter) ([]memory.Memory, error) {
+	items, _, err := s.ListMemoriesPage(ctx, tenantID, f, "")
+	return items, err
+}
+
+func (s *Store) ListMemoriesPage(ctx context.Context, tenantID string, f MemoryFilter, cursor string) ([]memory.Memory, string, error) {
 	if f.Limit <= 0 || f.Limit > 500 {
 		f.Limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+memoryCols+` FROM agent_memories m WHERE tenant_id=$1
-		AND ($2='' OR status=$2) AND ($3='' OR scope=$3) AND ($4='' OR scope_id=$4)
-		AND ($5='' OR search_tsv @@ to_tsquery('simple', $5))`+memoryACLPredicate(7)+`
-		ORDER BY updated_at DESC LIMIT $6`,
-		tenantID, f.Status, f.Scope, f.ScopeID, tsQuery(f.Query), f.Limit, memorySubjects(ctx))
+	subjects := slices.Clone(memorySubjects(ctx, tenantID))
+	slices.Sort(subjects)
+	search := tsQuery(f.Query)
+	c, err := historyCursor(cursor, false, "memory", tenantID, subjects, f.Status, f.Scope, f.ScopeID, search)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (memory.Memory, error) { return scanMemory(row) })
+	query := `SELECT ` + memoryCols + ` FROM agent_memories m WHERE tenant_id=$1
+		AND ($2='' OR status=$2) AND ($3='' OR scope=$3) AND ($4='' OR scope_id=$4)
+		AND ($5='' OR search_tsv @@ to_tsquery('simple', $5))` + memoryACLPredicate(7)
+	args := []any{tenantID, f.Status, f.Scope, f.ScopeID, search, f.Limit + 1, subjects}
+	if c.ID != "" {
+		query += ` AND (m.updated_at,m.id)<($8,$9)`
+		args = append(args, c.At, c.ID)
+	}
+	rows, err := s.pool.Query(ctx, query+` ORDER BY m.updated_at DESC,m.id DESC LIMIT $6`, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (memory.Memory, error) { return scanMemory(row) })
+	if err != nil {
+		return nil, "", err
+	}
+	if len(items) > f.Limit {
+		last := items[f.Limit-1]
+		return items[:f.Limit], c.Next(last.UpdatedAt, last.ID), nil
+	}
+	return items, "", nil
 }
 
 // tsQuery builds an OR query from sanitized tokens (no user tsquery syntax).
@@ -662,7 +687,7 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 		AND (m.scope='organization' OR (m.scope='service' AND m.scope_id = ANY($2))
 		     OR (m.scope='incident' AND m.scope_id = $3) OR m.scope='agent')`+memoryACLPredicate(9)+`
 		ORDER BY rank DESC, m.updated_at DESC LIMIT $7`,
-		q.TenantID, q.Services, q.IncidentID, tq, model, allowed, q.Limit, q.Shards, memorySubjects(ctx),
+		q.TenantID, q.Services, q.IncidentID, tq, model, allowed, q.Limit, q.Shards, memorySubjects(ctx, q.TenantID),
 		descriptor.Version, descriptor.Dimensions)
 	if err != nil {
 		return nil, err
@@ -791,16 +816,48 @@ func (s *Store) InsertExperience(ctx context.Context, e memory.Experience) (bool
 type ExperienceView = contracts.ExperienceView
 
 func (s *Store) ListExperiences(ctx context.Context, tenantID, runID string) ([]ExperienceView, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, run_id, outcome, lessons_ref, quality_state, created_at FROM experiences
-		WHERE tenant_id=$1 AND ($2='' OR run_id::text=$2) ORDER BY created_at DESC LIMIT 200`, tenantID, runID)
+	items, _, err := s.ListExperiencesPage(ctx, tenantID, runID, 200, "")
+	return items, err
+}
+
+func (s *Store) ListExperiencesPage(ctx context.Context, tenantID, runID string, limit int, cursor string) ([]ExperienceView, string, error) {
+	c, err := historyCursor(cursor, false, "experiences", tenantID, runID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (ExperienceView, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	query := `SELECT id, run_id, outcome, lessons_ref, quality_state, created_at FROM experiences WHERE tenant_id=$1`
+	args := []any{tenantID, limit + 1}
+	if c.ID != "" {
+		query += ` AND (created_at,id)<($3,$4)`
+		args = append(args, c.At, c.ID)
+	}
+	if runID != "" {
+		if !validID(runID) {
+			return nil, "", domain.ErrNotFound
+		}
+		args = append(args, runID)
+		query += fmt.Sprintf(" AND run_id=$%d", len(args))
+	}
+	rows, err := s.pool.Query(ctx, query+` ORDER BY created_at DESC,id DESC LIMIT $2`, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ExperienceView, error) {
 		var v ExperienceView
 		err := row.Scan(&v.ID, &v.RunID, &v.Outcome, &v.LessonsRef, &v.QualityState, &v.CreatedAt)
 		return v, err
 	})
+	if err != nil {
+		return nil, "", err
+	}
+	if len(items) > limit {
+		last := items[limit-1]
+		return items[:limit], c.Next(last.CreatedAt, last.ID), nil
+	}
+	return items, "", nil
 }
 
 // PutFeedback records operator feedback without granting publication authority.
@@ -891,9 +948,36 @@ func (s *Store) AppendIncidentEvent(ctx context.Context, tenantID, incidentID st
 }
 
 func (s *Store) ListIncidentEvents(ctx context.Context, tenantID, incidentID string, upTo int64) ([]IncidentEvent, error) {
+	return s.incidentEvents(ctx, tenantID, incidentID, upTo, 0, nil)
+}
+
+func (s *Store) ListIncidentEventsPage(ctx context.Context, tenantID, incidentID string, upTo int64, limit int, cursor string) ([]IncidentEvent, string, error) {
+	c, err := historyCursor(cursor, true, "incident", tenantID, incidentID, upTo)
+	if err != nil || c.ID != "" && c.ID != incidentID {
+		return nil, "", contracts.ErrPageCursor
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	n := limit + 1
+	items, err := s.incidentEvents(ctx, tenantID, incidentID, upTo, c.Seq, &n)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(items) > limit {
+		c.Seq = items[limit-1].Version
+		return items[:limit], c.Encode(incidentID), nil
+	}
+	return items, "", nil
+}
+
+func (s *Store) incidentEvents(ctx context.Context, tenantID, incidentID string, upTo, after int64, limit *int) ([]IncidentEvent, error) {
+	if !validID(incidentID) {
+		return nil, domain.ErrNotFound
+	}
 	rows, err := s.pool.Query(ctx, `SELECT version, event_type, run_id, step_id, actor_type, actor_id, payload, trust, created_at
-		FROM incident_memory_events WHERE tenant_id=$1 AND incident_id=$2 AND ($3 = 0 OR version <= $3) ORDER BY version`,
-		tenantID, incidentID, upTo)
+		FROM incident_memory_events WHERE tenant_id=$1 AND incident_id=$2 AND ($3::bigint = 0 OR version <= $3)
+		AND version>$4 ORDER BY version LIMIT $5`, tenantID, incidentID, upTo, after, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -2,9 +2,7 @@ package localstore
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -16,52 +14,8 @@ import (
 	contracts "go-sre-harness/internal/store"
 )
 
-type pageCursor struct {
-	Seq   int64
-	Key   string
-	ID    string
-	Scope [32]byte
-}
-
-func parseCursor(raw string, timeline bool, filters ...any) (pageCursor, error) {
-	data, err := json.Marshal(filters)
-	if err != nil {
-		return pageCursor{}, err
-	}
-	scope := sha256.Sum256(data)
-	if raw == "" {
-		return pageCursor{Scope: scope}, nil
-	}
-	var c pageCursor
-	if len(raw) > 2048 || !strings.HasPrefix(raw, "v1.") {
-		return c, contracts.ErrPageCursor
-	}
-	data, err = base64.RawURLEncoding.Strict().DecodeString(raw[3:])
-	if err != nil || json.Unmarshal(data, &c) != nil || c.Scope != scope || c.ID == "" {
-		return c, contracts.ErrPageCursor
-	}
-	if c.Seq > 0 && c.Key == "" && timeline {
-		return c, nil
-	}
-	if _, err := time.Parse(sqliteTimestamp, c.Key); err != nil || c.Seq != 0 || timeline {
-		return c, contracts.ErrPageCursor
-	}
-	return c, nil
-}
-
-func (c pageCursor) next(at time.Time, id string) string {
-	c.Key = at.UTC().Format(sqliteTimestamp)
-	return c.encode(id)
-}
-
-func (c pageCursor) encode(id string) string {
-	c.ID = id
-	data, _ := json.Marshal(c)
-	return "v1." + base64.RawURLEncoding.EncodeToString(data)
-}
-
 func (s *Store) ListRunsPage(ctx context.Context, tenant string, status domain.RunStatus, limit int, user *string, cursor string) ([]domain.Run, string, error) {
-	c, err := parseCursor(cursor, false, "runs", tenant, status, user)
+	c, err := contracts.ParsePageCursor(cursor, false, "runs", tenant, status, user)
 	if err != nil {
 		return nil, "", err
 	}
@@ -95,7 +49,7 @@ func (s *Store) ListRunsPage(ctx context.Context, tenant string, status domain.R
 	}
 	if len(out) > limit {
 		last := out[limit-1]
-		return out[:limit], c.next(last.CreatedAt, last.ID), nil
+		return out[:limit], c.Next(last.CreatedAt, last.ID), nil
 	}
 	return out, "", nil
 }
@@ -105,7 +59,7 @@ func (s *Store) ListMemoriesPage(ctx context.Context, tenant string, f contracts
 	subjects := slices.Clone(access.Subjects)
 	slices.Sort(subjects)
 	q := strings.ToLower(strings.TrimSpace(f.Query))
-	c, err := parseCursor(cursor, false, "memory", tenant, subjects, f.Status, f.Scope, f.ScopeID, q)
+	c, err := contracts.ParsePageCursor(cursor, false, "memory", tenant, subjects, f.Status, f.Scope, f.ScopeID, q)
 	if err != nil {
 		return nil, "", err
 	}
@@ -143,7 +97,7 @@ func (s *Store) ListMemoriesPage(ctx context.Context, tenant string, f contracts
 	}
 	if len(out) > f.Limit {
 		last := out[f.Limit-1]
-		return out[:f.Limit], c.next(last.UpdatedAt, last.ID), nil
+		return out[:f.Limit], c.Next(last.UpdatedAt, last.ID), nil
 	}
 	return out, "", nil
 }
@@ -181,7 +135,7 @@ func (s *Store) ListSessionsPage(ctx context.Context, tenant string, f contracts
 		f.Limit = 50
 	}
 	q := strings.ToLower(f.Query)
-	c, err := parseCursor(cursor, false, "sessions", tenant, f.CreatedBy, f.Status, q)
+	c, err := contracts.ParsePageCursor(cursor, false, "sessions", tenant, f.CreatedBy, f.Status, q)
 	if err != nil {
 		return nil, "", err
 	}
@@ -218,7 +172,7 @@ func (s *Store) ListSessionsPage(ctx context.Context, tenant string, f contracts
 		}
 		if len(out) == f.Limit {
 			last := out[len(out)-1]
-			next = c.next(last.LastActivityAt, last.ID)
+			next = c.Next(last.LastActivityAt, last.ID)
 			break
 		}
 		at, err := time.Parse(sqliteTimestamp, key)

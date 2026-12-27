@@ -1,47 +1,45 @@
-package migrations_test
+package migrations
 
 import (
-	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
-
-	"go-sre-harness/migrations"
 )
 
-func TestMemoryGovernanceMigration(t *testing.T) {
-	pool := freshDB(t)
-	ctx := context.Background()
-	if err := migrations.ApplyUntil(ctx, pool, "0036_unified_security"); err != nil {
-		t.Fatal(err)
-	}
+func TestUpgradeRetainsMemoryGovernance(t *testing.T) {
+	pool := previousDatabase(t, 51)
+	ctx := t.Context()
 	tenant := "migration"
 	type fixture struct{ id, status, scope string }
-	fixtures := []fixture{{uuid.NewString(), "ACTIVE", "service"}, {uuid.NewString(), "VALIDATING", "organization"},
-		{uuid.NewString(), "REJECTED", "service"}, {uuid.NewString(), "ARCHIVED", "incident"},
+	fixtures := []fixture{{uuid.NewString(), "APPROVED", "service"}, {uuid.NewString(), "VERIFIED", "organization"},
+		{uuid.NewString(), "REVOKED", "service"}, {uuid.NewString(), "CONTESTED", "incident"},
 		{uuid.NewString(), "CANDIDATE", "service"}, {uuid.NewString(), "STALE", "service"},
-		{uuid.NewString(), "SUPERSEDED", "service"}, {uuid.NewString(), "ACTIVE", "user"}}
+		{uuid.NewString(), "SUPERSEDED", "service"}, {uuid.NewString(), "APPROVED", "user"}}
 	for _, item := range fixtures {
-		if _, err := pool.Exec(ctx, `INSERT INTO agent_memories (id,tenant_id,scope,scope_id,memory_type,status,subject,title,
-			content_text,content_ref,content_hash,created_by) VALUES ($1,$2,$3,'owner','semantic',$4,'subject','title','content',
-			'mem://migration/evidence/hash',$5,'alice')`, item.id, tenant, item.scope, item.status, item.id); err != nil {
-			t.Fatal(err)
+		basis := ""
+		if item.status == "APPROVED" {
+			basis = "MIGRATED_ACTIVE"
+		}
+		execSQL(t, pool, `INSERT INTO agent_memories (id,tenant_id,scope,scope_id,memory_type,status,subject,title,
+   content_text,content_ref,content_hash,created_by,approval_basis) VALUES ($1,$2,$3,'owner','semantic',$4,'subject','title','content',
+   'mem://migration/evidence/hash',$5,'alice',$6)`, item.id, tenant, item.scope, item.status, item.id, basis)
+		if item.scope == "user" {
+			execSQL(t, pool, `INSERT INTO agent_memory_acl(tenant_id,memory_id,subject_type,subject_id,permission) VALUES ($1,$2,'user','owner','read')`, tenant, item.id)
+		} else {
+			execSQL(t, pool, `INSERT INTO agent_memory_acl(tenant_id,memory_id,subject_type,subject_id,permission) VALUES ($1,$2,'role','service','read')`, tenant, item.id)
 		}
 	}
 	if _, err := pool.Exec(ctx, `UPDATE agent_memories SET superseded_by=$2 WHERE id=$1`, fixtures[6].id, fixtures[0].id); err != nil {
 		t.Fatal(err)
 	}
-	for _, model := range []string{"hash-uni-bigram-v2-2", "http:text-embedding"} {
-		if _, err := pool.Exec(ctx, `INSERT INTO memory_embeddings (tenant_id,memory_id,memory_version,embedding_model,dims,embedding)
-			VALUES ($1,$2,1,$3,2,ARRAY[0.1,0.2]::real[])`, tenant, fixtures[0].id, model); err != nil {
-			t.Fatal(err)
-		}
+	for model, version := range map[string]string{"hash-uni-bigram-v2-2": "v2", "http:text-embedding": "v1"} {
+		execSQL(t, pool, `INSERT INTO memory_embeddings (tenant_id,memory_id,memory_version,embedding_model,dims,embedding,embedding_version)
+    VALUES ($1,$2,1,$3,2,ARRAY[0.1,0.2]::real[],$4)`, tenant, fixtures[0].id, model, version)
 	}
-	if err := migrations.ApplyUntil(ctx, pool, "0037_memory_governance"); err != nil {
+	if err := AdoptBaseline(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"ACTIVE": "APPROVED", "VALIDATING": "CANDIDATE", "REJECTED": "REVOKED",
-		"ARCHIVED": "REVOKED", "CANDIDATE": "CANDIDATE", "STALE": "STALE", "SUPERSEDED": "SUPERSEDED"}
 	for _, item := range fixtures {
 		var status, basis string
 		var approvedBy *string
@@ -49,10 +47,10 @@ func TestMemoryGovernanceMigration(t *testing.T) {
 			Scan(&status, &basis, &approvedBy); err != nil {
 			t.Fatal(err)
 		}
-		if status != want[item.status] || approvedBy != nil {
+		if status != item.status || approvedBy != nil {
 			t.Fatalf("status migration for %s: status=%s approved_by=%v", item.status, status, approvedBy)
 		}
-		if item.status == "ACTIVE" && basis != "MIGRATED_ACTIVE" {
+		if item.status == "APPROVED" && basis != "MIGRATED_ACTIVE" {
 			t.Fatalf("migration basis: %s", basis)
 		}
 		var grants int
@@ -83,6 +81,9 @@ func TestMemoryGovernanceMigration(t *testing.T) {
 		}
 		versions[model] = version
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	if versions["hash-uni-bigram-v2-2"] != "v2" || versions["http:text-embedding"] != "v1" {
 		t.Fatalf("embedding migration: %+v", versions)
 	}
@@ -92,17 +93,8 @@ func TestMemoryGovernanceMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, column := range []string{"tenant_id", "memory_id", "memory_version", "embedding_model", "embedding_version", "dims"} {
-		if !contains(primaryKey, column) {
+		if !strings.Contains(primaryKey, column) {
 			t.Fatalf("embedding primary key %q misses %s", primaryKey, column)
 		}
 	}
-}
-
-func contains(value, part string) bool {
-	for i := 0; i+len(part) <= len(value); i++ {
-		if value[i:i+len(part)] == part {
-			return true
-		}
-	}
-	return false
 }

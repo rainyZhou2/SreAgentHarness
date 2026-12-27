@@ -16,7 +16,6 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/workbench"
 	"go-sre-harness/internal/workeval"
@@ -369,17 +368,21 @@ func openControlPlane(ctx context.Context, getenv func(string) string) (*cpsql.S
 	if url == "" {
 		return nil, nil, errors.New("HARNESS_DATABASE_URL is required")
 	}
-	cfg, err := pgxpool.ParseConfig(url)
+	settings, err := databaseConfig(getenv)
 	if err != nil {
 		return nil, nil, err
 	}
-	pg.ConfigureRLS(cfg)
+	cfg, err := settings.writer(url)
+	if err != nil {
+		return nil, nil, err
+	}
 	cfg.MaxConns = 4
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	return cpsql.OpenPostgres(pgdriver.Wrap(pool)), pool.Close, nil
+	store := settings.control(pool)
+	return store, func() { store.Close(); pool.Close() }, nil
 }
 
 func workBenchLoad(ctx context.Context, kind string, opt workbench.LoadOptions, budgetPath string,
@@ -417,7 +420,12 @@ func workBenchLoad(ctx context.Context, kind string, opt workbench.LoadOptions, 
 			fmt.Fprintln(stderr, "work-bench: HARNESS_DATABASE_URL is required for -store postgres")
 			return 2
 		}
-		cfg, err := pgxpool.ParseConfig(url)
+		settings, err := databaseConfig(getenv)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 2
+		}
+		cfg, err := settings.writer(url)
 		if err != nil {
 			fmt.Fprintln(stderr, "work-bench:", err)
 			return 2
@@ -429,7 +437,8 @@ func workBenchLoad(ctx context.Context, kind string, opt workbench.LoadOptions, 
 			return 2
 		}
 		defer pool.Close()
-		store = cpsql.OpenPostgres(pgdriver.Wrap(pool))
+		store = settings.control(pool)
+		defer store.Close()
 	default:
 		fmt.Fprintln(stderr, "work-bench: -store must be sqlite or postgres")
 		return 2

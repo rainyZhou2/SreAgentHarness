@@ -184,3 +184,58 @@ func TestRetryableTxError(t *testing.T) {
 		t.Error("an unknown error is not known to be rolled back")
 	}
 }
+
+func TestConcurrentTenantAdmissionPostgres(t *testing.T) {
+	admin, app, _ := pgTestStores(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	tenant := uuid.NewString()
+	queued := func(owner string) string {
+		id, step := seedRun(t, admin, owner)
+		if _, err := admin.pool.Exec(ctx, "UPDATE agent_runs SET status='QUEUED' WHERE id=$1", id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := admin.pool.Exec(ctx, "UPDATE agent_steps SET kind='reason',status='PENDING' WHERE id=$1", step); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, second := queued(tenant), queued(tenant)
+	other := uuid.NewString()
+	third := queued(other)
+	cfg := Config{MaxRunningPerTenant: 1, LockTimeout: 150 * time.Millisecond, TxRetries: -1}
+	a, b := New(admin.pool, cfg), New(app.pool, cfg)
+	tx, err := a.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	r, err := a.lockRun(ctx, tx, tenant, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := a.claim(ctx, r, "a", time.Minute); err != nil || outcome != nil {
+		t.Fatalf("first claim: %v %v", outcome, err)
+	}
+	if err := r.save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ClaimStep(WithTenant(ctx, other), third, "b", time.Minute); err != nil {
+		t.Fatalf("unrelated tenant blocked: %v", err)
+	}
+	scoped := WithTenant(ctx, tenant)
+	var lock *pgconn.PgError
+	if _, err := b.ClaimStep(scoped, second, "b", time.Minute); !errors.As(err, &lock) || lock.Code != "55P03" {
+		t.Fatalf("second replica must wait for uncommitted admission: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ClaimStep(scoped, second, "b", time.Minute); !errors.Is(err, domain.ErrNoRunnableStep) {
+		t.Fatalf("committed quota must defer: %v", err)
+	}
+	var attempts int
+	if err := admin.pool.QueryRow(ctx, "SELECT count(*) FROM step_attempts WHERE run_id=$1", second).Scan(&attempts); err != nil || attempts != 0 {
+		t.Fatalf("deferred run attempts=%d: %v", attempts, err)
+	}
+}

@@ -2,36 +2,70 @@ package pg
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/work"
 )
 
 func (s *Store) ActivateWorkRun(ctx context.Context, tenantID, runID string, owner domain.WorkRunOwner) error {
-	return s.inTx(ctx, func(tx pgx.Tx) error {
-		r, err := s.lockRun(ctx, tx, tenantID, runID)
-		if err != nil {
-			return err
+	return s.inKernelTx(ctx, func(tx pgx.Tx) error {
+		return s.activateWorkRunTx(ctx, tx, tenantID, runID, owner, time.Time{})
+	})
+}
+
+func (s *Store) AuthorizedActivation(check func(context.Context, pgx.Tx, work.RunActivation) (time.Time, error)) func(context.Context, work.RunActivation) error {
+	return func(ctx context.Context, req work.RunActivation) error {
+		if check == nil {
+			return work.ErrInvalid
 		}
-		status, err := domain.WorkRunActivationStatus(r.run, tenantID, owner)
-		if err != nil {
-			return err
-		}
-		if status == r.run.Status {
-			return nil
-		}
-		r.setStatus(status)
-		if err := r.event(ctx, "run.activated", "system", "", nil, nil, map[string]any{"work_owner": owner}); err != nil {
-			return err
-		}
-		if status == domain.RunQueued {
-			if err := r.wake(ctx, r.run.NotBefore); err != nil {
+		return s.inKernelTx(ctx, func(tx pgx.Tx) error {
+			until, err := check(ctx, tx, req)
+			if err != nil {
 				return err
 			}
+			if until.IsZero() {
+				return work.ErrLeaseLost
+			}
+			owner := domain.WorkRunOwner{WorkID: req.WorkID, Generation: req.Generation, StageID: req.StageID}
+			return s.activateWorkRunTx(ctx, tx, req.TenantID, req.RunID, owner, until)
+		})
+	}
+}
+
+func (s *Store) activateWorkRunTx(ctx context.Context, tx pgx.Tx, tenantID, runID string, owner domain.WorkRunOwner, until time.Time) error {
+	r, err := s.lockRun(ctx, tx, tenantID, runID)
+	if err != nil {
+		return err
+	}
+	if !until.IsZero() {
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp() < $1`, until).Scan(&live); err != nil {
+			return err
 		}
-		return r.save(ctx)
-	})
+		if !live {
+			return work.ErrLeaseLost
+		}
+	}
+	status, err := domain.WorkRunActivationStatus(r.run, tenantID, owner)
+	if err != nil {
+		return err
+	}
+	if status == r.run.Status {
+		return nil
+	}
+	r.setStatus(status)
+	if err := r.event(ctx, "run.activated", "system", "", nil, nil, map[string]any{"work_owner": owner}); err != nil {
+		return err
+	}
+	if status == domain.RunQueued {
+		if err := r.wake(ctx, r.run.NotBefore); err != nil {
+			return err
+		}
+	}
+	return r.save(ctx)
 }
 
 // ListWorkRuns is an internal all-tenant recovery inventory. Callers use the

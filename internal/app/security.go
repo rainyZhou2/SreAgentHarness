@@ -13,7 +13,6 @@ import (
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/security/revocation"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/cpsql/pglisten"
 	"go-sre-harness/internal/store/pg"
 )
@@ -68,15 +67,11 @@ func validateSecurity(mode security.Mode, deps security.Dependencies) error {
 	return nil
 }
 
-func buildSecurity(pool *pgxpool.Pool, cfg SecurityConfig, mode security.Mode, metrics *obs.Registry) (*securityRuntime, error) {
-	if pool == nil {
-		return nil, errors.New("security requires a PostgreSQL pool")
-	}
+func buildSecurity(pool *pgxpool.Pool, store *cpsql.Store, cfg SecurityConfig, mode security.Mode, metrics *obs.Registry) (*securityRuntime, error) {
 	constraints, err := security.CompileConstraints(cfg.Constraints)
 	if err != nil {
 		return nil, fmt.Errorf("security constraints: %w", err)
 	}
-	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	cache := revocation.NewCache(store, time.Now)
 	observer := newSecurityObserver(metrics)
 	service := &security.Service{

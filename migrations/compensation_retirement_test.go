@@ -1,8 +1,9 @@
-package migrations_test
+package migrations
 
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,14 +13,13 @@ import (
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/work"
-	"go-sre-harness/migrations"
 )
 
 func TestCompensationRetirementSerializesWithNewActions(t *testing.T) {
 	pool := freshDB(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	if err := migrations.Apply(ctx, pool); err != nil {
+	if err := Apply(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
@@ -50,15 +50,36 @@ func TestCompensationRetirementSerializesWithNewActions(t *testing.T) {
 		err      error
 	}
 	results := make(chan decision, 1)
+	retiring, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pid := retiring.Conn().PgConn().PID()
 	go func() {
 		var approved bool
-		err := pool.QueryRow(ctx, retire).Scan(&approved)
+		err := retiring.QueryRow(ctx, retire).Scan(&approved)
+		retiring.Release()
 		results <- decision{approved, err}
 	}()
-	select {
-	case result := <-results:
-		t.Fatalf("retirement finished before guarded insert committed: %+v", result)
-	case <-time.After(50 * time.Millisecond):
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+waiting:
+	for {
+		select {
+		case result := <-results:
+			t.Fatalf("retirement finished before guarded insert committed: %+v", result)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+			var blocked bool
+			if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))`, int32(pid)).Scan(&blocked); err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break waiting
+			}
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
@@ -87,5 +108,38 @@ func TestCompensationRetirementSerializesWithNewActions(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, insert, uuid.NewString(), w.TenantID, w.ID, "READY", `{}`); err != nil {
 		t.Fatalf("ordinary action was blocked by compensation retirement: %v", err)
+	}
+}
+
+func TestUpgradeBaselineWithUnprivilegedOwner(t *testing.T) {
+	pool := freshDB(t)
+	ctx := t.Context()
+	var superuser bool
+	if err := pool.QueryRow(ctx, `SELECT rolsuper FROM pg_roles WHERE rolname=current_user`).Scan(&superuser); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if superuser {
+		owner := "migration_" + uuid.NewString()[:8]
+		if _, err := tx.Exec(ctx, "CREATE ROLE "+owner+"; GRANT CREATE,USAGE ON SCHEMA public TO "+owner+"; SET LOCAL ROLE "+owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body, err := Source(baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, string(body)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL app.tenant_id='one-tenant'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT approve_compensation_scheduler_retirement()`); err == nil || !strings.Contains(err.Error(), "unscoped") {
+		t.Fatalf("tenant-scoped session attempted global approval: %v", err)
 	}
 }

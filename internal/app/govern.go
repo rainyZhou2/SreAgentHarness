@@ -25,8 +25,8 @@ import (
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/workengine"
+	"go-sre-harness/migrations"
 )
 
 const governUsage = `usage:
@@ -266,6 +266,10 @@ func Govern(ctx context.Context, cmd string, args []string, getenv func(string) 
 		fmt.Fprintln(stderr, cmd+":", err)
 		return 2
 	}
+	if _, err := databaseConfig(e); err != nil {
+		fmt.Fprintln(stderr, cmd+":", err)
+		return 2
+	}
 	path := *config
 	if path == "" {
 		path = e("HARNESS_CONFIG")
@@ -352,30 +356,35 @@ func doctor(ctx context.Context, cfg File, e Env, flags workengine.Flags, which 
 	var store *cpsql.Store
 	if url := e("HARNESS_DATABASE_URL"); url == "" {
 		add("db", errors.New("HARNESS_DATABASE_URL is not set"), "", "set HARNESS_DATABASE_URL")
+	} else if settings, err := databaseConfig(e); err != nil {
+		add("db", err, "", "check database settings")
+	} else if cfg, err := settings.writer(url); err != nil {
+		add("db", err, "", "check HARNESS_DATABASE_URL")
 	} else {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		p, err := pgxpool.New(cctx, url)
+		p, err := pgxpool.NewWithConfig(cctx, cfg)
 		if err == nil {
+			defer p.Close()
 			err = p.Ping(cctx)
 		}
 		cancel()
 		if err != nil {
-			// The driver's error may quote the connection string.
-			add("db", errors.New("the database is not reachable with the configured URL"), "", "check HARNESS_DATABASE_URL and network access")
+			add("db", errors.New("the database writer is not reachable with the configured URL"), "", "check HARNESS_DATABASE_URL, writer role and network access")
 		} else {
-			pool, store = p, cpsql.OpenPostgres(pgdriver.Wrap(p))
-			defer p.Close()
+			pool, store = p, settings.control(p)
+			defer store.Close()
 			if want["db"] {
-				add("db", nil, "connected", "")
+				add("db", nil, "connected to writer", "")
 			}
 		}
 	}
 	if want["migrations"] && pool != nil {
-		var v string
-		err := pool.QueryRow(ctx, `SELECT coalesce(max(version), '') FROM schema_migrations`).Scan(&v)
+		v, err := migrations.Current(ctx, pool)
 		switch {
+		case errors.Is(err, migrations.ErrLegacyLedger):
+			add("migrations", errors.New("pre-baseline migration ledger"), "", "stop all clients and verify a backup before harness migrate --adopt-baseline")
 		case err != nil:
-			add("migrations", errors.New("the schema_migrations table is not readable"), "", "run: harness migrate")
+			add("migrations", errors.New("the migration ledger is unreadable or inconsistent"), "", "run: harness migrate")
 		case v != workengine.ExpectedSchema():
 			add("migrations", fmt.Errorf("database schema is %q, this build needs %q", v, workengine.ExpectedSchema()), "", "run: harness migrate")
 		default:

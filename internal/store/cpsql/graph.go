@@ -159,7 +159,7 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 		if err := n.Scope.Check(parent); err != nil {
 			return err
 		}
-		lineage, err := s.lockWorkAncestors(ctx, tx, parent)
+		lineage, err := lockWorkAncestors(ctx, s, tx.QueryRowContext, parent)
 		if err != nil {
 			return err
 		}
@@ -196,7 +196,7 @@ func (s *Store) CreateChild(ctx context.Context, n work.NewChild) (work.Work, bo
 		if parent.Status.Terminal() {
 			return fmt.Errorf("%w: a closed Work cannot get children", work.ErrInvalid)
 		}
-		if err := s.checkWorkAuthority(ctx, tx, lineage, parent.Generation); err != nil {
+		if err := checkWorkAuthority(ctx, s, tx.QueryRowContext, lineage, parent.Generation); err != nil {
 			return err
 		}
 		root := lineage[len(lineage)-1]

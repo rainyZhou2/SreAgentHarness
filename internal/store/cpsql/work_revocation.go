@@ -18,14 +18,14 @@ type WorkRevocation struct {
 
 // lockWorkAncestors locks from a Work already held by the caller towards the
 // root. The immutable hierarchy determines the same order in every replica.
-func (s *Store) lockWorkAncestors(ctx context.Context, tx *sql.Tx, w work.Work) ([]work.Work, error) {
+func lockWorkAncestors[R rowScanner](ctx context.Context, s *Store, query rowQuery[R], w work.Work) ([]work.Work, error) {
 	lineage := []work.Work{w}
 	seen := map[string]bool{w.ID: true}
 	for w.ParentID != "" {
 		if seen[w.ParentID] || len(lineage) >= work.MaxGraphNodes {
 			return nil, fmt.Errorf("%w: invalid Work ancestry", work.ErrInvalid)
 		}
-		parent, err := s.lockWork(ctx, tx, w.TenantID, w.ParentID)
+		parent, err := lockWorkRow(ctx, s, query, w.TenantID, w.ParentID)
 		if err != nil {
 			return nil, err
 		}
@@ -38,7 +38,7 @@ func (s *Store) lockWorkAncestors(ctx context.Context, tx *sql.Tx, w work.Work) 
 
 // checkWorkAuthority runs after every ancestor lock is acquired. An ancestor
 // may have committed a cancellation while we waited for its lock.
-func (s *Store) checkWorkAuthority(ctx context.Context, tx *sql.Tx, lineage []work.Work, generation int) error {
+func checkWorkAuthority[R rowScanner](ctx context.Context, s *Store, query rowQuery[R], lineage []work.Work, generation int) error {
 	for i, w := range lineage {
 		gen := w.Generation
 		if i == 0 {
@@ -47,7 +47,7 @@ func (s *Store) checkWorkAuthority(ctx context.Context, tx *sql.Tx, lineage []wo
 		if w.Status == work.StatusCancelled && (i != 0 || gen == w.Generation) {
 			return fmt.Errorf("%w: Work authority was revoked by %s", work.ErrInvalid, w.ID)
 		}
-		revoked, err := s.workGenerationRevoked(ctx, tx, w.TenantID, w.ID, gen)
+		revoked, err := workGenerationRevoked(ctx, s, query, w.TenantID, w.ID, gen)
 		if err != nil {
 			return err
 		}
@@ -58,11 +58,9 @@ func (s *Store) checkWorkAuthority(ctx context.Context, tx *sql.Tx, lineage []wo
 	return nil
 }
 
-func (s *Store) workGenerationRevoked(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, tenantID, workID string, generation int) (bool, error) {
+func workGenerationRevoked[R rowScanner](ctx context.Context, s *Store, query rowQuery[R], tenantID, workID string, generation int) (bool, error) {
 	var one int
-	err := q.QueryRowContext(ctx, s.q(`SELECT 1 FROM work_revocations WHERE tenant_id=? AND work_id=? AND generation>=? LIMIT 1`),
+	err := query(ctx, s.q(`SELECT 1 FROM work_revocations WHERE tenant_id=? AND work_id=? AND generation>=? LIMIT 1`),
 		tenantID, workID, generation).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -71,7 +69,7 @@ func (s *Store) workGenerationRevoked(ctx context.Context, q interface {
 }
 
 func (s *Store) WorkGenerationRevoked(ctx context.Context, tenantID, workID string, generation int) (bool, error) {
-	return s.workGenerationRevoked(ctx, s.db, tenantID, workID, generation)
+	return workGenerationRevoked(ctx, s, s.db.QueryRowContext, tenantID, workID, generation)
 }
 
 // revokeWorkTree runs with the source row locked. Child creation and

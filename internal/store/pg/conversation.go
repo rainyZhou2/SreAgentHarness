@@ -101,7 +101,7 @@ func (s *Store) GetSession(ctx context.Context, tenantID, sessionID string) (dom
 // SubmitTurn implements the "submit turn" transaction of §29.3.
 func (s *Store) SubmitTurn(ctx context.Context, req domain.SubmitTurnRequest, policy domain.BranchPolicy, maxPending int) (domain.SubmittedTurn, error) {
 	var out domain.SubmittedTurn
-	err := s.inTx(ctx, func(tx pgx.Tx) error {
+	err := s.inReservationTx(ctx, func(tx pgx.Tx) error {
 		sess, err := scanSession(tx.QueryRow(ctx, `SELECT `+sessionCols+` FROM conversation_sessions
 			WHERE id=$1 AND tenant_id=$2`, req.SessionID, req.TenantID))
 		if err != nil {
@@ -495,7 +495,7 @@ func (s *Store) ResumeSession(ctx context.Context, tenantID, sessionID string) (
 		v.Branches = append(v.Branches, b)
 	}
 	rows.Close()
-	turns, err := s.ListTurns(ctx, tenantID, sessionID, sess.DefaultBranchID)
+	turns, err := s.turns(ctx, tenantID, sessionID, sess.DefaultBranchID, contracts.PageCursor{}, nil, true)
 	if err != nil {
 		return v, err
 	}
@@ -514,21 +514,51 @@ func (s *Store) ResumeSession(ctx context.Context, tenantID, sessionID string) (
 }
 
 func (s *Store) ListTurns(ctx context.Context, tenantID, sessionID, branchID string) ([]domain.Turn, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+turnCols+` FROM conversation_turns WHERE tenant_id=$1 AND session_id=$2
-		AND ($3 = '' OR branch_id::text = $3) ORDER BY branch_id, seq`, tenantID, sessionID, branchID)
+	return s.turns(ctx, tenantID, sessionID, branchID, contracts.PageCursor{}, nil, false)
+}
+
+func (s *Store) ListTurnsPage(ctx context.Context, tenantID, sessionID, branchID string, limit int, cursor string) ([]domain.Turn, string, error) {
+	c, err := historyCursor(cursor, true, "pg.turns", tenantID, sessionID, branchID)
+	if err != nil || branchID != "" && c.ID != "" && c.ID != branchID {
+		return nil, "", contracts.ErrPageCursor
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	n := limit + 1
+	items, err := s.turns(ctx, tenantID, sessionID, branchID, c, &n, false)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(items) > limit {
+		last := items[limit-1]
+		c.Seq = last.Seq
+		return items[:limit], c.Encode(last.BranchID), nil
+	}
+	return items, "", nil
+}
+
+func (s *Store) turns(ctx context.Context, tenantID, sessionID, branchID string, c contracts.PageCursor, limit *int, active bool) ([]domain.Turn, error) {
+	if !validID(sessionID) || branchID != "" && !validID(branchID) {
+		return nil, domain.ErrNotFound
+	}
+	query := `SELECT ` + turnCols + ` FROM conversation_turns WHERE tenant_id=$1 AND session_id=$2`
+	args := []any{tenantID, sessionID, limit}
+	if active {
+		query += ` AND status IN ('RUNNING','QUEUED')`
+	}
+	if branchID != "" {
+		query += ` AND branch_id=$4 AND seq>$5`
+		args = append(args, branchID, c.Seq)
+	} else if c.ID != "" {
+		query += ` AND (branch_id,seq)>($4,$5)`
+		args = append(args, c.ID, c.Seq)
+	}
+	rows, err := s.pool.Query(ctx, query+` ORDER BY branch_id,seq LIMIT $3`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []domain.Turn
-	for rows.Next() {
-		t, err := scanTurn(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Turn, error) { return scanTurn(row) })
 }
 
 func (s *Store) GetTurn(ctx context.Context, tenantID, turnID string) (domain.Turn, error) {
@@ -592,39 +622,61 @@ type SessionFilter = contracts.SessionFilter
 // ListSessions returns the tenant's sessions in one status (ACTIVE by
 // default), most recently used first, optionally filtered by title.
 func (s *Store) ListSessions(ctx context.Context, tenantID string, f SessionFilter) ([]SessionSummary, error) {
+	items, _, err := s.ListSessionsPage(ctx, tenantID, f, "")
+	return items, err
+}
+
+func (s *Store) ListSessionsPage(ctx context.Context, tenantID string, f SessionFilter, cursor string) ([]SessionSummary, string, error) {
 	if f.Status == "" {
 		f.Status = "ACTIVE"
 	}
-	if f.Limit <= 0 {
+	if f.Limit <= 0 || f.Limit > 500 {
 		f.Limit = 50
 	}
-	like := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(f.Query) + "%"
-	rows, err := s.pool.Query(ctx, `SELECT s.id, s.tenant_id, s.created_by, s.title, s.profile_id, s.profile_version, s.status,
-			COALESCE(s.default_branch_id::text, ''), s.incident_id::text, s.created_at,
-			COALESCE(t.last_at, s.created_at), COALESCE(t.n, 0), COALESCE(t.active, 0), COALESCE(t.run_id::text, '')
-		FROM conversation_sessions s
-		LEFT JOIN LATERAL (SELECT max(created_at) AS last_at, count(*) AS n,
-				count(*) FILTER (WHERE status IN ('ACCEPTED','QUEUED','RUNNING')) AS active,
-				(SELECT run_id FROM conversation_turns WHERE tenant_id=s.tenant_id AND session_id=s.id
-					AND run_id IS NOT NULL ORDER BY seq DESC LIMIT 1) AS run_id
-			FROM conversation_turns WHERE tenant_id=s.tenant_id AND session_id=s.id) t ON true
-		WHERE s.tenant_id=$1 AND s.status=$3 AND ($4 = '%%' OR COALESCE(s.title, '') ILIKE $4)
-		  AND ($5 = '' OR s.created_by = $5)
-		ORDER BY 10 DESC, s.id DESC LIMIT $2`, tenantID, f.Limit, f.Status, like, f.CreatedBy)
+	c, err := historyCursor(cursor, false, "pg.sessions", tenantID, f.CreatedBy, f.Status, f.Query)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	defer rows.Close()
-	var out []SessionSummary
-	for rows.Next() {
+	like := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(f.Query) + "%"
+	query := `WITH candidates AS (
+		SELECT s.*,COALESCE((SELECT created_at FROM conversation_turns
+			WHERE tenant_id=s.tenant_id AND session_id=s.id ORDER BY created_at DESC LIMIT 1),s.created_at) AS activity
+		FROM conversation_sessions s
+		WHERE s.tenant_id=$1 AND s.status=$3 AND ($4='%%' OR COALESCE(s.title,'') ILIKE $4)
+			AND ($5='' OR s.created_by=$5)
+	), page AS (SELECT * FROM candidates`
+	args := []any{tenantID, f.Limit + 1, f.Status, like, f.CreatedBy}
+	if c.ID != "" {
+		query += ` WHERE (activity,id)<($6,$7)`
+		args = append(args, c.At, c.ID)
+	}
+	rows, err := s.pool.Query(ctx, query+` ORDER BY activity DESC,id DESC LIMIT $2)
+		SELECT s.id,s.tenant_id,s.created_by,s.title,s.profile_id,s.profile_version,s.status,
+			COALESCE(s.default_branch_id::text,''),s.incident_id::text,s.created_at,
+			s.activity,t.n,t.active,COALESCE(t.run_id::text,'')
+		FROM page s CROSS JOIN LATERAL (
+			SELECT count(*) AS n,count(*) FILTER (WHERE status IN ('ACCEPTED','QUEUED','RUNNING')) AS active,
+				(SELECT run_id FROM conversation_turns WHERE tenant_id=s.tenant_id AND session_id=s.id
+					AND run_id IS NOT NULL ORDER BY created_at DESC,seq DESC,id DESC LIMIT 1) AS run_id
+			FROM conversation_turns WHERE tenant_id=s.tenant_id AND session_id=s.id
+		) t ORDER BY s.activity DESC,s.id DESC`, args...)
+	if err != nil {
+		return nil, "", err
+	}
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (SessionSummary, error) {
 		var x SessionSummary
-		if err := rows.Scan(&x.ID, &x.TenantID, &x.CreatedBy, &x.Title, &x.ProfileID, &x.ProfileVersion, &x.Status, &x.DefaultBranchID,
-			&x.IncidentID, &x.CreatedAt, &x.LastActivityAt, &x.Turns, &x.ActiveTurns, &x.LatestRunID); err != nil {
-			return nil, err
-		}
-		out = append(out, x)
+		err := row.Scan(&x.ID, &x.TenantID, &x.CreatedBy, &x.Title, &x.ProfileID, &x.ProfileVersion, &x.Status, &x.DefaultBranchID,
+			&x.IncidentID, &x.CreatedAt, &x.LastActivityAt, &x.Turns, &x.ActiveTurns, &x.LatestRunID)
+		return x, err
+	})
+	if err != nil {
+		return nil, "", err
 	}
-	return out, rows.Err()
+	if len(items) > f.Limit {
+		last := items[f.Limit-1]
+		return items[:f.Limit], c.Next(last.LastActivityAt, last.ID), nil
+	}
+	return items, "", nil
 }
 
 // UpdateSession renames a session and/or changes its status (ACTIVE,

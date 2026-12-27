@@ -28,9 +28,9 @@ docker run --rm --network none sre-harness-acceptance:local version
 
 [Chart values](../deploy/helm/sre-agent-harness/values.yaml) · [Token schema](../deploy/tokens.example.json) · [PostgreSQL rollback](reference.md#postgresql-runtime-rollback)
 
-Provision PostgreSQL 14+, NATS with JetStream and a shared writable PVC before installation. Create the following resources in the destination namespace through your secret manager. Keep runtime logins separate from migration owners. Runtime roles need grants on application tables and sequences without superuser or BYPASSRLS. Allow the migration owner to create compatibility schemas. Grant access to new application tables through default privileges. See the [isolated acceptance script](../scripts/release/check-chart.sh) for test fixtures.
+Provision PostgreSQL 14+, NATS with JetStream and a shared writable PVC before installation. Create the following resources in the destination namespace through your secret manager. Keep runtime logins separate from migration owners. Runtime roles need grants on application tables and sequences without superuser or BYPASSRLS. Give runtime logins read-only access to the migration ledger and scheduler gate. Existing 0051/0052 databases require a separate offline conversion by the owner with database CREATE permission before Helm upgrade. Grant access to new application tables through default privileges. See the [isolated acceptance script](../scripts/release/check-chart.sh) for test fixtures.
 
-部署前准备 PostgreSQL 14+、启用 JetStream 的 NATS 和共享可写 PVC。使用密钥管理系统在目标命名空间创建以下资源。迁移身份需要创建兼容模式的权限。运行身份应仅有业务表与序列的必要权限，无超级用户或 BYPASSRLS 权限。提前配置新表的默认授权。
+部署前准备 PostgreSQL 14+、启用 JetStream 的 NATS 和共享可写 PVC。使用密钥管理系统在目标命名空间创建以下资源。0051 或 0052 的旧库在 Helm 升级前需要由拥有数据库 CREATE 权限的所有者完成[离线转换](reference.zh-CN.md#postgresql-运行时回滚)。运行身份对迁移账本和调度器退役开关仅有读权限。运行身份应仅有业务表与序列的必要权限，无超级用户或 BYPASSRLS 权限。提前配置新表的默认授权。
 
 | Object | Required data / 必需内容 |
 | --- | --- |

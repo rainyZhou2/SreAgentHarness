@@ -77,11 +77,11 @@ func (s *Store) Reserve(ctx context.Context, r quota.LeaseRequest) (quota.Reserv
 			if w.Status.Terminal() || generation != w.Generation {
 				return fmt.Errorf("%w: model-run reservation has stale Work authority", work.ErrInvalid)
 			}
-			lineage, err := s.lockWorkAncestors(ctx, tx, w)
+			lineage, err := lockWorkAncestors(ctx, s, tx.QueryRowContext, w)
 			if err != nil {
 				return err
 			}
-			if err := s.checkWorkAuthority(ctx, tx, lineage, generation); err != nil {
+			if err := checkWorkAuthority(ctx, s, tx.QueryRowContext, lineage, generation); err != nil {
 				return err
 			}
 		}

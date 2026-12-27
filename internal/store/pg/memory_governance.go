@@ -10,9 +10,9 @@ import (
 	"go-sre-harness/internal/memory"
 )
 
-func memorySubjects(ctx context.Context) []string {
+func memorySubjects(ctx context.Context, tenantID string) []string {
 	access, ok := memory.AccessFrom(ctx)
-	if !ok {
+	if !ok || access.TenantID != tenantID {
 		return []string{}
 	}
 	return access.Subjects

@@ -94,7 +94,7 @@ func (s *Store) ForkRun(ctx context.Context, req ForkRunRequest) (domain.Run, bo
 	}
 	var out domain.Run
 	var created bool
-	err = s.inTx(ctx, func(tx pgx.Tx) error {
+	err = s.inReservationTx(ctx, func(tx pgx.Tx) error {
 		r, c, err := s.createRunTx(ctx, tx, CreateRunRequest{TenantID: req.TenantID, IncidentID: src.IncidentID,
 			ProfileID: src.ProfileID, ProfileVersion: version, GoalRef: src.GoalRef, GoalHash: goalHash,
 			IdempotencyKey: req.IdempotencyKey, InitiatorType: "user", InitiatorID: req.ActorID, ForkedFrom: &cp.ID,

@@ -60,7 +60,7 @@ func (s *Store) WithRunActivation(ctx context.Context, req work.RunActivation, a
 		_ = tx.Rollback()
 	}()
 	if s.d == Postgres {
-		if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout','5000',true), set_config('statement_timeout','15000',true)`); err != nil {
+		if err := s.applyTxLimits(ctx, tx); err != nil {
 			return err
 		}
 	} else {
@@ -91,45 +91,51 @@ func (s *Store) WithRunActivation(ctx context.Context, req work.RunActivation, a
 }
 
 func (s *Store) checkRunActivation(ctx context.Context, tx *sql.Tx, req work.RunActivation) error {
+	_, err := CheckActivationTx(ctx, s, tx.QueryRowContext, req)
+	return err
+}
+
+// CheckActivationTx holds the Work and ancestor locks in the caller's transaction.
+func CheckActivationTx[R rowScanner](ctx context.Context, s *Store, query rowQuery[R], req work.RunActivation) (time.Time, error) {
 	if req.ExpectedVersion <= 0 || req.LeaseOwner == "" || req.Generation <= 0 || req.StageID == "" || req.RunID == "" {
-		return fmt.Errorf("%w: incomplete run activation authority", work.ErrInvalid)
+		return time.Time{}, fmt.Errorf("%w: incomplete run activation authority", work.ErrInvalid)
 	}
-	w, err := s.lockWork(ctx, tx, req.TenantID, req.WorkID)
+	w, err := lockWorkRow(ctx, s, query, req.TenantID, req.WorkID)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if w.Version != req.ExpectedVersion {
-		return work.ErrVersionConflict
+		return time.Time{}, work.ErrVersionConflict
 	}
 	stage, ok := w.CurrentStage()
 	if w.Status != work.StatusActive || w.Generation != req.Generation || !ok || stage.ID != req.StageID {
-		return fmt.Errorf("%w: inactive run owner", work.ErrInvalid)
+		return time.Time{}, fmt.Errorf("%w: inactive run owner", work.ErrInvalid)
 	}
-	lineage, err := s.lockWorkAncestors(ctx, tx, w)
+	lineage, err := lockWorkAncestors(ctx, s, query, w)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	for _, owner := range lineage {
 		if owner.NeedsAssignment(s.now()) {
-			return fmt.Errorf("%w: improvement needs assignment", work.ErrInvalid)
+			return time.Time{}, fmt.Errorf("%w: improvement needs assignment", work.ErrInvalid)
 		}
 	}
-	if err := s.checkWorkAuthority(ctx, tx, lineage, req.Generation); err != nil {
-		return err
+	if err := checkWorkAuthority(ctx, s, query, lineage, req.Generation); err != nil {
+		return time.Time{}, err
 	}
 	var n int
-	if err := tx.QueryRowContext(ctx, s.q(`SELECT count(*) FROM work_run_links
+	if err := query(ctx, s.q(`SELECT count(*) FROM work_run_links
 		WHERE tenant_id=? AND work_id=? AND run_id=? AND role='owner' AND generation=? AND stage_id=?`),
 		req.TenantID, req.WorkID, req.RunID, req.Generation, req.StageID).Scan(&n); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if n != 1 {
-		return fmt.Errorf("%w: run reservation has no matching owner link", work.ErrInvalid)
+		return time.Time{}, fmt.Errorf("%w: run reservation has no matching owner link", work.ErrInvalid)
 	}
 	if w.LeaseOwner != req.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(s.now()) {
-		return work.ErrLeaseLost
+		return time.Time{}, work.ErrLeaseLost
 	}
-	return nil
+	return *w.LeaseUntil, nil
 }
 
 func (s *Store) CheckSharedActivation(ctx context.Context, tx *sql.Tx, req work.RunActivation) error {

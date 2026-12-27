@@ -14,7 +14,7 @@
 
 ## 启用分池扩容
 
-1. 先停止旧版本的分池和切流派发，核对未结预留，应用包含 0047 容量锁和 0048 值班表的迁移，再统一升级派发实例。多副本需使用同一个 PostgreSQL 控制库。旧版本不会参与新增容量锁。
+1. 先停止旧版本的分池和切流派发，核对未结预留，按[团队数据库升级步骤](../../docs/reference.zh-CN.md#postgresql-运行时回滚)校验数据库基线，再统一升级派发实例。多副本需使用同一个 PostgreSQL 控制库。禁止混用旧派发实例。
 2. Kubernetes 只读身份需要 get 指定 Deployment 和 kube-system Namespace，list 全集群 Nodes 和 Pods，以及 list 目标命名空间的 autoscaling/v2 HPA。查询历史版本还需要 list ReplicaSets。切流预检需要 get 对应 VirtualService。仅向执行身份授予受管对象所需的 patch Deployment 或 update VirtualService 权限。
 3. 确认副本控制权已移交，Deployment 注解为 `sre-harness.io/replica-owner=sre-harness`。HPA、外部 scale 管理器、未收敛的发布和不匹配的回执会阻止变更。发生漂移时先核对动作与集群审计，确认当前期望副本及唯一控制者后再由维护人员处理旧回执。
 4. Pod 模板使用 `nvidia.com/gpu` 或具体 `nvidia.com/mig-*` 资源，数量与 `gpus_per_replica` 一致。通过 nodeSelector 的 `sre-harness.io/pool` 和 `nvidia.com/gpu.product` 划分资源池与型号，缺省维度使用通配范围。DCGM 数据源应限定在该 Kubernetes 集群，闲置设备要求 pod 标签为空，MIG 数据需要 GPU_I_PROFILE。预检按节点交集计算 `floor(min(调度余量, 同节点 DCGM 空闲设备量) / 单副本卡数)` 并拒绝跨节点错配、过期或不完整的读数。

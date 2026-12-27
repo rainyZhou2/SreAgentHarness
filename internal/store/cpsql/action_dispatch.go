@@ -28,11 +28,11 @@ func (s *Store) validateActionDispatch(ctx context.Context, tx *sql.Tx, w work.W
 			return false, fmt.Errorf("%w: the action no longer belongs to the active Work stage", action.ErrPrecondition)
 		}
 	}
-	lineage, err := s.lockWorkAncestors(ctx, tx, w)
+	lineage, err := lockWorkAncestors(ctx, s, tx.QueryRowContext, w)
 	if err != nil {
 		return false, err
 	}
-	if err := s.checkWorkAuthority(ctx, tx, lineage, rec.Generation); err != nil {
+	if err := checkWorkAuthority(ctx, s, tx.QueryRowContext, lineage, rec.Generation); err != nil {
 		if errors.Is(err, work.ErrInvalid) {
 			return false, fmt.Errorf("%w: %w", action.ErrPrecondition, err)
 		}

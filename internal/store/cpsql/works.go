@@ -158,10 +158,16 @@ func (s *Store) GetWork(ctx context.Context, tenantID, workID string) (work.Work
 }
 
 func (s *Store) lockWork(ctx context.Context, tx *sql.Tx, tenantID, workID string) (work.Work, error) {
+	return lockWorkRow(ctx, s, tx.QueryRowContext, tenantID, workID)
+}
+
+type rowQuery[R rowScanner] func(context.Context, string, ...any) R
+
+func lockWorkRow[R rowScanner](ctx context.Context, s *Store, query rowQuery[R], tenantID, workID string) (work.Work, error) {
 	if !cpkit.ValidID(workID) {
 		return work.Work{}, work.ErrNotFound
 	}
-	return scanWork(tx.QueryRowContext(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND id=?`+s.forUpdate()),
+	return scanWork(query(ctx, s.q(`SELECT `+workCols+` FROM agent_works WHERE tenant_id=? AND id=?`+s.forUpdate()),
 		tenantID, workID))
 }
 
@@ -361,7 +367,7 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			return err
 		}
 		cancelling := m.Status != nil && *m.Status == work.StatusCancelled
-		lineage, err := s.lockWorkAncestors(ctx, tx, w)
+		lineage, err := lockWorkAncestors(ctx, s, tx.QueryRowContext, w)
 		if err != nil {
 			return err
 		}
@@ -370,7 +376,7 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 			if w.Status.Terminal() && m.Command != nil && m.Command.Type == work.CmdReopen && m.Generation != nil {
 				generation = *m.Generation
 			}
-			if err := s.checkWorkAuthority(ctx, tx, lineage, generation); err != nil {
+			if err := checkWorkAuthority(ctx, s, tx.QueryRowContext, lineage, generation); err != nil {
 				return err
 			}
 		}
@@ -820,11 +826,6 @@ func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, 
 	var out []work.Work
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		out = out[:0]
-		if s.d == Postgres {
-			if _, err := tx.ExecContext(ctx, `SET LOCAL harness.compensation_work_claim = 'on'`); err != nil {
-				return err
-			}
-		}
 		where, order := "", queueRank+", "
 		args := []any{s.t(now), s.t(now)}
 		if queue != "" {

@@ -28,6 +28,7 @@ import (
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/incident/duty"
 	"go-sre-harness/internal/localdb"
+	"go-sre-harness/internal/store/pgtx"
 )
 
 // Dialect selects SQL differences.
@@ -49,7 +50,8 @@ type Store struct {
 	Clock            cpkit.Clock
 	// TxRetries re-runs transactions PostgreSQL rolled back (deadlock,
 	// serialization failure, lock timeout).
-	TxRetries int
+	TxRetries                     int
+	LockTimeout, StatementTimeout time.Duration
 	// Fairness orders Works at claim time (aging, tenant fairness).
 	Fairness                   Fairness
 	RequireActionAuthorization bool
@@ -57,7 +59,7 @@ type Store struct {
 }
 
 func OpenPostgres(db *sql.DB, constraintName func(error) string) *Store {
-	return &Store{db: db, d: Postgres, TxRetries: 3, ownsDB: true, constraintName: constraintName}
+	return &Store{db: db, d: Postgres, TxRetries: 3, LockTimeout: 5 * time.Second, StatementTimeout: 15 * time.Second, ownsDB: true, constraintName: constraintName}
 }
 
 //go:embed schema.sql
@@ -377,19 +379,16 @@ func nullStr(v string) any {
 // tx runs fn in a transaction, retrying PostgreSQL transactions the server
 // guarantees were rolled back. fn must be re-runnable.
 func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	retries := s.TxRetries
-	for i := 0; ; i++ {
-		err := s.tx1(ctx, fn)
-		if err == nil || i >= retries || ctx.Err() != nil || !retryable(err) {
-			return err
-		}
-		d := time.Duration(20<<i) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(d):
-		}
+	return pgtx.Retry(ctx, s.TxRetries, retryable, func() error { return s.tx1(ctx, fn) })
+}
+
+func (s *Store) applyTxLimits(ctx context.Context, tx *sql.Tx) error {
+	lock, stmt := pgtx.Milliseconds(s.LockTimeout), pgtx.Milliseconds(s.StatementTimeout)
+	if lock == "" && stmt == "" {
+		return nil
 	}
+	_, err := tx.ExecContext(ctx, pgtx.SetTimeouts, lock, stmt)
+	return err
 }
 
 func (s *Store) tx1(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
@@ -407,7 +406,7 @@ func (s *Store) tx1(ctx context.Context, fn func(tx *sql.Tx) error) (err error) 
 		}
 	}()
 	if s.d == Postgres {
-		if _, err = tx.ExecContext(ctx, `SELECT set_config('lock_timeout','5000',true), set_config('statement_timeout','15000',true)`); err != nil {
+		if err = s.applyTxLimits(ctx, tx); err != nil {
 			return err
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"go-sre-harness/internal/domain"
+	contracts "go-sre-harness/internal/store"
 )
 
 // EnsureProfile registers an immutable profile version (no-op if it exists).
@@ -88,7 +89,7 @@ func checkProfileRunnable(ctx context.Context, tx pgx.Tx, tenantID, profileID st
 func (s *Store) CreateRun(ctx context.Context, req CreateRunRequest) (domain.Run, bool, error) {
 	var run domain.Run
 	created := false
-	err := s.inTx(ctx, func(tx pgx.Tx) error {
+	err := s.inReservationTx(ctx, func(tx pgx.Tx) error {
 		r, isNew, err := s.createRunTx(ctx, tx, req)
 		if err != nil {
 			return err
@@ -104,6 +105,16 @@ func (s *Store) CreateRun(ctx context.Context, req CreateRunRequest) (domain.Run
 		return nil
 	})
 	return run, created, err
+}
+
+// The quota count must see reservations committed while waiting for the tenant row.
+func (s *Store) inReservationTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		if err := s.applyTxLimits(ctx, tx); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
 }
 
 // createRunTx inserts a run inside an existing transaction and returns it
@@ -219,7 +230,7 @@ func (s *Store) createRunTx(ctx context.Context, tx pgx.Tx, req CreateRunRequest
 // checkRunQuota enforces tenant_active_runs_limit / tenant_queued_runs_limit (§14.4, §14.6).
 func (s *Store) checkRunQuota(ctx context.Context, tx pgx.Tx, tenantID string) error {
 	var maxActive, maxQueued int
-	err := tx.QueryRow(ctx, `SELECT max_active_runs, max_queued_runs FROM tenant_quotas WHERE tenant_id=$1`,
+	err := tx.QueryRow(ctx, `SELECT max_active_runs, max_queued_runs FROM tenant_quotas WHERE tenant_id=$1 FOR UPDATE`,
 		tenantID).Scan(&maxActive, &maxQueued)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -421,41 +432,43 @@ func loadIntent(ctx context.Context, q querier, tenantID, stepID string) (*domai
 // ListRuns returns the tenant's most recent runs, newest first; an empty
 // status lists every status.
 func (s *Store) ListRuns(ctx context.Context, tenantID string, status domain.RunStatus, limit int) ([]domain.Run, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+runCols+` FROM agent_runs
-		WHERE tenant_id=$1 AND ($2 = '' OR status=$2) ORDER BY created_at DESC, id DESC LIMIT $3`,
-		tenantID, string(status), limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []domain.Run
-	for rows.Next() {
-		run, err := scanRun(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, run)
-	}
-	return out, rows.Err()
+	return s.listRuns(ctx, tenantID, status, limit, nil, contracts.PageCursor{})
 }
 
-// ListRunsFor is ListRuns limited to what userID may see: runs no user
-// started (triggers, schedules, Works) and the runs that user started.
 func (s *Store) ListRunsFor(ctx context.Context, tenantID string, status domain.RunStatus, limit int, userID string) ([]domain.Run, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+runCols+` FROM agent_runs
-		WHERE tenant_id=$1 AND ($2 = '' OR status=$2) AND (initiator_type IN ('system','service_principal') OR initiator_id = $4)
-		ORDER BY created_at DESC, id DESC LIMIT $3`, tenantID, string(status), limit, userID)
+	return s.listRuns(ctx, tenantID, status, limit, &userID, contracts.PageCursor{})
+}
+
+func (s *Store) ListRunsPage(ctx context.Context, tenant string, status domain.RunStatus, limit int, user *string, cursor string) ([]domain.Run, string, error) {
+	c, err := historyCursor(cursor, false, "runs", tenant, status, user)
+	if err != nil {
+		return nil, "", err
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	runs, err := s.listRuns(ctx, tenant, status, limit+1, user, c)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(runs) > limit {
+		last := runs[limit-1]
+		return runs[:limit], c.Next(last.CreatedAt, last.ID), nil
+	}
+	return runs, "", nil
+}
+
+func (s *Store) listRuns(ctx context.Context, tenant string, status domain.RunStatus, limit int, user *string, c contracts.PageCursor) ([]domain.Run, error) {
+	query := `SELECT ` + runCols + ` FROM agent_runs WHERE tenant_id=$1 AND ($2='' OR status=$2)
+		AND ($4::text IS NULL OR initiator_type IN ('system','service_principal') OR initiator_id=$4)`
+	args := []any{tenant, string(status), limit, user}
+	if c.ID != "" {
+		query += ` AND (created_at,id)<($5,$6)`
+		args = append(args, c.At, c.ID)
+	}
+	rows, err := s.pool.Query(ctx, query+` ORDER BY created_at DESC,id DESC LIMIT $3`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []domain.Run
-	for rows.Next() {
-		run, err := scanRun(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, run)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Run, error) { return scanRun(row) })
 }

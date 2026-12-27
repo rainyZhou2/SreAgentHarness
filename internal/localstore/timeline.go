@@ -9,7 +9,7 @@ import (
 )
 
 func (s *Store) ListTurnsPage(ctx context.Context, tenant, session, branch string, limit int, cursor string) ([]domain.Turn, string, error) {
-	c, err := parseCursor(cursor, true, "turns", tenant, session, branch)
+	c, err := contracts.ParsePageCursor(cursor, true, "turns", tenant, session, branch)
 	if err != nil {
 		return nil, "", err
 	}
@@ -40,13 +40,13 @@ func (s *Store) ListTurnsPage(ctx context.Context, tenant, session, branch strin
 	if len(out) > limit {
 		last := out[limit-1]
 		c.Seq = last.Seq
-		return out[:limit], c.encode(last.ID), nil
+		return out[:limit], c.Encode(last.ID), nil
 	}
 	return out, "", nil
 }
 
 func (s *Store) ListIncidentEventsPage(ctx context.Context, tenant, incident string, upTo int64, limit int, cursor string) ([]contracts.IncidentEvent, string, error) {
-	c, err := parseCursor(cursor, true, "incident", tenant, incident, upTo)
+	c, err := contracts.ParsePageCursor(cursor, true, "incident", tenant, incident, upTo)
 	if err != nil {
 		return nil, "", err
 	}
@@ -74,13 +74,13 @@ func (s *Store) ListIncidentEventsPage(ctx context.Context, tenant, incident str
 	}
 	if len(out) > limit {
 		c.Seq = out[limit-1].Version
-		return out[:limit], c.encode(incident), nil
+		return out[:limit], c.Encode(incident), nil
 	}
 	return out, "", nil
 }
 
 func (s *Store) ListExperiencesPage(ctx context.Context, tenant, run string, limit int, cursor string) ([]contracts.ExperienceView, string, error) {
-	c, err := parseCursor(cursor, false, "experiences", tenant, run)
+	c, err := contracts.ParsePageCursor(cursor, false, "experiences", tenant, run)
 	if err != nil {
 		return nil, "", err
 	}
@@ -114,7 +114,7 @@ func (s *Store) ListExperiencesPage(ctx context.Context, tenant, run string, lim
 	}
 	if len(out) > limit {
 		last := out[limit-1]
-		return out[:limit], c.next(last.CreatedAt, tenant+"/"+last.RunID), nil
+		return out[:limit], c.Next(last.CreatedAt, tenant+"/"+last.RunID), nil
 	}
 	return out, "", nil
 }

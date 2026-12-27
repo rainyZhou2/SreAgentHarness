@@ -271,7 +271,7 @@ func (s *Store) ServiceCapabilityNotes(ctx context.Context, tenantID string, ser
 			)
 		)
 		ORDER BY CASE c.kind WHEN 'tool' THEN 0 WHEN 'skill' THEN 1 WHEN 'mcp_server' THEN 2 ELSE 3 END,
-			c.name LIMIT $4`, tenantID, services, refs, limit, memorySubjects(ctx))
+			c.name LIMIT $4`, tenantID, services, refs, limit, memorySubjects(ctx, tenantID))
 	if err != nil {
 		return nil, err
 	}

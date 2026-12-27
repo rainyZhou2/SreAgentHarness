@@ -89,8 +89,10 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_SPECULATIVE_TOOLS` | 模型仍在流式输出时提前执行允许的只读调用，工具步直接复用结果（默认 `false`） |
 | `HARNESS_LEASE_SAFETY_MARGIN` | worker 在心跳间隔之外，再从租约中扣除的时钟漂移余量；按这个保守估计租约耗尽后即停止执行，也绝不派发副作用（默认 `2s`） |
 | `HARNESS_COMMIT_RETRY_BUDGET` | 步骤提交失败后、在保持租约的同时重试的时长（默认 `30s`；负数只试一次）。结果不明的提交由带 Fence 的 attempt 行判定是否已落库 |
-| `HARNESS_DB_LOCK_TIMEOUT` / `HARNESS_DB_STATEMENT_TIMEOUT` / `HARNESS_DB_TX_RETRIES` | 内核事务（领取、提交、副作用账本、租约恢复）的单事务锁等待与语句超时（默认 `2s` / `10s`），以及在 PostgreSQL 保证已回滚的失败（序列化冲突、死锁、锁超时）后的重跑次数（默认 3） |
-| `HARNESS_DB_IDLE_TX_TIMEOUT` | 连接池每个连接的 `idle_in_transaction_session_timeout`（默认 `1m`；`0` 关闭） |
+| `HARNESS_DB_LOCK_TIMEOUT` / `HARNESS_DB_STATEMENT_TIMEOUT` | 同时覆盖 PostgreSQL 内核和 Work 控制面事务的锁等待及语句超时。留空或填 `0` 时，内核默认 `2s` / `10s`，Work 默认 `5s` / `15s`。负时长沿用数据库设置，正时长范围为 1 到 2147483647 毫秒。 |
+| `HARNESS_DB_TX_RETRIES` | 仅在可重试事务确定回滚或可安全重发时额外尝试 `1` 至 `8` 次。`-1` 关闭重试，`0` 使用默认值 3。提交结果不明时需要对账。 |
+| `HARNESS_DB_IDLE_TX_TIMEOUT` | 写连接默认将 `idle_in_transaction_session_timeout` 设为 `1m`，`0` 沿用数据库设置。 |
+| `HARNESS_MAX_RUNNING_PER_TENANT` | 连接同一个 PostgreSQL 主库的 Worker 共享每租户的有效 Run 租约上限。各 Worker 应配置相同正整数，默认 `0` 表示不限。 |
 | `HARNESS_SHORT_TERM_MESSAGES` | 原样保留的历史对话消息数（默认 12；更早的消息压缩为摘要；负数全部保留） |
 | `HARNESS_EMBEDDING_BASE_URL` / `_MODEL` / `_DIMENSIONS` / `_API_KEY_ENV` | 桌面运行时：使用 OpenAI 兼容的 embeddings 接口替代哈希 embedder；密钥从 `_API_KEY_ENV` 指定的变量读取（默认 `HARNESS_EMBEDDING_API_KEY`）。服务端在 `HARNESS_CONFIG` 中配置 `embedder: {name: http, …}` |
 
@@ -139,18 +141,24 @@ docker compose -f deploy/docker-compose.yml up --build
 
 - **存储拓扑**：Local 使用 SQLite 与本地 Artifact；Team 使用 PostgreSQL、S3／MinIO 和 NATS JetStream，按 API、Worker、Scheduler 角色拆分进程并共享同一领域契约。
 - **Artifact 保留**：受管保留统一检查业务引用、`retain_until` 和 legal hold，并通过可恢复租约清理；相同前缀的外部 bucket lifecycle 自动到期保持关闭，由数据库引用与保留策略统一决定删除。
-- **数据迁移**：采用 Expand → Migrate → Verify → Contract，迁移前备份数据库并停止写入与 Artifact 清理器；Memory 治理使用 PostgreSQL 0037 和 LocalStore schema v3，在同一版本二进制下完成升级与校验。
+- **数据迁移**：采用 Expand → Migrate → Verify → Contract，迁移前备份数据库并停止写入与 Artifact 清理器；使用同一版本的程序升级和校验。LocalStore 沿用独立的 SQLite 升级路径。
 - **插件治理**：配置在启动时加载，配置变更通过滚动重启应用；可观测数据源使用带版本的目录并支持 API 在线变更与回滚。Descriptor、健康检查、任务监管、公平并发和 Drain／Stop 由 Host 统一管理。
 - **评估隔离**：离线评估使用独立内存账本，与生产租户预算隔离；计划回放使用录制节点结果驱动 Flow 状态机，并对有限循环执行编译与安全检查。
 - **安全发布**：通过部署层级、只读调查、Shadow、DryRun、审批、限定 Scope 和金丝雀逐步扩大自动化范围；回滚切换启用路径并保留已提交事实与兼容读取能力。
 
 ### PostgreSQL 运行时回滚
 
-在升级到 0047 或回退旧版本前，暂停分池扩容和切流，核对未结预留。旧实例不会参与新增的容量锁。所有派发实例升级并连接同一个 PostgreSQL 控制库后，再按[分池扩容步骤](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容)恢复派发。
+新团队库运行 `harness migrate`，直接安装 `0053_baseline`。后续在 [migrations](../migrations) 追加新编号的 SQL 文件，执行 `go test ./migrations -run AppendOnly -update-checksums` 登记 SHA-256。每个版本在事务级咨询锁保护下提交结构变更和校验值。所有副本统一版本和应用 schema，运行时设置 `HARNESS_AUTO_MIGRATE=false`，仅授予迁移账本读取权限。迁移账本与调度器退役开关仅允许所有者写入。
 
-先备份并运行 `harness migrate` 至 [0050_service_windows](../migrations/0050_service_windows.sql)。新建租户隔离的服务观测表，无需回填。SQLite 打开库时执行对应迁移。API 副本全部升级后再上报，回退前停止上报并保留新表。
+完整的 0051 或 0052 旧库需要离线切换。自动启动与 Helm 迁移任务都会拒绝直接转换旧账本。
 
-跨越 [0049_improvement_deadlines](../migrations/0049_improvement_deadlines.sql) 时需回填未结整改期限并创建到期及来源索引，预留写锁和复制延迟窗口。混合部署和回退时暂停整改写入，保留新增列和索引，恢复后复核未结期限。所有写入实例统一版本后再配置值班策略。[0048](../migrations/0048_incident_duty.sql) 新增值班表和到期索引，无需批量回填。分池伸缩执行器升级到 v5，旧待执行提案需重新审批，已下发操作先核对结果。回退前核对在途通报、停止调度并移除新配置，保留 0050 结构。0041、0044、0045、0046、0047、0048 和 0049 的启动兼容视图只覆盖迁移历史，旧实例无法维护人员和投递状态。混合部署前请核对[兼容性测试](../migrations/runtime_schema_test.go)。[兼容视图配置与调度器退役步骤](reference.md#postgresql-runtime-rollback)包括授权 SQL 和 Kubernetes 清单。更高版本需重新验证兼容性。
+1. 排空 API、Worker、Scheduler、Artifact 清理器与其他客户端，阻止重连。暂停外部动作，核对预留，保留结果未知的动作供对账。备份数据库、角色及对应的 Artifact。使用在强制行级安全下仍可读取全部数据的专用备份身份，在隔离库验证整库恢复。仅导入数据可能违反循环外键约束。恢复旧备份时，历史函数的 `app.tenant_id` 设置可能需要数据库管理员协助。
+2. 使用主库的 schema 和对象所有者，清除登录角色搜索路径中的兼容项，授予创建校验 schema 所需的数据库 CREATE 权限。执行 `harness migrate --adopt-baseline`。命令会核对完整历史、为 0051 补齐四个索引、移除历史视图和两个旧写入触发器、对 `memory_outcomes` 强制执行行级安全，并与临时创建的基线比对结构。为索引、WAL 与复制追平预留空间和时间。锁等待超过五秒或校验失败会回滚整次转换。更早的库需先用对应历史版本升级到 0051，禁止手工修改账本跳过校验。
+3. 使用运行身份执行 `harness doctor -checks db,migrations`，核对租户隔离、未结 Work、预留、动作、待发通知及调度器就绪状态，再恢复流量。跨基线回退时停止所有客户端，在独立库恢复切换前备份并配套部署旧程序。核对备份后的新增写入和外部动作后再切换流量，保留升级后的库用于对账。
+
+按副本监控 `harness_db_pool_connections`、`harness_db_pool_limit`、`harness_db_pool_wait_seconds`、`harness_db_pool_canceled_acquires`，总连接上限为各副本之和。所有派发实例升级后再恢复[分池扩容](../plugins/sre/OPERATIONS.zh-CN.md#启用分池扩容)。分池执行器 v5 需要重新审批未执行的 v4 计划，已下发动作必须先读回结果。
+
+退役最后一个补偿调度器时，使用[退役策略](../deploy/k8s/compensation-retirement-gate.yaml)和[退役任务](../deploy/k8s/compensation-retirement-job.yaml)。使用未指定租户的 Read Committed 事务申请退役。等待在途补偿结算，数据库批准退役并关闭新补偿入口后才能缩容至零。恢复前先确认调度器就绪并重设退役策略，具体步骤见[操作说明](reference.md#retiring-the-last-compensation-scheduler)。
 
 ## 生产控制平面
 
@@ -160,7 +168,7 @@ Work 引擎与 Action Runtime 默认启用，事件 Shadow 模式默认关闭。
 - **集群级准入。** 模型 run 预算是事务化预约，多个副本不会超配；预约带 fence、按阶段幂等，并会被回收（run 仍在进行时续期而不是释放）。支持租户加权公平、优先级老化、为紧急止损保留容量、准入期限，以及对 batch 队列的过载拒绝。run 终态事件会立即唤醒所属 Work；轮询和 reconciler 仍是兜底。
 - **可观测查询代理（Query Broker）。** 按租户隔离的数据源目录（地址与凭据只是运维配置的引用）；Prometheus/VictoriaMetrics/Mimir、Loki、Tempo、Jaeger 与变更账本 provider；范围与预算检查、熔断、缓存、脱敏、提示注入标记、制品存储和审计。结果状态为 `ok|partial|empty|stale|unavailable|unauthorized|denied`，只有完整的证据包才能支撑“健康”的结论。语义工具：`sre.service_health`、`sre.latency_diagnose`、`sre.error_diagnose`、`sre.dependency_health`、`sre.gpu_health`、`sre.inference_health`、`sre.change_correlation`。
 - **动作安全。** 资源身份（别名共享同一把锁，重建的资源使旧审批失效）、descriptor 契约哈希、未知效果会阻断对同一目标的后续写入、演练 / 白名单 / 范围 / 严格预授权、带事件号并需第二人复核的 break-glass，以及用于执行器契约的 `actiontest.Certify`。
-- **生产升级。** 应用 0039 至 0041 前，先在提供方暂停所有旧副本的写权限，并暂停旧 Worker／Scheduler 的自动结案及 Work 变更入口。等待在途动作提交结果，保留无法确认的动作并交给新版本对账。迁移后用同一版本启动 API、Worker、Scheduler，保持只读，核对 schema、策略和隔离资源上的预生产验证，再为符合上线路径的新实例恢复写权限。回滚版本前重复相同的写入隔离。
+- **生产升级。** 切换数据库基线前，先在提供方暂停所有旧副本的写权限，并暂停旧 Worker／Scheduler 的自动结案及 Work 变更入口。等待在途动作提交结果，保留无法确认的动作并交给新版本对账。迁移后用同一版本启动 API、Worker、Scheduler，保持只读，核对 schema、策略和隔离资源上的预生产验证，再为符合上线路径的新实例恢复写权限。回滚版本前重复相同的写入隔离。
 - **World 质量。** 采集器健康、来源权威度与冲突检测对生产动作失败关闭；过期事实被保留，不会被删除。
 - **Work 图。** 受父 Work 权限上限约束的子 Work、带原子环检测的依赖边、`children` 阶段、取消级联；按证据账本校验的结构化 agent Finding（看独立证据，不按多数票）；Runbook 注册表、由复盘生成的 Improvement Work 和意图路由。
 - **事件与协议。** 带版本的事件信封、签名来源、迟到事件处理、可追溯的关联决策与基于拓扑的线索。稳定的事件契约（`?protocol=1`）、统一的 `/api/works/{id}/view`，以及支持断线续传 `Subscribe` 的 Go SDK。事件、分页和快照声明 schema、contract 与 minimum reader 版本；新 SDK 兼容旧 v1 格式，但遇到不兼容版本、损坏帧或序号缺口会停止读取并保留最后有效 Cursor。终态订阅会读取至所捕获快照的 `LastSeq` 后才结束；此边界之后新增的审计事件需要再次订阅。服务按整包发布和升级，调用方不通过 URL 选择能力代次。Run 事件中继逐条持久化成功前缀，Cursor 在行锁后复核租约且不可倒退；接收器每次重试前续租，外部投递仍为至少一次语义。
@@ -290,7 +298,7 @@ Agent 记住什么、记多久，以及记忆如何保持最新。
 - **不写任何文字。** 它从不起草、合并或改写记忆，所以被污染的运行无法通过这条路径把内容写进记忆。
 - **证据来自运行记录。** 信号按强度排序：`refuted_by_history`（至少 2 次之后的、同一服务的、独立验证为 SUPPORTED 的运行推翻了这条经验，且没有运行支持它；没有 SUPPORTED 结论的运行不算数）、`superseded_fact`（同一范围、措辞相同、数字不同，且有更新的记忆）、`duplicate`（同一范围内词元相似度 ≥ 85%，保留验证更充分、更新的那条）、`unused`（90 天内未创建、修改、强化或被检索）。一条记忆只出现在它最强的发现里；个人记忆从不检查。
 - **幂等。** 一个发现由信号和确切的记忆版本标识：只提出一次，被驳回的发现只有在其中某条记忆变化后才会再出现。单次最多 50 条。
-- **触发方式。** `POST /api/memory/curation/run`（operator）、`harness memory curate`、桌面端**记忆 → 智能体学到的 → 立即检查记忆**；本地模式下，启动 1 分钟后检查一次，之后每隔 `HARNESS_CURATE_INTERVAL`（默认 24h，`off` 关闭）。团队服务端没有按租户的调度器，按需运行。建议存放在 `memory_curation_proposals`（迁移 0032，行级安全；本地存储里是 JSON 对象）。
+- **触发方式。** `POST /api/memory/curation/run`（operator）、`harness memory curate`、桌面端**记忆 → 智能体学到的 → 立即检查记忆**；本地模式下，启动 1 分钟后检查一次，之后每隔 `HARNESS_CURATE_INTERVAL`（默认 24h，`off` 关闭）。团队服务端没有按租户的调度器，按需运行。建议存放在 `memory_curation_proposals`（行级安全，本地存储里是 JSON 对象）。
 
 ### 记忆检索
 
@@ -301,7 +309,7 @@ Agent 记住什么、记多久，以及记忆如何保持最新。
 - **运行中检索**：第一个推理步看到的是按目标检索出的记忆。`harness.memory_search`（R0，参数 `query`，可选 `service`、`top_k` ≤ 10）用 agent 之后掌握的信息（假设、报错信息、组件）走同一条检索流水线（硬过滤、全文/向量/依赖图三路召回、RRF、信任与 profile 排除、冲突消解）。结果作为“需验证的过往经验”返回，带 `memory:<id>@<v>` ref；这些 ref 可被引用，并作为记忆证据交给独立验证器。工具可见时，停滞提示会建议检索记忆。
 - **模型 embedding**：`http` embedder 调用任意 OpenAI 兼容的 `/embeddings` 接口（`base_url`、`model`、`api_key_env`、`dimensions`、`timeout`），带小型查询缓存；调用失败时检索跳过向量分支。向量身份是完整的 `(model, version, dimensions)` 描述符，不同描述符不比较、不去重；切换后由 consolidator 的 indexer（`index`，默认开启；`index_batch`，默认 50）按批重建，APPROVED 优先。
 - **上下文边界**：所有固定 Memory（包括个人偏好与 Plan）的标题和正文都放入独立 `<<<DATA>>>` 不可信边界；伪造结束标记和聊天模板控制符会被中和，注入迹象写入 PromptManifest。清单同时记录状态、数据分级、环境、适用条件、验证引用和 Embedding 描述符，但不包含 ACL 主体。
-- **中日韩文本**：分词把 CJK 连续字符切成重叠的二字组，全文检索（Postgres 写入 `search_terms` 并纳入 `search_tsv`）、本地存储的匹配和哈希 embedder（`hash-uni-bigram-v2`）都能在不依赖分词器的情况下命中 CJK 片段。migration 0018 之前写入的记忆由 indexer 补齐检索词。
+- **中日韩文本**：分词把 CJK 连续字符切成重叠的二字组，全文检索（Postgres 写入 `search_terms` 并纳入 `search_tsv`）、本地存储的匹配和哈希 embedder（`hash-uni-bigram-v2`）都能在不依赖分词器的情况下命中 CJK 片段。缺少检索词的记忆由 indexer 补齐检索词。
 
 ## 推理质量
 
@@ -339,7 +347,7 @@ Agent 记住什么、记多久，以及记忆如何保持最新。
 - 用户的对话以及其背后的运行属于该用户：租户里的其他成员（包括 operator）访问这些会话、运行、事件、流、附件和推理记录时得到 `404`（和 id 不存在时一样），会话和运行列表也只包含自己的。
 - 没有用户发起的运行（触发器、定时、Work 及其阶段、系统派生）属于共享的运维工作，以发起者 `system` 存储；来源无法识别的运行仅管理员可见。管理员可见全部。
 - 审批者可以打开带有审批请求的运行，并只读查看有待审批事项的会话；收件箱里能看到所有待审批事项，以便判断要批准什么。在那条运行上，审批者只能发出审批决定（`approve_tool`、`reject_tool`、`resolve_unknown`、`override_result`）——取消、暂停、重试、分叉、反馈等仍归运行的所有者（返回 `403 approver_scope`）。其他用户只能看到自己运行上的审批。
-- 溯源图里，run、step、thought 节点带有其运行发起者（迁移 0033），只对共享运行和调用者自己的运行显示；无法识别归属的节点会被隐藏，其他用户的个人记忆标题及其 shard 也一样。
+- 溯源图里，run、step、thought 节点带有其运行发起者，只对共享运行和调用者自己的运行显示；无法识别归属的节点会被隐藏，其他用户的个人记忆标题及其 shard 也一样。
 - Work 以及 world/事件接口按设计是共享的（受角色约束、全租户可见），并且没有任何路由能把一个已有的私人对话运行关联进 Work。
 - 创建接口的幂等键只对调用者本人有效。
 - 本地单用户运行时不受影响（它的 token 是管理员）。
@@ -356,7 +364,7 @@ CI 门禁围绕正确性、兼容性、故障恢复和性能预算组织：
 - **gofmt、go vet**（包括 `-tags=integration`）。
 - **单元测试**：SQLite 与 PostgreSQL，普通模式和 `-race` 各跑一遍。
 - **迁移只能追加**：`migrations/checksums.sha256` 固定每个已发布迁移的校验和。新增迁移后执行 `go test ./migrations -run AppendOnly -update-checksums` 记录；修改已记录的迁移会让构建失败。
-- **升级兼容**：`TestUpgradeKeepsOldRecordsReadable` 在旧 schema（v1.0、最后一个 v1、早期 v2）写入记录，升级到最新后用当前代码读回。
+- **升级兼容**：`TestUpgradeKeepsOldRecordsReadable` 校验离线转换后的 Run、Memory 和 Work。迁移套件覆盖 0051、0052、结构漂移、并发初始化与增量迁移失败重试。
 - **故障注入**（`go test -tags=integration ./internal/orchestration -run Fault`）：三个副本同时处理同一批 Work，期间随机崩溃、提交成功但返回错误、执行器在生效前或生效后超时。门禁要求：每个副作用最多下发、生效一次；需要审批的动作不会在无审批时下发；每个 SUCCEEDED 的 Work 都有 SATISFIED 结果；其余 Work 只能因“副作用未知”停在 BLOCKED 等人处理。日志会打印随机种子，设置 `HARNESS_CHAOS_SEED` 可复现。
 - **基准与压测**：先跑 bench 用例，再跑 `harness work-bench load`，输出 Work 创建、事件关联、唤醒延迟（Work 到期到被 orchestrator 开始处理）和世界快照的 p50/p95/p99 与吞吐，超出 `-budget` 文件中的预算即失败：
 

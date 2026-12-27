@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"go-sre-harness/internal/domain"
 )
@@ -241,5 +242,44 @@ func TestWorkRunInventoryCapPostgres(t *testing.T) {
 	cancel()
 	if _, err := admin.ListWorkRuns(canceled, "", 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("context ignored: %v", err)
+	}
+}
+
+func TestTenantQueueSerializesDistinctReservations(t *testing.T) {
+	admin, app, _ := pgTestStores(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tenant := newID()
+	if err := admin.EnsureProfile(ctx, tenant, "p", 1, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.pool.Exec(ctx, "INSERT INTO tenant_quotas(tenant_id,max_queued_runs) VALUES ($1,1)", tenant); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := admin.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	req := domain.CreateRunRequest{TenantID: tenant, ProfileID: "p", ProfileVersion: 1, IdempotencyKey: "first", GoalRef: "g"}
+	r, _, err := admin.createRunTx(ctx, tx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req.IdempotencyKey = "second"
+	scoped := WithTenant(ctx, tenant)
+	app = New(app.pool, Config{LockTimeout: 150 * time.Millisecond})
+	var wait *pgconn.PgError
+	if _, _, err := app.CreateRun(scoped, req); !errors.As(err, &wait) || wait.Code != "55P03" {
+		t.Fatalf("second reservation did not wait for first: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.CreateRun(scoped, req); !errors.Is(err, domain.ErrQuotaExceeded) {
+		t.Fatalf("second reservation after commit: %v", err)
 	}
 }

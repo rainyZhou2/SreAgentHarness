@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
@@ -47,7 +46,6 @@ import (
 	"go-sre-harness/internal/security"
 	"go-sre-harness/internal/securityapi"
 	"go-sre-harness/internal/store/cpsql"
-	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
 	"go-sre-harness/internal/stream"
 	"go-sre-harness/internal/tools"
@@ -72,7 +70,7 @@ var Version = "dev"
 
 // Main is the command-line entry point:
 //
-//	harness migrate              apply database migrations
+//	harness migrate [--adopt-baseline]   apply database migrations
 //	harness local                single-user local mode: SQLite, no PostgreSQL or config needed
 //	harness memory               view and edit your personal memory
 //	harness chat                 interactive chat with inline approvals (CLI client)
@@ -152,7 +150,14 @@ func Main() {
 		code := Govern(ctx, mode, os.Args[2:], os.Getenv, os.Stdout, os.Stderr)
 		stop()
 		os.Exit(code)
-	case "migrate", "all", "api", "worker", "scheduler":
+	case "migrate":
+		if len(os.Args) == 3 && os.Args[2] == "--adopt-baseline" {
+			mode = "adopt-baseline"
+		} else if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: harness migrate [--adopt-baseline]")
+			os.Exit(2)
+		}
+	case "all", "api", "worker", "scheduler":
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode %q (local|chat|memory|compact-eval|version|migrate|all|api|worker|scheduler|plugins|hash-token|work-bench|validate-config|doctor|release-gate|compensation-retire)\n", mode)
 		os.Exit(2)
@@ -172,25 +177,29 @@ func Run(ctx context.Context, mode string, getenv func(string) string, log *slog
 	if dbURL == "" {
 		return errors.New("HARNESS_DATABASE_URL is required")
 	}
-	pcfg, err := pgxpool.ParseConfig(dbURL)
+	db, err := databaseConfig(e)
 	if err != nil {
 		return err
 	}
-	pg.ConfigureWriter(pcfg)
-	// A session left idle inside a transaction holds its row locks (often a
-	// run row) until the server ends it; cap that (0 disables).
-	if idle := e.dur("HARNESS_DB_IDLE_TX_TIMEOUT", time.Minute); idle > 0 {
-		pcfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
-			_, err := c.Exec(ctx, `SELECT set_config('idle_in_transaction_session_timeout', $1, false)`,
-				fmt.Sprintf("%dms", idle.Milliseconds()))
-			return err
-		}
+	pcfg, err := db.writer(dbURL)
+	if err != nil {
+		return err
+	}
+	if mode == "adopt-baseline" {
+		pcfg.MaxConns, pcfg.MinConns, pcfg.MinIdleConns = 1, 0, 0
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, pcfg)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	if mode == "adopt-baseline" {
+		if err := migrations.AdoptBaseline(ctx, pool); err != nil {
+			return fmt.Errorf("adopt baseline: %w", err)
+		}
+		log.Info("database baseline verified and migrations applied")
+		return nil
+	}
 	if mode == "migrate" || e.bool("HARNESS_AUTO_MIGRATE", true) {
 		if err := migrations.Apply(ctx, pool); err != nil {
 			return fmt.Errorf("migrate: %w", err)
@@ -199,8 +208,16 @@ func Run(ctx context.Context, mode string, getenv func(string) string, log *slog
 			log.Info("migrations applied")
 			return nil
 		}
+	} else {
+		v, err := migrations.Current(ctx, pool)
+		if err != nil {
+			return fmt.Errorf("check database schema: %w", err)
+		}
+		if v != workengine.ExpectedSchema() {
+			return fmt.Errorf("database schema is %q, expected %q", v, workengine.ExpectedSchema())
+		}
 	}
-	a, err := Build(ctx, mode, e, pool, log)
+	a, err := build(ctx, mode, e, pool, log, db)
 	if err != nil {
 		return err
 	}
@@ -234,6 +251,17 @@ type App struct {
 
 // Build assembles the core and all enabled plugins without starting anything.
 func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slog.Logger) (a *App, err error) {
+	db, err := databaseConfig(e)
+	if err != nil {
+		return nil, err
+	}
+	return build(ctx, mode, e, pool, log, db)
+}
+
+func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slog.Logger, db databaseSettings) (a *App, err error) {
+	if pool == nil {
+		return nil, errors.New("security requires a PostgreSQL pool")
+	}
 	cfgFile, err := loadConfig(e, e("HARNESS_CONFIG"))
 	if err != nil {
 		return nil, err
@@ -245,7 +273,18 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	}
 
 	metrics := obs.NewMetrics()
-	securityRuntime, err := buildSecurity(pool, cfgFile.Security, securityModeValue, metrics.Reg)
+	collectPoolMetrics(metrics.Reg, pool)
+	h := plugin.NewHost(mode, log)
+	control := db.control(pool)
+	h.OnClose(func(context.Context) error { return control.Close() })
+	defer func() {
+		if err != nil {
+			cctx, c := context.WithTimeout(context.Background(), 5*time.Second)
+			defer c()
+			err = errors.Join(err, h.Close(cctx))
+		}
+	}()
+	securityRuntime, err := buildSecurity(pool, control, cfgFile.Security, securityModeValue, metrics.Reg)
 	if err != nil {
 		return nil, err
 	}
@@ -253,11 +292,11 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	cfg.MaxStepsPerRun = e.int("HARNESS_MAX_STEPS_PER_RUN", cfg.MaxStepsPerRun)
 	cfg.ApprovalTTL = e.dur("HARNESS_APPROVAL_TTL", cfg.ApprovalTTL)
 	cfg.MemoryRetrieval = e.bool("HARNESS_MEMORY_RETRIEVAL", true) && len(specs["memory_retriever"].Enabled()) > 0
-	cfg.MaxRunningPerTenant = e.int("HARNESS_MAX_RUNNING_PER_TENANT", 0)
+	cfg.MaxRunningPerTenant = db.maxRunning
 	cfg.RequireDistinctApprover = e.bool("HARNESS_REQUIRE_DISTINCT_APPROVER", false)
-	cfg.LockTimeout = e.dur("HARNESS_DB_LOCK_TIMEOUT", cfg.LockTimeout)
-	cfg.StatementTimeout = e.dur("HARNESS_DB_STATEMENT_TIMEOUT", cfg.StatementTimeout)
-	cfg.TxRetries = e.int("HARNESS_DB_TX_RETRIES", cfg.TxRetries)
+	cfg.LockTimeout = db.lock
+	cfg.StatementTimeout = db.statement
+	cfg.TxRetries = db.retries
 	if securityModeValue == security.ModeEnforce {
 		cfg.CommitGuard = pg.NewSecurityCommitGuard(securityRuntime.Service)
 	}
@@ -273,25 +312,15 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		}
 	})
 
-	h := plugin.NewHost(mode, log)
 	h.CoreVersion = Version
 	h.Store, h.Metrics, h.Settings = store, metrics, cfgFile.Settings
-	h.MemoryAuthority = cpsql.OpenPostgres(pgdriver.Wrap(store.Pool()))
+	h.MemoryAuthority = control
 	h.Security = securityRuntime.Service
 	h.HTTPAddr = e.str("HARNESS_HTTP_ADDR", "127.0.0.1:8080")
 	listener := securityRuntime.listener()
 	listener.Log = log.With("component", "security_revocations")
-	defer func() {
-		if err != nil {
-			cctx, c := context.WithTimeout(context.Background(), 5*time.Second)
-			defer c()
-			_ = h.Close(cctx)
-		}
-	}()
 	a = &App{Mode: mode, Host: h, Store: store, Config: cfgFile, env: e, log: log, metrics: metrics, securityListener: listener}
-	if pool != nil {
-		a.readyCheck = pool.Ping
-	}
+	a.readyCheck = pool.Ping
 
 	// telemetry
 	exporters, err := plugin.BuildAll(ctx, plugin.Telemetry, h, specs["telemetry"])
@@ -754,7 +783,7 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			}
 			srv.Extend(&trigger.API{Service: a.triggers})
 		}
-		if err := a.buildWork(ctx, pool, srv, specs); err != nil {
+		if err := a.buildWork(ctx, control, srv, specs); err != nil {
 			return nil, err
 		}
 		active := h.Active()
@@ -784,7 +813,7 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 			DefaultVersion: h.Settings.DefaultProfileVersion, AutoProfileID: autoProfileID,
 			AutoProfileVersion: autoProfileVersion, Log: log, Tools: h.Tools, Policy: h.Policy, Rules: rules.Rules,
 			ResolveProfile: h.Eval.ResolveProfile, Audit: store}
-		if err := a.buildWork(ctx, pool, srv, specs); err != nil {
+		if err := a.buildWork(ctx, control, srv, specs); err != nil {
 			return nil, err
 		}
 	}
@@ -919,7 +948,7 @@ func (a *App) Run(ctx context.Context) error {
 // is set: it shares the PostgreSQL pool, mounts /api/works, /api/events,
 // /api/world and /api/actions on srv, and its loops run in the all and
 // scheduler roles.
-func (a *App) buildWork(ctx context.Context, pool *pgxpool.Pool, srv *api.Server, specs map[string]plugin.Specs) error {
+func (a *App) buildWork(ctx context.Context, control *cpsql.Store, srv *api.Server, specs map[string]plugin.Specs) error {
 	flags := workengine.FlagsFromEnv(a.env)
 	if !flags.Engine {
 		return nil
@@ -937,14 +966,12 @@ func (a *App) buildWork(ctx context.Context, pool *pgxpool.Pool, srv *api.Server
 	if deployment.SecurityEnforced {
 		actionSecurity = a.Host.Security
 	}
-	eng, err := workengine.New(workengine.Options{Store: cpsql.OpenPostgres(pgdriver.Wrap(pool)), Server: srv, Policy: a.Host.Policy, ActionSecurity: actionSecurity,
+	eng, err := workengine.New(workengine.Options{Store: control, SharedActivation: teamActivation(a.Store, control), Server: srv, Policy: a.Host.Policy, ActionSecurity: actionSecurity,
 		Extensions: exts, Config: a.Config.Work, Flags: flags, Metrics: a.metrics.Reg, Log: a.log,
 		Owner: workengine.Owner(a.Mode), Embedder: a.Host.Embedder, WorkBroker: workBroker,
 		Deployment: deployment, Capabilities: capabilityNames(a.Config),
 		Schema: func(ctx context.Context) (string, error) {
-			var v string
-			err := pool.QueryRow(ctx, `SELECT coalesce(max(version), '') FROM schema_migrations`).Scan(&v)
-			return v, err
+			return migrations.Current(ctx, a.Store.Pool())
 		}})
 	if err != nil {
 		return err

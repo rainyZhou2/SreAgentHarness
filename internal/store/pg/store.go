@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/store/pgtx"
 )
 
 const WakeSubject = "harness.run.wake"
@@ -64,8 +65,7 @@ type Config struct {
 	ApprovalTTL       time.Duration
 	// MaxRunningPerTenant caps how many runs of one tenant may hold a live
 	// lease at once (0 = unlimited). Over-quota claims are deferred briefly so
-	// other tenants' runs get the slots (§14.4 fairness). It is a soft limit:
-	// two concurrent claims may both pass the count.
+	// other tenants' runs get the slots (§14.4 fairness).
 	MaxRunningPerTenant int
 	TenantDeferDelay    time.Duration
 	// RequireDistinctApprover forbids the run's initiator from approving its
@@ -174,44 +174,27 @@ func (s *Store) inTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 // captured variables. Ambiguous failures (connection lost during COMMIT) are
 // returned to the caller, which settles them against the fenced attempt row.
 func (s *Store) inKernelTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
-	retries := max(s.cfg.TxRetries, 0)
-	for i := 0; ; i++ {
-		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.kernelTx(ctx, pgx.TxOptions{}, fn)
+}
+
+func (s *Store) kernelTx(ctx context.Context, opts pgx.TxOptions, fn func(tx pgx.Tx) error) error {
+	return pgtx.Retry(ctx, s.cfg.TxRetries, RetryableTxError, func() error {
+		return pgx.BeginTxFunc(ctx, s.pool, opts, func(tx pgx.Tx) error {
 			if err := s.applyTxLimits(ctx, tx); err != nil {
 				return err
 			}
 			return fn(tx)
 		})
-		if err == nil || i >= retries || ctx.Err() != nil || !RetryableTxError(err) {
-			return err
-		}
-		delay := time.Duration(25<<i) * time.Millisecond
-		delay += time.Duration(time.Now().UnixNano() % int64(delay)) // jitter
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return err
-		case <-t.C:
-		}
-	}
+	})
 }
 
 func (s *Store) applyTxLimits(ctx context.Context, tx pgx.Tx) error {
-	lock, stmt := pgMillis(s.cfg.LockTimeout), pgMillis(s.cfg.StatementTimeout)
+	lock, stmt := pgtx.Milliseconds(s.cfg.LockTimeout), pgtx.Milliseconds(s.cfg.StatementTimeout)
 	if lock == "" && stmt == "" {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true) WHERE $1 <> '' UNION ALL
-		SELECT set_config('statement_timeout', $2, true) WHERE $2 <> ''`, lock, stmt)
+	_, err := tx.Exec(ctx, pgtx.SetTimeouts, lock, stmt)
 	return err
-}
-
-func pgMillis(d time.Duration) string {
-	if d <= 0 {
-		return ""
-	}
-	return fmt.Sprintf("%dms", max(d.Milliseconds(), 1))
 }
 
 // RetryableTxError reports whether err guarantees the transaction did not
