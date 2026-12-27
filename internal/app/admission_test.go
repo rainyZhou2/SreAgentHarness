@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -83,13 +85,14 @@ func TestTeamAdmissionLostAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := admin.Config()
-	validate := writer.ConnConfig.ValidateConnect
+	// Fail one checkout. pgx can retry a ValidateConnect failure on another address.
+	prepare := writer.PrepareConn
 	var demoted atomic.Bool
-	writer.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
+	writer.PrepareConn = func(ctx context.Context, conn *pgx.Conn) (bool, error) {
 		if demoted.CompareAndSwap(false, true) {
-			return pgconn.ErrStandbyConnection
+			return false, pgconn.ErrStandbyConnection
 		}
-		return validate(ctx, conn)
+		return prepare(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(t.Context(), writer)
 	if err != nil {
@@ -166,8 +169,11 @@ func TestTeamAdmissionLostAcknowledgement(t *testing.T) {
 	var metrics strings.Builder
 	srv.Metrics.Reg.Write(t.Context(), &metrics)
 	for _, op := range []string{"roles", "work", "event"} {
-		if !strings.Contains(metrics.String(), `harness_db_admission_total{operation="`+op+`",result="recovered"} 1`) {
-			t.Errorf("missing recovery metric for %s", op)
+		for _, result := range []string{"retry", "recovered"} {
+			want := fmt.Sprintf("harness_db_admission_total{operation=%q,result=%q} 1\n", op, result)
+			if !strings.Contains(metrics.String(), want) {
+				t.Errorf("expected exactly one %s for %s", result, op)
+			}
 		}
 	}
 }
