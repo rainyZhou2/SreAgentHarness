@@ -42,7 +42,6 @@ import (
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/reasoning"
 	"go-sre-harness/internal/reasoning/improve"
-	"go-sre-harness/internal/retention"
 	"go-sre-harness/internal/runsearch"
 	"go-sre-harness/internal/sandbox"
 	"go-sre-harness/internal/tools"
@@ -129,7 +128,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		defer release()
 	}
-	store, err := localstore.Open(cfg.DBPath)
+	store, err := localstore.OpenWithOptions(cfg.DBPath, localstore.Options{Database: local.limits(), ActiveRunLimit: local.ActiveRunLimit})
 	if err != nil {
 		return fmt.Errorf("open local store: %w", err)
 	}
@@ -141,7 +140,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	arts := &artifact.FS{Root: filepath.Join(cfg.DataDir, "artifacts"), MaxBytes: local.ArtifactMaxBytes}
+	arts := &artifact.FS{Root: filepath.Join(cfg.DataDir, "artifacts"), MaxBytes: local.ArtifactMaxBytes, MinFreeBytes: local.MinFreeBytes}
 	modelGW, err := buildGateway(arts, store, cfg.Log)
 	if err != nil {
 		return err
@@ -357,6 +356,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	})
 	workers.Go(func() { runLoop(ctx, store, pool, cfg.Log) })
+	workers.Go(func() { maintainStorage(ctx, store, arts, local, cfg.Log) })
 	workers.Go(func() { reconcileLoop(ctx, store, graphSvc, cfg.Log) })
 	workers.Go(func() { curateLoop(ctx, curator, curateInterval(os.Getenv), cfg.Log.With("component", "curator")) })
 	start(consolidator.Run)
@@ -422,12 +422,7 @@ func reconcileLoop(ctx context.Context, store *localstore.Store, graphSvc *graph
 			if err := graphSvc.Sync(ctx, tenant); err != nil {
 				log.Warn("graph sync", "err", err)
 			}
-			if _, err := store.PurgeTriggerClaims(ctx, time.Now(), 500); err != nil {
-				log.Warn("purge trigger claims", "err", err)
-			}
-			if _, err := store.DeleteOldReasoningScores(ctx, time.Now().Add(-retention.DefaultReasoningRetention), 1000); err != nil {
-				log.Warn("prune reasoning scores", "err", err)
-			}
+
 		}
 	}
 }

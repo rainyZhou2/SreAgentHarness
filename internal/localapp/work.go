@@ -22,6 +22,7 @@ import (
 )
 
 type localWork struct {
+	release   func()
 	flags     workengine.Flags
 	engine    *workengine.Engine
 	store     *cpsql.Store
@@ -29,7 +30,12 @@ type localWork struct {
 	publisher *scheduler.Publisher
 }
 
-func (w *localWork) close() { _ = w.store.Close() }
+func (w *localWork) close() {
+	_ = w.store.Close()
+	if w.release != nil {
+		w.release()
+	}
+}
 
 func (w *localWork) run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
@@ -64,6 +70,7 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 	if err != nil {
 		return nil, err
 	}
+	var release func()
 	var store *cpsql.Store
 	var activate func(context.Context, work.RunActivation) error
 	if custom || statErr == nil {
@@ -73,7 +80,15 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 		if cfg.DBPath != "" && filepath.Clean(path) == filepath.Clean(cfg.DBPath) {
 			return nil, errors.New("remove HARNESS_CONTROLPLANE_DB to share harness.db")
 		}
-		store, err = cpsql.OpenSQLite(path)
+		release, err = lockFile(path + ".lock")
+		if err != nil {
+			return nil, err
+		}
+		store, err = cpsql.OpenSQLiteWithLimits(path, local.limits())
+		if err != nil {
+			release()
+			return nil, err
+		}
 	} else {
 		path = cfg.DBPath
 		store, err = cpsql.OpenSharedSQLite(ctx, kernel.SQLite())
@@ -84,10 +99,11 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 	if err != nil {
 		return nil, err
 	}
+	localEngine := &localWork{release: release, store: store, flags: flags}
 	store.Kernel = kernel
 	exts, err := plugin.BuildAll(ctx, plugin.WorkExt, plugin.NewHost("local", cfg.Log), local.WorkExtensions)
 	if err != nil {
-		store.Close()
+		localEngine.close()
 		return nil, err
 	}
 	broker := notify.NewLocal(1024)
@@ -96,11 +112,12 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 		Config: local.Work, Flags: flags, Metrics: metrics.Reg, Log: cfg.Log, Owner: workengine.Owner("local"), Embedder: embedder,
 		WorkBroker: broker})
 	if err != nil {
-		store.Close()
+		localEngine.close()
 		return nil, err
 	}
 	server.Extend(eng.API)
 	cfg.Log.Info("work engine enabled", "db", path)
 	publisher := &scheduler.Publisher{Store: store, Broker: broker, Log: cfg.Log.With("component", "work_outbox")}
-	return &localWork{engine: eng, store: store, flags: flags, broker: broker, publisher: publisher}, nil
+	localEngine.engine, localEngine.broker, localEngine.publisher = eng, broker, publisher
+	return localEngine, nil
 }

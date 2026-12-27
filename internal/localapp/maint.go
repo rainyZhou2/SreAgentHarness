@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"go-sre-harness/internal/artifact"
+	"go-sre-harness/internal/localdb"
 	"go-sre-harness/internal/localstore"
 	"go-sre-harness/internal/store/cpsql"
 )
@@ -220,7 +222,7 @@ func BackupWithBase(dataDir, out, baseArchive string) (BackupManifest, error) {
 func snapshotDatabases(dataDir, dbPath, snap string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	db, err := sql.Open("sqlite", dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", localdb.URI(dbPath)+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return "", err
 	}
@@ -249,7 +251,7 @@ func snapshotDatabases(dataDir, dbPath, snap string) (string, error) {
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", errors.New("invalid controlplane.db")
 	}
-	cp, err := sql.Open("sqlite", path+"?mode=ro&_pragma=busy_timeout(5000)")
+	cp, err := sql.Open("sqlite", localdb.URI(path)+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return "", err
 	}
@@ -277,7 +279,7 @@ func validateSnapshots(dir string, hasControlPlane bool) (int, bool, error) {
 	if version > localstore.SchemaVersion {
 		return 0, false, fmt.Errorf("invalid harness.db: %w (schema v%d)", localstore.ErrNewerSchema, version)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "harness.db")+"?mode=ro")
+	db, err := sql.Open("sqlite", localdb.URI(filepath.Join(dir, "harness.db"))+"?mode=ro")
 	if err != nil {
 		return 0, false, err
 	}
@@ -510,79 +512,64 @@ func restoreArchive(dataDir, archive string, base backupBase) (previous string, 
 	return previous, m, nil
 }
 
-// Replay-only artifacts: full prompts and raw model responses. They dominate
-// disk use and are not needed to read a run's result, steps or evidence.
-var prunableKinds = []string{"model-request", "model-response", "prompt-manifest"}
+type PruneReport = artifact.PruneReport
 
-// PruneReport is what Prune removed (or would remove).
-type PruneReport struct {
-	Files  int   `json:"files"`
-	Bytes  int64 `json:"bytes"`
-	DryRun bool  `json:"dry_run"`
-}
-
-// Prune deletes replay-only artifacts older than olderThan (by modification
-// time) and folds the database write-ahead log. Run results, steps, tool
-// observations, memories and event logs are kept. The harness must not be
-// running. With dryRun nothing is deleted.
 func Prune(dataDir string, olderThan time.Duration, dryRun bool) (PruneReport, error) {
 	r := PruneReport{DryRun: dryRun}
 	if olderThan <= 0 {
 		return r, errors.New("older-than must be positive")
 	}
-	release, err := AcquireLock(dataDir)
+	release, exists, err := lockDirectory(dataDir, false)
 	if err != nil {
 		return r, err
 	}
 	defer release()
-	cutoff := time.Now().Add(-olderThan)
-	for _, kind := range prunableKinds {
-		matches, err := filepath.Glob(filepath.Join(dataDir, "artifacts", "*", kind))
+	if !exists {
+		return r, os.ErrNotExist
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	control, custom := controlPath(dataDir)
+	kernel := kernelPath(dataDir)
+	for _, file := range []string{kernel, control} {
+		st, err := os.Lstat(file)
+		if file == control && !custom && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return r, err
 		}
-		for _, root := range matches {
-			err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() || !d.Type().IsRegular() {
-					return err
-				}
-				st, err := d.Info()
-				if err != nil || st.ModTime().After(cutoff) {
-					return err
-				}
-				r.Files++
-				r.Bytes += st.Size()
-				if !dryRun {
-					return os.Remove(p)
-				}
-				return nil
-			})
+		if !st.Mode().IsRegular() {
+			return r, errors.New("invalid local database file")
+		}
+		unlock, err := lockFile(file + ".lock")
+		if err != nil {
+			return r, err
+		}
+		defer unlock()
+		if file == kernel {
+			version, err := localstore.InspectSQLite(ctx, file)
 			if err != nil {
+				return r, err
+			}
+			if version > localstore.SchemaVersion {
+				return r, localstore.ErrNewerSchema
+			}
+		} else if err = cpsql.ValidateSQLiteSnapshot(ctx, file); err != nil {
+			return r, err
+		}
+		if !dryRun {
+			db, err := sql.Open("sqlite", localdb.URI(file)+"?mode=rw&_pragma=busy_timeout(5000)")
+			if err != nil {
+				return r, err
+			}
+			if err = errors.Join(localstore.CheckpointSQLite(ctx, db), db.Close()); err != nil {
 				return r, err
 			}
 		}
 	}
-	if !dryRun {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		path, custom := controlPath(dataDir)
-		dbPath := kernelPath(dataDir)
-		for _, file := range []string{dbPath, path} {
-			if _, err := os.Stat(file); os.IsNotExist(err) && (file == path && !custom || file == dbPath && dbPath == filepath.Join(dataDir, "harness.db")) {
-				continue
-			} else if err != nil {
-				return r, err
-			}
-			db, err := sql.Open("sqlite", file+"?mode=rw&_pragma=busy_timeout(5000)")
-			if err != nil {
-				return r, err
-			}
-			if err := errors.Join(localstore.CheckpointSQLite(ctx, db), db.Close()); err != nil {
-				return r, err
-			}
-		}
-	}
-	return r, nil
+	objects := artifact.FS{Root: filepath.Join(dataDir, "artifacts")}
+	return objects.PruneReplay(ctx, time.Now().Add(-olderThan), dryRun, 0)
 }
 
 // DirUsage is the disk use of the data directory by area.
@@ -595,16 +582,16 @@ type DirUsage struct {
 func Usage(dataDir string) (DirUsage, error) {
 	u := DirUsage{ByArea: map[string]int64{}}
 	err := filepath.WalkDir(dataDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Name() == ".lock" {
-			return nil
+		if err != nil || d.IsDir() || !d.Type().IsRegular() || d.Name() == ".lock" {
+			return err
 		}
 		st, err := d.Info()
 		if err != nil {
-			return nil
+			return err
 		}
 		rel, _ := filepath.Rel(dataDir, p)
 		area := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
-		if strings.HasPrefix(area, "harness.db") {
+		if strings.HasPrefix(area, "harness.db") || strings.HasPrefix(area, "controlplane.db") {
 			area = "database"
 		}
 		u.ByArea[area] += st.Size()

@@ -11,6 +11,7 @@ import (
 	"sort"
 
 	"go-sre-harness/internal/envctx"
+	"go-sre-harness/internal/localdb"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/tools"
@@ -22,6 +23,12 @@ import (
 // (HARNESS_LOCAL_CONFIG, default <data dir>/harness.local.json). Every
 // section is optional; an absent file keeps the built-in defaults.
 type LocalFile struct {
+	ActiveRunLimit         int   `json:"active_run_limit,omitempty"`
+	DatabaseMaxBytes       int64 `json:"database_max_bytes,omitempty"`
+	MinFreeBytes           int64 `json:"min_free_bytes,omitempty"`
+	ReplayRetentionDays    int   `json:"replay_retention_days,omitempty"`
+	ReasoningRetentionDays int   `json:"reasoning_retention_days,omitempty"`
+
 	ArtifactMaxBytes int64 `json:"artifact_max_bytes,omitempty"`
 	// Policy replaces the default risk-class policy with rules. The
 	// framework floor (R2 approval, R3 deny) always applies.
@@ -68,6 +75,12 @@ func loadLocalFile(path string, explicit bool) (LocalFile, error) {
 	if err := dec.Decode(&f); err != nil {
 		return f, fmt.Errorf("local config %s: %w", path, err)
 	}
+	if f.ActiveRunLimit < 0 || f.DatabaseMaxBytes < 0 || f.MinFreeBytes < 0 {
+		return f, fmt.Errorf("local config: storage limits must not be negative")
+	}
+	if f.ReplayRetentionDays < 0 || f.ReplayRetentionDays > 36500 || f.ReasoningRetentionDays < 0 || f.ReasoningRetentionDays > 36500 {
+		return f, fmt.Errorf("local config: retention must be between 0 and 36500 days")
+	}
 	if f.ArtifactMaxBytes < 0 {
 		return f, fmt.Errorf("local config: artifact_max_bytes must not be negative")
 	}
@@ -98,4 +111,8 @@ func kernelPath(dir string) string {
 		return path
 	}
 	return filepath.Join(dir, "harness.db")
+}
+
+func (f LocalFile) limits() localdb.Limits {
+	return localdb.Limits{MaxBytes: f.DatabaseMaxBytes, MinFreeBytes: f.MinFreeBytes}
 }
