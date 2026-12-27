@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+
+	"go-sre-harness/internal/localdb"
 )
 
 // ImportSQLite copies an upgraded, offline control plane into an empty shared
@@ -15,33 +18,23 @@ func ImportSQLite(ctx context.Context, db *sql.DB, snapshot string) (err error) 
 	if db == nil || db.Stats().MaxOpenConnections != 1 || snapshot == "" {
 		return errors.New("offline import requires a single writer and source snapshot")
 	}
-	ref, err := OpenSQLite(":memory:")
+	plan, err := sqliteMigrations()
 	if err != nil {
 		return err
 	}
-	defer ref.Close()
-	rows, err := ref.DB().QueryContext(ctx, "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var tables []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return err
+	tables := []string{"cp_schema_migrations"}
+	for _, obj := range plan[len(plan)-1].objects {
+		if obj.kind == "table" {
+			tables = append(tables, obj.name)
 		}
-		tables = append(tables, name)
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
+	slices.Sort(tables)
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	if _, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS legacy", snapshot); err != nil {
+	if _, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS legacy", localdb.URI(snapshot)+"?mode=ro"); err != nil {
 		return err
 	}
 	defer func() {
@@ -65,7 +58,14 @@ func ImportSQLite(ctx context.Context, db *sql.DB, snapshot string) (err error) 
 	if exists {
 		return errors.New("destination already contains a control plane")
 	}
-	if err = applySQLiteSchema(ctx, tx); err != nil {
+	history, err := inspectSQLite(ctx, tx, "legacy", plan)
+	if err != nil {
+		return err
+	}
+	if history.applied != len(plan) {
+		return errors.New("offline import requires an upgraded SQLite snapshot")
+	}
+	if err = applySQLitePlan(ctx, tx, plan); err != nil {
 		return err
 	}
 	var count int

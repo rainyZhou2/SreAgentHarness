@@ -16,7 +16,6 @@ package cpsql
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,81 +61,6 @@ type Store struct {
 
 func OpenPostgres(db *sql.DB, constraintName func(error) string) *Store {
 	return &Store{db: db, d: Postgres, TxRetries: 3, LockTimeout: 5 * time.Second, StatementTimeout: 15 * time.Second, ownsDB: true, constraintName: constraintName}
-}
-
-//go:embed schema.sql
-var sqliteSchema string
-
-type sqliteMigration struct{ version, body string }
-
-func sqliteMigrations() ([]sqliteMigration, error) {
-	var result []sqliteMigration
-	const marker = "-- migration "
-	source, ok := strings.CutPrefix(sqliteSchema, marker)
-	if !ok {
-		return nil, errors.New("missing SQLite migration header")
-	}
-	for {
-		block, rest, more := strings.Cut(source, "\n"+marker)
-		version, body, ok := strings.Cut(block, "\n")
-		if !ok || version == "" || strings.TrimSpace(body) == "" || len(result) > 0 && version <= result[len(result)-1].version {
-			return nil, fmt.Errorf("invalid SQLite migration %q", version)
-		}
-		result = append(result, sqliteMigration{version, body})
-		if !more {
-			return result, nil
-		}
-		source = rest
-	}
-}
-
-func checkedPrefix(rows *sql.Rows, migrations []sqliteMigration) (int, error) {
-	defer rows.Close()
-	applied := 0
-	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
-			return 0, err
-		}
-		if applied >= len(migrations) || migrations[applied].version != v {
-			return 0, fmt.Errorf("unknown or out-of-order control plane migration %q", v)
-		}
-		applied++
-	}
-	return applied, rows.Err()
-}
-
-// ValidateSQLiteSnapshot checks a restored copy without creating tables or running migrations.
-func ValidateSQLiteSnapshot(ctx context.Context, path string) error {
-	db, err := sql.Open("sqlite", localdb.URI(path)+"?mode=ro")
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	var result string
-	if err := db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&result); err != nil {
-		return err
-	}
-	if result != "ok" {
-		return errors.New("SQLite consistency check failed")
-	}
-	migrations, err := sqliteMigrations()
-	if err != nil {
-		return err
-	}
-	rows, err := db.QueryContext(ctx, "SELECT version FROM cp_schema_migrations ORDER BY version")
-	if err != nil {
-		return err
-	}
-	n, err := checkedPrefix(rows, migrations)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return errors.New("missing control plane migration history")
-	}
-	var exists bool
-	return db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM agent_works)").Scan(&exists)
 }
 
 // OpenSQLite opens (creating if needed) a SQLite control-plane database and
@@ -195,33 +119,6 @@ func (s *Store) migrateSQLite(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-func applySQLiteSchema(ctx context.Context, tx *sql.Tx) error {
-	migrations, err := sqliteMigrations()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cp_schema_migrations (version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
-		return err
-	}
-	rows, err := tx.QueryContext(ctx, "SELECT version FROM cp_schema_migrations ORDER BY version")
-	if err != nil {
-		return err
-	}
-	applied, err := checkedPrefix(rows, migrations)
-	if err != nil {
-		return err
-	}
-	for _, m := range migrations[applied:] {
-		if _, err := tx.ExecContext(ctx, m.body); err != nil {
-			return fmt.Errorf("sqlite migration %s: %w", m.version, err)
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO cp_schema_migrations(version,applied_at) VALUES(?,?)", m.version, time.Now().UnixMicro()); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Store) now() time.Time { return s.Clock.Now() }
