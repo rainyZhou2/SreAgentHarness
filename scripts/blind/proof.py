@@ -140,12 +140,12 @@ def action_evidence(client, work, target, uid, version, change):
 
 
 def check_models(votes, reports, interrupted=0):
-    from bridge import PROPOSER, REVIEWER
+    from bridge import PROPOSER, REVIEWER, explains
     require(len(reports) * 6 <= len(votes) <= len(reports) * 6 + interrupted
             and len({v["request"] for v in votes if v["request"]}) == len(votes), "missing or duplicate inference")
     for lane, report in reports.items():
         key = report["key"]
-        cause = "bad_response" if key == "pricing" else "unreachable"
+        cause = report["fault_kind"]
         for phase, before, after, probe in (("relief", "primary", "reserve", cause),
                                             ("repair", "reserve", "adaptive", "healthy")):
             tools = [v for v in votes if v["kind"] == "tool" and v["lane"] == lane and v["phase"] == phase]
@@ -154,8 +154,10 @@ def check_models(votes, reports, interrupted=0):
             proposal, = [v for v in votes if v["kind"] == phase and v["lane"] == lane]
             action = report[phase]["action"]
             review, = [v for v in votes if v["kind"] == "review" and v["action"] == action["id"]]
+            diagnosis = proposal["proposed"]["cause"]
             require(proposal["model"] == PROPOSER and proposal["proposed"] ==
-                    dict(key=key, before=before, after=after, cause=probe)
+                    dict(key=key, before=before, after=after, cause=diagnosis)
+                    and (diagnosis == "healthy" if phase == "repair" else explains(diagnosis, probe))
                     and review["model"] == REVIEWER and review["choice"] == "approve"
                     and review["target"] == lane + "observer-" + key, "missing model decision")
 

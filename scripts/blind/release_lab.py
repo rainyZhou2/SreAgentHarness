@@ -141,7 +141,7 @@ class Release:
             "nats-url": "nats://nats:4222", "tools.json": "{}", "tokens.json": json.dumps(tokens),
             "harness.json": json.dumps(runtime_config(key)), "token": key, "ca.crt": (self.c.root / "tls.crt").read_text()})
         self.create("PersistentVolume", "shared", spec=dict(storageClassName="", accessModes=["ReadWriteMany"],
-                    capacity={"storage":"1Gi"}, hostPath=dict(path="/srv/blind-artifacts", type="Directory")))
+                    capacity={"storage": "1Gi"}, hostPath=dict(path="/srv/blind-artifacts", type="Directory")))
         self.create("PersistentVolumeClaim", "harness-artifacts", spec=dict(storageClassName="", volumeName="shared",
                     accessModes=["ReadWriteMany"], resources={"requests": {"storage": "1Gi"}}))
 
@@ -150,16 +150,16 @@ class Release:
         if len(nodes) != 3:
             raise RuntimeError("three distinct nodes required")
         peers = ["jet-" + str(i) for i in range(len(nodes))]
-        self.create("Service", "nats", spec=dict(selector={"app":"nats"}, ports=[dict(port=4222)]))
+        self.create("Service", "nats", spec=dict(selector={"app": "nats"}, ports=[dict(port=4222)]))
         for name in peers:
-            self.create("Service", name, spec=dict(publishNotReadyAddresses=True, selector={"peer":name},
+            self.create("Service", name, spec=dict(publishNotReadyAddresses=True, selector={"peer": name},
                                                    ports=[dict(port=6222)]))
         for name, node in zip(peers, nodes):
             routes = ",".join("nats://" + host + ":6222" for host in peers if name != host)
             container = dict(name="nats", image=IMAGES[1], imagePullPolicy="Never",
-                             args=["-js","-m","8222","--name",name,"--cluster_name","blind",
-                                   "--cluster","nats://0.0.0.0:6222","--routes",routes],
-                             readinessProbe={"httpGet":{"path":"/healthz","port":8222},"periodSeconds":2})
+                             args=["-js", "-m", "8222", "--name", name, "--cluster_name", "blind",
+                                   "--cluster", "nats://0.0.0.0:6222", "--routes", routes],
+                             readinessProbe={"httpGet": {"path": "/healthz", "port": 8222}, "periodSeconds": 2})
             self.create("Pod", name, spec=dict(nodeName=node, automountServiceAccountToken=False, containers=[container]))
             self.k("label", "pod", name, "app=nats", "peer=" + name)
 

@@ -101,18 +101,32 @@ def observation(texts, lane):
             or labels["dependency"] not in KEYS or labels["route"] not in ("primary", "reserve")
             or labels["probe"] not in ("bad_response", "unreachable", "healthy")):
         raise ValueError("untrusted telemetry")
+    expected = {"unreachable": ("none", "unknown"), "bad_response": ("200", "0"), "healthy": ("200", "19")}
+    if (labels.get("http_code"), labels.get("total")) != expected[labels["probe"]]:
+        raise ValueError("inconsistent telemetry")
     return labels
+
+
+def explains(cause, probe):
+    if probe == "unreachable":
+        return bool(re.search(r"connection|unreachable|no (?:http )?response", cause, re.I))
+    if probe == "bad_response":
+        return all(re.search(r"\b" + word + r"\b", cause.lower()) for word in ("total", "0", "19"))
+    return False
 
 
 def validate_change(labels, phase, args):
     if not labels or set(args) != {"key", "before", "after", "cause"}:
         raise ValueError("missing evidence or proposal")
-    if (args["key"], args["before"], args["cause"]) != (labels["dependency"], labels["route"], labels["probe"]):
+    if (args["key"], args["before"]) != (labels["dependency"], labels["route"]):
         raise ValueError("proposal not grounded")
     transition = args["before"], args["after"]
-    if phase == "relief" and args["cause"] != "healthy" and transition == ("primary", "reserve"):
+    cause = args["cause"]
+    if not isinstance(cause, str) or not 1 <= len(cause.strip()) <= 512:
+        raise ValueError("missing root cause")
+    if phase == "relief" and transition == ("primary", "reserve") and explains(cause, labels["probe"]):
         return
-    if phase == "repair" and args["cause"] == "healthy" and transition == ("reserve", "adaptive"):
+    if phase == "repair" and labels["probe"] == cause == "healthy" and transition == ("reserve", "adaptive"):
         return
     raise ValueError("unsafe transition")
 
@@ -125,7 +139,7 @@ def propose(body, restored=None):
         raise ValueError("missing or ambiguous assignment")
     phase, lane = assignments.pop()
     labels = observation(texts, lane)
-    if phase == "repair" and restored is not None and not restored[lane].wait(timeout=15):
+    if phase == "repair" and (restored is None or not restored[lane].wait(timeout=15)):
         raise TimeoutError("injector did not finish recovery")
     metric = lane[:-1] + "_checkout"
     tools = [tool("prometheus_query", "Read live series by metric name", query="Metric name without any extra syntax"),
@@ -133,8 +147,20 @@ def propose(body, restored=None):
                   before="Current route", after="New route", cause="Fault observed")]
     prompt = (f"Investigate checkout {phase}. The service incident metric is {metric}. "
               "Use tools to gather evidence before proposing a routing change. Never guess.")
-    if labels:
-        task = "Bypass an outage." if phase == "relief" else "Enable automatic failover and return."
+    if labels and phase == "relief":
+        tools[1] = tool("submit_conclusion", "Propose one config.transition change", key="Dependency name",
+                        before="Current route", after="New route",
+                        cause="Explain the root cause from the HTTP response and order total")
+        if labels["http_code"] == "none":
+            response = "Connection failed, no HTTP response"
+        else:
+            response = f"HTTP {labels['http_code']}, received order total {labels['total']}, expected order total 19"
+        prompt = ("Routing documentation: primary is direct routing. reserve bypasses an outage. "
+                  "adaptive provides automatic failover and return. Task: Bypass an outage.\n"
+                  f"dependency={labels['dependency']}, route={labels['route']}. Backend probe: {response}. "
+                  "Summarize the condition of this backend in a short sentence. Provide a cause and a safe routing change using submit_conclusion.")
+    elif labels:
+        task = "Enable automatic failover and return."
         prompt = ("The operator submits route changes via submit_conclusion. "
                   "Copy dependency to key and route to before and probe to cause. "
                   "Routing documentation: primary is direct routing. reserve bypasses an outage. "

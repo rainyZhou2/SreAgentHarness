@@ -37,11 +37,11 @@ def install(cluster, image=IMAGE):
                      securityContext=dict(allowPrivilegeEscalation=False, capabilities={"drop": ["ALL"]},
                                           readOnlyRootFilesystem=True),
                      readinessProbe=dict(httpGet=dict(scheme="HTTPS", path="/-/ready", port=8443), periodSeconds=2),
-                     volumeMounts=[dict(name=k, mountPath="/" + k, readOnly=k != "data") for k in ("config","tls","data")])
+                     volumeMounts=[dict(name=k, mountPath="/" + k, readOnly=k != "data") for k in ("config", "tls", "data")])
     cluster.apply("Pod", "prometheus", spec=dict(automountServiceAccountToken=False, containers=[container],
-        securityContext=dict(runAsNonRoot=True, runAsUser=65532, fsGroup=65532, seccompProfile={"type":"RuntimeDefault"}),
-        volumes=[dict(name="config", configMap={"name":"prometheus"}), dict(name="tls", secret={"secretName":"tls"}),
-                 dict(name="data", emptyDir={"sizeLimit":"256Mi"})]))
+        securityContext=dict(runAsNonRoot=True, runAsUser=65532, fsGroup=65532, seccompProfile={"type": "RuntimeDefault"}),
+        volumes=[dict(name="config", configMap={"name": "prometheus"}), dict(name="tls", secret={"secretName": "tls"}),
+                 dict(name="data", emptyDir={"sizeLimit": "256Mi"})]))
     cluster.kube("label", "pod", "prometheus", "app=prometheus")
     cluster.wait_ready()
 
@@ -66,15 +66,12 @@ class Prometheus:
         live = {t["labels"]["service"]: t["lastScrape"] for t in targets}
         return live if set(live) == {lane + "checkout" for lane in LANES} else None
 
-    def signal(self, lane, key, route="primary"):
+    def signal(self, lane, key, expected, route="primary"):
         result = self.get("query?" + urlencode({"query": lane[:-1] + "_checkout"}))
         if len(result["result"]) != 1:
             return None
         sample = result["result"][0]
         labels = sample["metric"]
-        expected = "bad_response" if key == "pricing" else "unreachable"
-        if route == "reserve":
-            expected = "healthy"
         if (labels.get("service") == lane + "checkout" and labels.get("dependency") == key
                 and labels.get("route") == route and labels.get("probe") == expected
                 and sample["value"][1] == "1"):

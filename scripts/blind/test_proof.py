@@ -91,13 +91,13 @@ class EvidenceTest(unittest.TestCase):
     def test_proposals_and_reviews_are_distinct_bound_inferences(self):
         from bridge import PROPOSER, REVIEWER
         from proof import check_models
-        reports = {"east-": dict(key="pricing", relief={"action": {"id": "first"}},
+        reports = {"east-": dict(key="pricing", fault_kind="bad_response", relief={"action": {"id": "first"}},
                                  repair={"action": {"id": "second"}})}
         votes = [
             dict(kind="tool", lane="east-", phase="relief", model=PROPOSER, request="t1", query="east_checkout"),
             dict(kind="tool", lane="east-", phase="repair", model=PROPOSER, request="t2", query="east_checkout"),
             dict(kind="relief", lane="east-", model=PROPOSER, request="a",
-                 proposed=dict(key="pricing", before="primary", after="reserve", cause="bad_response")),
+                 proposed=dict(key="pricing", before="primary", after="reserve", cause="Order total 0 does not match 19")),
             dict(kind="repair", lane="east-", model=PROPOSER, request="b",
                  proposed=dict(key="pricing", before="reserve", after="adaptive", cause="healthy")),
             dict(kind="review", target="east-observer-pricing", action="first", model=REVIEWER,

@@ -100,11 +100,15 @@ class Cluster:
     def service(self, name, target):
         self.apply("Service", name, spec=dict(selector=dict(app=target), ports=[dict(port=PORT)]))
 
-    def connect(self, key, up, lane=""):
+    def connect(self, key, up, lane="", fault="unreachable"):
         if key not in KEYS or lane not in self.lanes:
             raise ValueError("unknown dependency")
-        faulty = lane + "corrupt" if lane and key == "pricing" else "none"
+        if fault not in ("unreachable", "bad_response") or (not lane and fault != "unreachable"):
+            raise ValueError("unknown fault")
+        faulty = lane + "corrupt" if fault == "bad_response" else "none"
         patch = {"spec": {"selector": {"app": lane + "backend-" + key if up else faulty}}}
+        if lane and not up:
+            self.kube("patch", "service", lane + "replay-" + key, "--type=merge", "-p", json.dumps(patch))
         self.kube("patch", "service", lane + key, "--type=merge", "-p", json.dumps(patch))
 
     def pod(self, name, mode, mounts, env, lane=""):
@@ -128,7 +132,7 @@ class Cluster:
         names = [mode + str(i) for mode in MODES for i in range(2)]
         hosts = ["live", "history", "reserve", "disconnected", *KEYS, *names]
         if self.lanes != ("",):
-            hosts.append("corrupt")
+            hosts.extend(["corrupt", *("replay-" + k for k in KEYS)])
         services = [lane + name for lane in self.lanes for name in [*hosts, *("observer-" + k for k in KEYS)]]
         sans = "IP:127.0.0.1,DNS:bridge.blind,DNS:prometheus.blind," + ",".join("DNS:" + name for name in services)
         (self.root / "openssl.cnf").write_text(

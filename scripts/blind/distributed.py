@@ -71,8 +71,9 @@ def until(label, probe, timeout=120):
 
 
 class Client:
-    def __init__(self, api, token):
+    def __init__(self, api, token, ingress=None):
         self.api = api
+        self.ingress = ingress or api
         self.token = token
 
     def collected(self, lane, cfg):
@@ -85,8 +86,8 @@ class Client:
 
     def submit(self, lane):
         key = secrets.token_hex(16)
-        first, replay = [call(self.api, "/api/works", self.token, incident(lane), (status,), key)
-                         for status in (201, 200)]
+        first = call(self.ingress, "/api/works", self.token, incident(lane), (201,), key)
+        replay = call(self.api, "/api/works", self.token, incident(lane), (200,), key)
         require(first["id"] == replay["id"], "duplicate incident")
         print(lane, first["id"], flush=True)
         return first["id"]
@@ -130,24 +131,24 @@ def recovered(cluster, adapter, lane):
     require(status == 204, "repair barrier failed")
 
 
-def exercise(release, client, lane, key, url, sync, report, prom, adapter):
+def exercise(release, client, lane, key, fault, url, sync, report, prom, adapter):
     cluster = release.c
     traffic = Traffic(url, cluster.root / "tls.crt")
     initial = routes(cluster, lane)
     until("uncollected " + lane, lambda: client.collected(lane, initial), 30)
     report.update(initial=initial, traffic=traffic.samples)
     nonce = secrets.token_hex(16)
-    report["commitment"] = hashlib.sha256((nonce + key).encode()).hexdigest()
+    report["commitment"] = hashlib.sha256((nonce + key + fault).encode()).hexdigest()
     print(lane, report["commitment"], flush=True)
     with traffic.running():
         traffic.converge()
         report["baseline"] = traffic.verify(lane + "baseline", 200, "primary")
         sync.wait(30)
         try:
-            cluster.connect(key, False, lane)
+            cluster.connect(key, False, lane, fault)
             traffic.converge(key)
             report["fault"] = traffic.verify(lane + "fault", 503, "primary")
-            report["signal"] = until("missing incident series", lambda: prom.signal(lane, key), 15)
+            report["signal"] = until("missing incident series", lambda: prom.signal(lane, key, fault), 15)
             sync.wait(30)
             work = client.submit(lane)
             report["work"] = work
@@ -158,7 +159,7 @@ def exercise(release, client, lane, key, url, sync, report, prom, adapter):
         finally:
             cluster.connect(key, True, lane)
         traffic.converge()
-        report["fresh"] = until("fresh primary probe", lambda: prom.signal(lane, key, "reserve"), 12)
+        report["fresh"] = until("fresh primary probe", lambda: prom.signal(lane, key, "healthy", "reserve"), 12)
         recovered(cluster, adapter, lane)
         repair = receipt["correction_id"]
         report["repair_id"] = repair
@@ -168,7 +169,7 @@ def exercise(release, client, lane, key, url, sync, report, prom, adapter):
         report["return"] = traffic.verify(lane + "return", 200, "primary")
         sync.wait(120)
         try:
-            cluster.connect(key, False, lane)
+            cluster.connect(key, False, lane, fault)
             traffic.converge(key)
             sync.wait(30)
             report["repeat"] = traffic.verify(lane + "repeat", 200, "fallback")
@@ -177,7 +178,7 @@ def exercise(release, client, lane, key, url, sync, report, prom, adapter):
             cluster.connect(key, True, lane)
         traffic.converge()
         report["restored"] = traffic.verify(lane + "restored", 200, "primary")
-    report.update(key=key, nonce=nonce)
+    report.update(key=key, fault_kind=fault, nonce=nonce)
     require(routes(cluster, lane, key, "adaptive") == report["corrected"], "recurrence changed configuration")
 
 
@@ -226,18 +227,22 @@ def concurrent(release, client, endpoints, prom, report):
     sync = threading.Barrier(len(LANES))
     adapter = release.c.forward("bridge")
     draws = list(KEYS)
+    faults = ["unreachable", "bad_response"]
     secrets.SystemRandom().shuffle(draws)
+    secrets.SystemRandom().shuffle(faults)
     with ThreadPoolExecutor(max_workers=len(LANES)) as pool:
-        futures = {lane: pool.submit(exercise, release, client, lane, key, endpoints[lane + "live"], sync, lanes[lane], prom, adapter)
-                   for lane, key in zip(LANES, draws)}
+        futures = {lane: pool.submit(exercise, release, client, lane, key, fault, endpoints[lane + "live"],
+                                    sync, lanes[lane], prom, adapter)
+                   for lane, key, fault in zip(LANES, draws, faults)}
         for f in futures.values():
             f.add_done_callback(lambda done: sync.abort() if done.exception() else None)
         try:
             report["victim"] = ha.crash(release, report["initial"], futures.values())
+            until("both API replicas", lambda: all(lanes[lane].get("work") for lane in LANES), 12)
             for role in ("api", "scheduler"):
                 _, victim = sorted(report["initial"][role])
                 release.k("delete", "pod", victim, "--wait=false")
-            work = until("no incident", lambda: lanes[LANES[0]].get("work"), 10)
+            work = lanes[LANES[0]]["work"]
             require(client.get(work)["id"] == work, "surviving API did not serve incident")
             report["survivor_read"] = work
         except Exception:
@@ -259,7 +264,8 @@ def measure_round(cluster, report):
     initial = until("initial placement", lambda: ha.replicas(release), 20)
     report["initial"] = initial
     api = cluster.forward(sorted(initial["api"])[0], NS, 8080, "pod", "http")
-    client = Client(api, release.token)
+    ingress = cluster.forward(sorted(initial["api"])[1], NS, 8080, "pod", "http")
+    client = Client(api, release.token, ingress)
     peers = {name: cluster.forward(name, NS, 8222, "pod", "http") for name in ("jet-0", "jet-1", "jet-2")}
 
     def snapshot():
@@ -285,7 +291,9 @@ def measure_round(cluster, report):
     final = until("restored placement", lambda: ha.replicas(release), 30)
     report["final"] = final
     for role in initial:
-        require(len(set(initial[role]) & set(final[role])) == 1, "expected one replaced " + role)
+        survivors = set(initial[role]) & set(final[role])
+        require(len(survivors) == 1 and all(initial[role][name] == final[role][name] for name in survivors),
+                "expected one unchanged replica for " + role)
     workers = set(final["worker"])
     report.update(executions=rows, workers=sorted(workers))
     proof.check_runs(rows, expected, workers)
@@ -329,6 +337,8 @@ def main():
                 report["cluster"] = cluster.name
                 print("round", index, cluster.name, flush=True)
                 with cluster.isolated(IMAGES + (options.prometheus_image,)):
+                    report["prometheus_image_id"] = cluster.run("docker", "image", "inspect", options.prometheus_image,
+                                                                "--format", "{{.Id}}")
                     report["image_id"] = cluster.run("docker", "image", "inspect", options.image,
                                                      "--format", "{{.Id}}")
                     measure_round(cluster, report)

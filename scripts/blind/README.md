@@ -2,7 +2,7 @@
 
 ## Helm 主服务并发验收
 
-在仓库根目录运行。需要本地 Docker Desktop 和 Model Runner、Helm、kind、kubectl、OpenSSL、Python 3.9+、Go 和 BuildKit。预先在本机缓存 Go 模块、构建用的 Go 镜像、`kindest/node:v1.35.0`、`python:3.12-slim`、`postgres:17-alpine`、`nats:2.11-alpine`，以及 `ai/qwen2.5:1.5B-F16` 和 `ai/qwen2.5:0.5B-F16`。集群内需能访问本机 `model-runner.docker.internal:80/engines/v1`。仅适用于受信任的单机实验环境，PostgreSQL、JetStream 和模型运行器使用隔离网络内的明文协议。
+在仓库根目录运行。需要本地 Docker、Docker Model Runner、Helm、kind、kubectl、OpenSSL、Python 3.9+、Go 和 BuildKit。预先缓存 Go 模块与基础镜像，以及 `kindest/node:v1.35.0`、`python:3.12-slim`、`postgres:17-alpine`、`nats:2.11-alpine` 和 `prom/prometheus:v3.5.0`。集群内需要通过 `model-runner.docker.internal:80/engines/v1` 访问本机的 `ai/qwen2.5:1.5B-F16` 和 `ai/qwen2.5:0.5B-F16`。确认 Docker 能共享系统临时目录。仅用于受信任的本机实验环境，PostgreSQL、NATS 与模型运行器在隔离网络内使用明文协议。
 
 ```sh
 python3 -B -m unittest discover -s scripts/blind
@@ -10,16 +10,23 @@ scripts/release/package-harness.sh local.test/sre-blind:lab
 python3 -B scripts/blind/distributed.py local.test/sre-blind:lab .tmp/helm-blind-01 --rounds 2
 ```
 
-默认两轮，可指定 1 到 10 轮。每轮新建独立的单节点 kind 集群、临时 kubeconfig、凭据、存储卷与两条订单链路。指定全新的输出目录。只使用脚本创建的上下文，退出时回收本轮集群和临时文件。进程被强制终止时按下文检查遗留资源。测试不会连接已有 Kubernetes 集群，也不会推送镜像。
+默认两轮，可指定 1 到 10 轮。可用 `--prometheus-image` 指定已缓存的兼容镜像。输出目录必须全新。每轮使用独立的 kind 集群、kubeconfig、临时凭据与存储。只访问本轮创建的上下文，不推送镜像。退出时回收集群和临时文件。强制中断时按下文核对集群名再清理。
 
-1. 在 `runtime` 中安装仓库里的主服务 Chart，执行迁移，启动一个 API、一个 Scheduler、两个单并发 Worker。分别启动 PostgreSQL 和开启 JetStream 的 NATS。主服务身份只能修改 `blind` 下两份受测路由 ConfigMap，还具有采集拓扑所需的只读权限。注入器只改依赖 Service 的 selector。
-2. 每轮随机分配 inventory 和 pricing 两种故障，分别公布带盐承诺。两条链路在基线和故障检查处同步，确认各自 20 个真实订单失败后并发 `POST /api/works`，复用幂等键验证不重复创建。调用身份只有 operator 和 viewer。整改由服务端创建，驱动不提交审批、证据或验收结论。
-3. Worker 通过模型网关发起请求。实验适配器将受限任务和实时探测编码为选择题，调用本机 Qwen 1.5B，转换为 `submit_conclusion`。选错、弃权、状态异常都不能产生可执行提案。Qwen 0.5B 独立评估实测成功数和总数。服务端继续校验范围、版本、候选实验及审批绑定。适配器没有抽签结果、集群写权限或审批身份。指标查询从真实订单历史计算两秒滑窗错误率，无样本时留空。
-4. 保持主依赖离线，核对备用订单和两组反向顺序实验，要求四个独立 Pod。恢复依赖后验证自动回切整改。每 5 秒复查，稳定期 20 秒，自动验收超时 105 秒。若生命周期已关闭，同代自动验收会被拦截。人工重试须显式发起新验证并采集新证据。最后两侧再次同时断开同一依赖并恢复，验证订单正文、备用、回切和配置版本不变。
+### 盲测与执行边界
 
-每轮输出 `round-N.json`。检查 `passed`、`image_id`、`workers`、`executions`、`model_calls`、`before` 和 `after`。每条链路的 `lanes` 数据包含抽签承诺 `sha256((nonce + key).encode()).hexdigest()`、订单样本、配置版本、动作、评审、复现和验收记录。驱动比对 Work API 和 PostgreSQL 中的 Run、Step、模型请求、Worker Pod，并要求两个 JetStream 持久消费者的序号和确认位置均推进。消息指标是集群内的汇总计数，不能证明每条消息只消费一次。管理 API 与 JetStream 的只读查询遇到连接中断、超时或 HTTP 502、503、504 时最多尝试三次，带退避与抖动，并在标准输出记录。工单 POST 不自动重试，订单错误不重试。异常时非零退出，未通过的轮次可能仅有部分记录。
+1. 一个控制平面、两个工作节点。主服务 Chart 部署 API、Scheduler、Worker 各两副本，启用 `strictSpread`，实查同一角色在不同节点就绪。PostgreSQL 单实例，三个 NATS 节点各运行一个 JetStream 副本。两个工作节点仅共享本轮新建的制品目录。
+2. 两条 checkout 链路分别随机抽取受影响的依赖和故障机制，每轮两种机制均出现。无可用端点时请求无法完成，错误响应场景仍返回 HTTP 200，但订单金额为 0，预期为 19。先公布带盐承诺，结束后用 `sha256((nonce + key + fault_kind).encode()).hexdigest()` 复核。注入器通过 Service selector 控制故障与隔离重放，不写业务路由。
+3. 两边基线和故障各测 20 个真实订单。并发向第一个 API 副本提交 `POST /api/works`，向另一副本用原幂等键重放，要求同一工单。身份只有 operator 和 viewer。Work、Run、动作与评审走 PostgreSQL 和 JetStream。整改工单由主服务创建。
+4. Prometheus 每秒通过 HTTPS 抓取订单计数、依赖探测与路由。每条链路的异常指标包含不可用、金额错误或已绕行的依赖。模型只收到服务范围、指标名、工具说明和实际观测，不接收抽签、候选答案或强制工具选择。Qwen 1.5B 用原生函数调用发起查询，Worker 通过 `prometheus.query` 读取本链路指标。模型根据 HTTP 结果和金额生成诊断、字段及路由转换。适配器校验服务、唯一观测、诊断与提案，缺失、歧义或越权时拒绝。没有任意 PromQL 或任意集群写入权限。
+5. Qwen 0.5B 根据候选实验的成功数和失败数单独评审。失败样本不能被批准。服务端仍校验审批、意图、目标 UID、版本和单字段授权。实际写入限于 `blind` 下两份路由 ConfigMap 的 `config.transition`。验证止损至备用后，保持故障，使用四个独立 Pod 做两组相反顺序的实测对照，每组故障臂 20 次全部失败，对照臂 20 次全部成功。
+6. 恢复依赖并等待 Prometheus 新样本后，注入器仅向适配器发送该链路的阶段完成信号。整改仍需模型重新查询、独立评审和真实写入。验证自动切换及回切，每 5 秒复查、稳定期 20 秒、验收超时 105 秒。最后同时复发，两边各验 20 个备用订单，再各验 20 个主路订单，配置版本必须保持不变。
 
-这些结果只覆盖预设故障、受限模型选项、单节点和小流量。没有部署完整 Prometheus，没有验证任意根因发现、生产容量、多节点高可用或跨节点故障切换。
+### 接管、证据与限制
+
+- 在 PostgreSQL 记录推理请求处于 `INFLIGHT` 时，仅对本轮节点内匹配的 Worker 容器发送 SIGKILL 并替换 Pod。检查原尝试因租约到期变为 `LOST`，同一 Run、同一步由不同 Worker 以更高 fencing token 完成。另替换一个 API 和一个 Scheduler，检查存活副本读到原工单以及三个角色的副本恢复情况。
+- 本实验使用 12 秒租约、40 秒单步超时、50 秒确认等待和每批 1 条消息。比对三个 JetStream 监控端点上的流与持久消费者主从同步状态，要求确认位置推进，Run 投递数超过发布数，且重投日志匹配被中断 Run 的 SHA-256 摘要。按至少一次交付验收，模型推理可能重做。核对四个不同的动作效果键、每个工单仅一次已验证动作及实际资源版本变化。
+- 每轮保存 `round-N.json`。核对 `passed`、镜像标识、`targets`、`initial`、`final`、`attempts`、`takeover`、`redelivery`、`before`、`after`、`model_calls`、`queries` 和 `lanes`。只读管理接口遇到瞬时错误最多尝试三次，带退避和抖动。工单写入与订单请求不做自动重试。异常时非零退出，失败轮次可能只有部分记录。
+- 本实验覆盖单机内的多节点、指定两类故障、受限工具、少量订单和副本替换。Prometheus、PostgreSQL、模型运行器与共享目录仍有单点。没有验证物理机或可用区失效、数据库切主、JetStream 丢失多数派、生产容量或开放域诊断准确率。
 
 ## 单链路组件测试
 

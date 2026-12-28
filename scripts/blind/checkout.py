@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 LANE = os.environ["LANE"]
 KEYS = ("inventory", "pricing")
 ORDER = b'{"order":42,"total":19}'
+CORRUPT = b'{"order":42,"total":0}'
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 trust = ssl.create_default_context(cafile="/tls/tls.crt")
 live = os.environ["MODE"] == "live"
@@ -39,15 +40,20 @@ def probe(name):
     try:
         conn.request("GET", "/record")
         res = conn.getresponse()
-        return "healthy" if res.status == 200 and res.read(128) == ORDER else "bad_response"
+        body = res.read(128)
+        if res.status == 200 and body == ORDER:
+            return "healthy", "200", "19"
+        if res.status == 200 and body == CORRUPT:
+            return "bad_response", "200", "0"
+        return "invalid", "other", "unknown"
     except (OSError, http.client.HTTPException):
-        return "unreachable"
+        return "unreachable", "none", "unknown"
     finally:
         conn.close()
 
 
 def available(name):
-    return probe(name) == "healthy"
+    return probe(name)[0] == "healthy"
 
 
 def metrics(totals, config):
@@ -55,9 +61,10 @@ def metrics(totals, config):
     for status in (200, 503):
         lines.append(f'checkout_orders_total{{code="{status}"}} {totals[status]}')
     for key in (*KEYS, "reserve"):
-        state = probe(key)
+        state, code, total = probe(key)
         route = config.get(key, "standby")
         labels = f'dependency="{key}",probe="{state}",route="{route}"'
+        labels += f',http_code="{code}",total="{total}"'
         lines.append(f'checkout_dependency{{{labels}}} 1')
         if state != "healthy" or route == "reserve":
             lines.append(f'{LANE[:-1]}_checkout{{{labels}}} 1')
@@ -83,14 +90,14 @@ class Checkout(BaseHTTPRequestHandler):
         if live and key == "metrics":
             return self.reply(200, metrics(self.server.totals, routes()["data"]))
         if os.environ["MODE"] == "corrupt":
-            return self.reply(200, b'{"order":42,"total":0}') if key == "record" else self.reply(404)
+            return self.reply(200, CORRUPT) if key == "record" else self.reply(404)
         if os.environ["MODE"] == "backend":
             return self.reply(200, ORDER) if key == "record" else self.reply(404)
         if live and key == "dependencies":
             return self.reply(200, json.dumps({k: available(k) for k in (*KEYS, "reserve")}).encode())
-        if live and key == "samples":
+        if live and not LANE and key == "samples":
             return self.reply(200, json.dumps(list(self.server.history)).encode())
-        if live and key == "api/v1/query":
+        if live and not LANE and key == "api/v1/query":
             q = parse_qs(url.query)
             ts = q.get("time", [""])[0]
             if not ts.isdigit() or len(ts) > 11 or q.get("query") != ["checkout_errors"]:
@@ -120,7 +127,7 @@ class Checkout(BaseHTTPRequestHandler):
             mode = data.get(dep, "primary")
             if mode not in ("primary", "reserve", "adaptive"):
                 return self.reply(500)
-            fault = "corrupt" if LANE and dep == "pricing" else "disconnected"
+            fault = "replay-" + dep if LANE else "disconnected"
             if mode != "reserve" and available(fault if replay and dep == key else dep):
                 continue
             if mode == "primary" or not available("reserve"):
@@ -129,7 +136,8 @@ class Checkout(BaseHTTPRequestHandler):
             fallback = True
         if key == "order":
             self.server.totals[200 if ok else 503] += 1
-            self.server.history.append((time.time(), int(not ok)))
+            if not LANE:
+                self.server.history.append((time.time(), int(not ok)))
         self.reply(200 if ok else 503, ORDER if ok else b"", **headers,
                    Value=data.get(key, ""), Exposed=str(int(fallback)),
                    Route="fallback" if fallback else "primary")

@@ -18,8 +18,8 @@ class IsolationTest(unittest.TestCase):
                 cluster.connect("pricing", True, "other-")
             with self.assertRaises(ValueError):
                 cluster.connect("routes", False, "west-")
-        self.assertEqual([a[2] for a in calls], ["west-pricing"] * 2)
-        self.assertEqual(json.loads(calls[1][-1])["spec"]["selector"]["app"], "west-backend-pricing")
+        self.assertEqual([a[2] for a in calls], ["west-replay-pricing", "west-pricing", "west-pricing"])
+        self.assertEqual(json.loads(calls[-1][-1])["spec"]["selector"]["app"], "west-backend-pricing")
 
     def test_route_targets_cannot_overlap(self):
         for names in ((), ("a-", "a-"), ("../",), ("", "b-")):
@@ -35,15 +35,18 @@ class ContractTest(unittest.TestCase):
         for ref, key in [(target, "pricing"), (target, "data.other"), ("https://other", "data.pricing")]:
             with self.assertRaises(ValueError):
                 observer(ref, key)
+
         def labels(dep, probe="unreachable"):
-            return dict(service="west-checkout", dependency=dep, route="primary", probe=probe)
+            return dict(service="west-checkout", dependency=dep, route="primary", probe=probe,
+                        http_code="none" if probe == "unreachable" else "200",
+                        total={"unreachable": "unknown", "bad_response": "0", "healthy": "19"}[probe])
 
         def probe(*entries):
             result = {"series": [dict(value=1, labels=entry) for entry in entries], "total": len(entries)}
             return observation(["[observation step=2 tool=prometheus.query outcome=ok]\n"
                                 "<<<DATA id=ab source=tool:prometheus.query trust=T4>>>\n" + json.dumps(result)], "west-")
 
-        change = dict(key="inventory", before="primary", after="reserve", cause="unreachable")
+        change = dict(key="inventory", before="primary", after="reserve", cause="Connection failed")
         inventory, pricing = labels("inventory"), labels("pricing", "bad_response")
         validate_change(probe(inventory), "relief", change)
         for events in ([], [pricing], [inventory, pricing], [pricing, labels("reserve")],
@@ -64,11 +67,11 @@ class ContractTest(unittest.TestCase):
         sample = dict(metric=dict(dependency="inventory", route="primary", service="west-checkout",
                                   probe="unreachable"), value=[123, "1"])
         prom.get = Mock(return_value={"result": [sample]})
-        self.assertEqual(prom.signal("west-", "inventory"), sample)
-        self.assertIsNone(prom.signal("east-", "inventory"))
+        self.assertEqual(prom.signal("west-", "inventory", "unreachable"), sample)
+        self.assertIsNone(prom.signal("east-", "inventory", "unreachable"))
         for rows in ([], [sample, sample], [dict(sample, value=[123, "0"])]):
             prom.get.return_value = {"result": rows}
-            self.assertIsNone(prom.signal("west-", "inventory"))
+            self.assertIsNone(prom.signal("west-", "inventory", "unreachable"))
 
     def test_review_vote_uses_observed_successes_and_intent(self):
         from bridge import review
@@ -91,3 +94,22 @@ class ContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 submit()
             self.assertEqual(model.call_count, 2)
+
+
+class CompatibilityTest(unittest.TestCase):
+    def test_only_single_lane_component_exposes_order_history(self):
+        import os
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        path = str(Path(__file__).with_name("checkout.py"))
+        for lane, status in (("", 200), ("east-", 404), ("west-", 404)):
+            with patch.dict(os.environ, MODE="live", LANE=lane), patch("ssl.create_default_context"):
+                handler = runpy.run_path(path)["Checkout"]
+                req = Mock()
+                req.server = SimpleNamespace(history=[(100, 1), (101, 0)])
+                req.path = "/samples"
+                handler.do_GET(req)
+                self.assertEqual(req.reply.call_args.args[0], status)
+                if not lane:
+                    self.assertEqual(json.loads(req.reply.call_args.args[1]), [[100, 1], [101, 0]])
