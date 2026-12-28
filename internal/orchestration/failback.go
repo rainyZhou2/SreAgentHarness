@@ -17,6 +17,14 @@ import (
 	"go-sre-harness/internal/world"
 )
 
+func failbackWindowOpen(spec *work.VerifySpec, start, now time.Time) bool {
+	if spec == nil || start.IsZero() || now.Before(start) {
+		return false
+	}
+	elapsed := now.Sub(start)
+	return elapsed < 10*time.Minute && (spec.Timeout <= 0 || elapsed < spec.Timeout.D())
+}
+
 type FailbackSample struct {
 	ActionID   string               `json:"action_id"`
 	IntentHash string               `json:"intent_hash"`

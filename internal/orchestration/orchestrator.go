@@ -1698,6 +1698,19 @@ func (d *driver) verifyStage(ctx context.Context, stage work.Stage, st stageStat
 		d.o.Metrics.stage(string(stage.Type), "started")
 		return step{m: work.Mutation{Status: statusPtr(work.StatusVerifying), StageState: mustJSON(st), Reason: strPtr("")}, again: true}, nil
 	}
+	automatic := w.Template.RequireFailback && st.VerificationID == ""
+	if automatic {
+		if !failbackWindowOpen(stage.Verify, st.StartedAt, d.o.now()) {
+			return d.timeout(stage, "failback verification timed out"), nil
+		}
+		closed, err := d.o.Store.LifecycleClosed(ctx, *w)
+		if err != nil {
+			return step{}, err
+		}
+		if closed {
+			return d.block("failback lifecycle closed before acceptance"), nil
+		}
+	}
 	hash := spec.Hash()
 	prev, err := d.latestOutcome(ctx, func(e outcome.Evaluation) bool { return e.SpecHash == hash })
 	if err != nil {
@@ -1749,7 +1762,12 @@ func (d *driver) verifyStage(ctx context.Context, stage work.Stage, st stageStat
 	st.Verdict = string(ev.Verdict)
 	if ev.Verdict == outcome.Satisfied {
 		if w.Stage+1 >= len(w.Template.Stages) && (w.Goal.Success == nil || ev.SpecHash == w.Goal.Success.Hash()) {
-			return d.succeed(&ev), nil
+			if automatic && !failbackWindowOpen(stage.Verify, st.StartedAt, d.o.now()) {
+				return d.timeout(stage, "failback verification timed out"), nil
+			}
+			s := d.succeed(&ev)
+			s.m.RequireOpenLifecycle = automatic
+			return s, nil
 		}
 		s := d.advance(stage, map[string]any{"verdict": ev.Verdict, "evaluation_id": ev.ID})
 		s.m.Outcome = &ev

@@ -311,6 +311,17 @@ func lifecycleRecoveryAndFailback(t *testing.T, interrupted bool) {
 		t.Fatal("must leave acceptance to evaluator", updated, err)
 	}
 
+	t.Run("deadline precedes evaluation", func(t *testing.T) {
+		d := driver{o: h.orch, w: updated}
+		stage, _ := updated.CurrentStage()
+		st := d.state(stage)
+		st.StartedAt = h.clock.Now().Add(-stage.Verify.Timeout.D())
+		s, err := d.verifyStage(h.ctx, stage, st)
+		if err != nil || s.m.Status == nil || *s.m.Status != work.StatusBlocked || s.m.Outcome != nil {
+			t.Fatal("expired failback reached evaluation", s.m.Status, err)
+		}
+	})
+
 	wantPolls := 4
 	if interrupted {
 		wantPolls = 3
@@ -340,6 +351,21 @@ func lifecycleRecoveryAndFailback(t *testing.T, interrupted bool) {
 			t.Fatalf("missing %s observer metric", phase)
 		}
 	}
+	t.Run("closed replay prevents automatic acceptance", func(t *testing.T) {
+		d := driver{o: h.orch, w: updated}
+		stage, _ := updated.CurrentStage()
+		s, err := d.verifyStage(h.ctx, stage, d.state(stage))
+		if err != nil || s.m.Status == nil || *s.m.Status != work.StatusBlocked || s.m.Outcome != nil {
+			t.Fatal("closed replay reached evaluation", s.m.Status, err)
+		}
+		// A completed observation may race a verifier holding the same Work version.
+		_, err = h.store.ApplyWork(h.ctx, work.Mutation{TenantID: updated.TenantID, WorkID: updated.ID,
+			ExpectedVersion: updated.Version, ActorType: "system", Now: h.clock.Now(),
+			RequireOpenLifecycle: true, Events: []work.NewEvent{{Type: "work.lifecycle.closed", CorrelationKey: "1"}}})
+		if !errors.Is(err, work.ErrVersionConflict) {
+			t.Fatal("lost closure fence", err)
+		}
+	})
 	lifecycleManualRetry(t, h, fix, *failed.Sample, tick)
 	if polls != wantPolls {
 		t.Fatal("a manual retry started a second fault")

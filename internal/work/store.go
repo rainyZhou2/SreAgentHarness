@@ -178,6 +178,8 @@ type Mutation struct {
 	Now             time.Time
 	// LeaseOwner, when set, requires the caller to still hold the Work lease.
 	LeaseOwner string
+	// Lifecycle checkpoints serialize on the Work row but do not advance its version.
+	RequireOpenLifecycle bool
 
 	Command *CommandRecord
 

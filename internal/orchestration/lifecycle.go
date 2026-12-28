@@ -308,7 +308,7 @@ func (v *lifecycleVisit) failback(ctx context.Context) error {
 		return ErrLifecycleScope
 	}
 	now := v.service.Clock.Now()
-	if now.Before(st.StartedAt) || now.Sub(st.StartedAt) >= 10*time.Minute || stage.Verify.Timeout > 0 && now.Sub(st.StartedAt) >= stage.Verify.Timeout.D() {
+	if !failbackWindowOpen(stage.Verify, st.StartedAt, now) {
 		return ErrLifecycleScope
 	}
 	cp, err := v.service.Store.LifecycleCheckpoint(ctx, v.tenant, w.Goal.Labels["source_work"])

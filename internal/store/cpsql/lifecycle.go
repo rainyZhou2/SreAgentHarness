@@ -52,6 +52,18 @@ func (s *Store) PendingLifecycle(ctx context.Context, tenant string, templates [
 	return out, rows.Err()
 }
 
+func (s *Store) LifecycleClosed(ctx context.Context, w work.Work) (bool, error) {
+	return s.lifecycleClosed(ctx, s.db, w)
+}
+
+func (s *Store) lifecycleClosed(ctx context.Context, q queryReader, w work.Work) (bool, error) {
+	var closed bool
+	err := q.QueryRowContext(ctx, s.q(`SELECT EXISTS (SELECT 1 FROM work_events
+ WHERE tenant_id=? AND work_id=? AND type='work.lifecycle.closed' AND correlation_key=?)`),
+		w.TenantID, w.ID, strconv.Itoa(w.Generation)).Scan(&closed)
+	return closed, err
+}
+
 type LifecycleCheckpoint struct {
 	Seq     int64
 	Payload json.RawMessage

@@ -368,6 +368,15 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 		if m.LeaseOwner != "" && (w.LeaseOwner != m.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(now)) {
 			return work.ErrLeaseLost
 		}
+		if m.RequireOpenLifecycle {
+			closed, err := s.lifecycleClosed(ctx, tx, w)
+			if err != nil {
+				return err
+			}
+			if closed {
+				return fmt.Errorf("%w: lifecycle closed", work.ErrVersionConflict)
+			}
+		}
 		if err := w.CheckImprovementMutation(m, s.now()); err != nil {
 			return err
 		}
