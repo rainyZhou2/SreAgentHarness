@@ -24,6 +24,15 @@ docker build --build-arg VERSION=v0.0.0 -t sre-harness-acceptance:local .
 docker run --rm --network none sre-harness-acceptance:local version
 ```
 
+If the Go module proxy is unavailable inside the builder, use a populated local Go module cache and BuildKit. The packaging script verifies the cache and supplies a temporary vendor directory to the same Dockerfile. Go compilation runs without network access. Docker still needs access to the Go builder image or its local cache. Both paths produce a static, non-root runtime with public CAs and embedded timezone data.
+
+容器内无法访问 Go 模块代理时，可以用已填充的本机 Go 模块缓存和 BuildKit。打包脚本校验缓存并向同一份 Dockerfile 传入临时 vendor 目录。编译期间禁网，Docker 仍需能取得 Go 构建基础镜像或对应缓存。两条路径都使用非 root 静态运行镜像，含 CA 证书与内嵌时区数据。可用以下命令在本机架构上构建，并在新建的临时 kind 集群验证安装与升级。
+
+```sh
+scripts/release/package-harness.sh sre-harness-acceptance:cached "linux/$(go env GOARCH)" v0.0.0
+HARNESS_CHART_IMAGE=sre-harness-acceptance:cached scripts/release/check-chart.sh --kind-local
+```
+
 ## Helm
 
 [Chart values](../deploy/helm/sre-agent-harness/values.yaml) · [Token schema](../deploy/tokens.example.json) · [PostgreSQL rollback](reference.md#postgresql-runtime-rollback)

@@ -113,12 +113,14 @@ trap cleanup EXIT
 for img in postgres:17-alpine nats:2.11-alpine; do
   docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img"
 done
-docker image inspect sre-harness-acceptance:local >/dev/null
+image=${HARNESS_CHART_IMAGE:-sre-harness-acceptance:local}
+[[ $image =~ ^[a-z0-9][a-z0-9./_-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || exit 2
+docker image inspect "$image" >/dev/null
 kind create cluster --name "$cluster" --image "$node" --kubeconfig "$KUBECONFIG" --wait 150s
 k=(kubectl --kubeconfig "$KUBECONFIG" --context "kind-$cluster")
 [[ $("${k[@]}" config view --minify -o jsonpath='{.clusters[0].cluster.server}') == https://127.0.0.1:* ]] || exit 2
 platform=$(docker image inspect "$node" --format '{{.Os}}/{{.Architecture}}')
-docker image save --platform "$platform" -o "$scratch/images.tar" postgres:17-alpine nats:2.11-alpine sre-harness-acceptance:local
+docker image save --platform "$platform" -o "$scratch/images.tar" postgres:17-alpine nats:2.11-alpine "$image"
 kind load image-archive --name "$cluster" "$scratch/images.tar"
 password=$(python3 -c 'import secrets;print(secrets.token_hex(18))')
 "${k[@]}" run postgres --image=postgres:17-alpine --env="POSTGRES_PASSWORD=$password" --port=5432
@@ -149,7 +151,7 @@ spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 1Gi}}
 YAML
-opts=(--kubeconfig "$KUBECONFIG" --kube-context "kind-$cluster" --set image.repository=sre-harness-acceptance --set image.tag=local --set image.pullPolicy=Never --wait --timeout 150s)
+opts=(--kubeconfig "$KUBECONFIG" --kube-context "kind-$cluster" --set-string "image.repository=${image%:*}" --set-string "image.tag=${image##*:}" --set image.pullPolicy=Never --wait --timeout 150s)
 if ! helm install check "$chart" "${opts[@]}"; then
   "${k[@]}" get pods
   "${k[@]}" get events --sort-by=.lastTimestamp | tail -12

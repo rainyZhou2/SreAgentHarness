@@ -243,6 +243,7 @@ jobs:
         run: |
           go mod download
           scripts/release/check-observer.sh
+          scripts/release/check-harness.sh
       - name: Validate chart and image
         run: |
           docker build --build-arg VERSION=v0.0.0 -t sre-harness-acceptance:local .
