@@ -38,9 +38,38 @@ func (n *ReplicaCount) UnmarshalJSON(data []byte) error {
 }
 
 type BrokerConfig struct {
-	URL      string       `json:"url"`
-	Replicas ReplicaCount `json:"replicas,omitempty"`
+	AckWait  *plugin.Duration `json:"ack_wait,omitempty"`
+	MaxBatch *int             `json:"max_batch,omitempty"`
+	URL      string           `json:"url"`
+	Replicas ReplicaCount     `json:"replicas,omitempty"`
 }
+
+func (cfg BrokerConfig) validateDelivery() error {
+	if v := cfg.AckWait; v != nil && (v.D() < 30*time.Second || v.D() > time.Hour) {
+		return errors.New("ack_wait must be between 30s and 1h")
+	}
+	if v := cfg.MaxBatch; v != nil && (*v < 1 || *v > 64) {
+		return errors.New("max_batch must be between 1 and 64")
+	}
+	return nil
+}
+
+func (cfg BrokerConfig) setDelivery(broker *jetstreambus.JetStream) {
+	if cfg.AckWait != nil {
+		broker.AckWait = cfg.AckWait.D()
+	}
+	if cfg.MaxBatch != nil {
+		broker.MaxBatch = *cfg.MaxBatch
+	}
+}
+
+func decodeBroker(c plugin.Config, cfg *BrokerConfig) error {
+	if err := c.Decode(cfg); err != nil {
+		return err
+	}
+	return cfg.validateDelivery()
+}
+
 type EventBusConfig struct {
 	Replicas   ReplicaCount    `json:"replicas,omitempty"`
 	URL        string          `json:"url"`
@@ -73,10 +102,10 @@ func init() {
 			return localBroker{b}, nil
 		}))
 	plugin.Register(plugin.Broker, plugin.Define("nats", "v1.0.0", "NATS JetStream work queue",
-		plugin.StrictConfig[BrokerConfig](),
+		func(c plugin.Config) error { return decodeBroker(c, &BrokerConfig{}) },
 		func(ctx context.Context, _ *plugin.Host, c plugin.Config) (plugin.Component[plugin.MessageBroker], error) {
 			var cfg BrokerConfig
-			if err := c.Decode(&cfg); err != nil {
+			if err := decodeBroker(c, &cfg); err != nil {
 				return plugin.Component[plugin.MessageBroker]{}, err
 			}
 			if cfg.URL == "" {
@@ -86,6 +115,7 @@ func init() {
 			if err != nil {
 				return plugin.Component[plugin.MessageBroker]{}, err
 			}
+			cfg.setDelivery(broker)
 			component := plugin.Static[plugin.MessageBroker](broker)
 			component.Lifecycle = plugin.LifecycleFuncs{OnStop: func(context.Context) error {
 				broker.Close()

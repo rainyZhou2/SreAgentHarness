@@ -2,6 +2,7 @@ package jetstreambus
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -149,6 +150,12 @@ func (j *JetStream) consume(ctx context.Context, cons jetstream.Consumer, decode
 				slog.WarnContext(ctx, "JetStream termination failed", "err", err)
 			}
 			continue
+		}
+		if meta, err := msg.Metadata(); err != nil {
+			slog.WarnContext(ctx, "JetStream delivery metadata unavailable", "err", err)
+		} else if meta.NumDelivered > 1 {
+			slog.InfoContext(ctx, "JetStream redelivery", "stream", meta.Stream, "consumer", meta.Consumer,
+				"stream_seq", meta.Sequence.Stream, "deliveries", meta.NumDelivered, "wake_digest", fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
 		}
 		h(ctx, id, func(ack bool, after time.Duration) {
 			var err error
