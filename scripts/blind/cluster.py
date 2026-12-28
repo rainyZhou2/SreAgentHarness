@@ -41,11 +41,24 @@ class Cluster:
 
     def kube(self, *args, data=None):
         return self.run("kubectl", "--context", "kind-" + self.name, "-n", "blind",
-                        "--request-timeout=30s", *args, data=data)
+                        "--request-timeout=45s", *args, data=data)
 
     def apply(self, kind, name, **fields):
         resource = dict(apiVersion="v1", kind=kind, metadata=dict(name=name), **fields)
         self.kube("create", "-f", "-", data=json.dumps(resource))
+
+    def topology(self):
+        if self.lanes == ("",):
+            return []
+        # Share only a fresh artifact directory between the two disposable kind nodes.
+        artifacts = self.root / "artifacts"
+        artifacts.mkdir()
+        artifacts.chmod(0o777)
+        worker = dict(role="worker", extraMounts=[dict(hostPath=str(artifacts), containerPath="/srv/blind-artifacts")])
+        spec = dict(kind="Cluster", apiVersion="kind.x-k8s.io/v1alpha4",
+                    nodes=[{"role":"control-plane"}, worker, worker])
+        (self.root / "kind.json").write_text(json.dumps(spec))
+        return ["--config", "kind.json"]
 
     @contextmanager
     def isolated(self, images=()):
@@ -58,14 +71,14 @@ class Cluster:
             self.run("docker", "image", "save", "--platform", platform, "-o", "images.tar",
                      PYTHON, self.image, *images, timeout=120)
             self.stack.callback(self.run, "kind", "delete", "cluster", "--name", self.name, timeout=150)
-            self.run("kind", "create", "cluster", "--name", self.name, "--image", node,
+            self.run("kind", "create", "cluster", "--name", self.name, "--image", node, *self.topology(),
                      "--kubeconfig", self.env["KUBECONFIG"], "--wait", "150s", timeout=230)
             cfg = json.loads(self.kube("config", "view", "--minify", "--raw", "-o", "json"))
             api = cfg["clusters"][0]["cluster"]
             if cfg["current-context"] != "kind-" + self.name or not api["server"].startswith("https://127.0.0.1:"):
                 raise RuntimeError("unexpected Kubernetes context")
             (self.root / "api.crt").write_bytes(base64.b64decode(api["certificate-authority-data"]))
-            self.run("kind", "load", "image-archive", "--name", self.name, "images.tar", timeout=120)
+            self.run("kind", "load", "image-archive", "--name", self.name, "images.tar", timeout=240)
             self.kube("create", "namespace", "blind")
             self.kube("label", "namespace", "blind", "pod-security.kubernetes.io/enforce=restricted")
             for lane in self.lanes:
@@ -90,7 +103,8 @@ class Cluster:
     def connect(self, key, up, lane=""):
         if key not in KEYS or lane not in self.lanes:
             raise ValueError("unknown dependency")
-        patch = {"spec": {"selector": {"app": lane + "backend-" + key if up else "none"}}}
+        faulty = lane + "corrupt" if lane and key == "pricing" else "none"
+        patch = {"spec": {"selector": {"app": lane + "backend-" + key if up else faulty}}}
         self.kube("patch", "service", lane + key, "--type=merge", "-p", json.dumps(patch))
 
     def pod(self, name, mode, mounts, env, lane=""):
@@ -113,8 +127,10 @@ class Cluster:
     def deploy(self):
         names = [mode + str(i) for mode in MODES for i in range(2)]
         hosts = ["live", "history", "reserve", "disconnected", *KEYS, *names]
+        if self.lanes != ("",):
+            hosts.append("corrupt")
         services = [lane + name for lane in self.lanes for name in [*hosts, *("observer-" + k for k in KEYS)]]
-        sans = "IP:127.0.0.1,DNS:bridge.blind," + ",".join("DNS:" + name for name in services)
+        sans = "IP:127.0.0.1,DNS:bridge.blind,DNS:prometheus.blind," + ",".join("DNS:" + name for name in services)
         (self.root / "openssl.cnf").write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=" + sans + "\n")
         self.run("openssl", "req", "-config", "openssl.cnf", "-x509", "-newkey", "ec",
@@ -136,7 +152,7 @@ class Cluster:
 
     def wait_ready(self):
         try:
-            self.kube("wait", "--for=condition=Ready", "--timeout=28s", "pods", "--all")
+            self.kube("wait", "--for=condition=Ready", "--timeout=40s", "pods", "--all")
         except subprocess.CalledProcessError:
             print(self.kube("get", "pods"))
             raise
@@ -149,7 +165,7 @@ class Cluster:
             self.service(lane + host, lane + target)
         tls = {"secret": {"secretName": "tls"}}
         backends = ["backend-" + k for k in (*KEYS, "reserve")]
-        for name in [*backends, "live", *names]:
+        for name in [*backends, "live", *names, *(["corrupt"] if lane else [])]:
             mode = "backend" if name in backends else name.rstrip("01")
             self.pod(lane + name, mode, dict(tls=tls, src={"configMap": {"name": "src"}}), [
                 dict(name="LANE", value=lane), dict(name="MODE", value=mode), dict(name="DIGEST", value=sha(mode.encode())),
@@ -164,6 +180,9 @@ class Cluster:
                           expected=sha(b'{"order":42,"total":19}'),
                           variants=[dict(value=m, digest=sha(m.encode()),
                                          urls=[f"https://{lane}{m}{i}:8443" for i in range(2)]) for m in MODES])
+            if lane:
+                from telemetry import ORIGIN, error_query
+                config.update(metrics=ORIGIN, query=error_query(lane + "checkout"))
             self.apply("ConfigMap", name, data={"config.json": json.dumps(config)})
             self.pod(name, "observer", dict(tls=tls, auth={"secret": {"secretName": "auth"}},
                      trust={"configMap": {"name": "trust"}}, config={"configMap": {"name": name}},

@@ -94,13 +94,20 @@ class EvidenceTest(unittest.TestCase):
         reports = {"east-": dict(key="pricing", relief={"action": {"id": "first"}},
                                  repair={"action": {"id": "second"}})}
         votes = [
-            dict(kind="relief", lane="east-", model=PROPOSER, choice="pricing", request="a", eligible=True),
-            dict(kind="repair", lane="east-", model=PROPOSER, choice="adaptive", request="b", eligible=True),
+            dict(kind="tool", lane="east-", phase="relief", model=PROPOSER, request="t1", query="east_checkout"),
+            dict(kind="tool", lane="east-", phase="repair", model=PROPOSER, request="t2", query="east_checkout"),
+            dict(kind="relief", lane="east-", model=PROPOSER, request="a",
+                 proposed=dict(key="pricing", before="primary", after="reserve", cause="bad_response")),
+            dict(kind="repair", lane="east-", model=PROPOSER, request="b",
+                 proposed=dict(key="pricing", before="reserve", after="adaptive", cause="healthy")),
             dict(kind="review", target="east-observer-pricing", action="first", model=REVIEWER,
                  request="c", choice="approve"),
             dict(kind="review", target="east-observer-pricing", action="second", model=REVIEWER,
                  request="d", choice="approve")]
         check_models(votes, reports)
+        for change in ({"query": "west_checkout"}, {"phase": "repair"}, {"model": REVIEWER}):
+            with self.assertRaises(RuntimeError):
+                check_models([dict(votes[0], **change)] + votes[1:], reports)
         for change in ({"request": "b"}, {"choice": "reject"}, {"model": PROPOSER},
                        {"target": "west-observer-pricing"}):
             with self.subTest(change=change), self.assertRaises(RuntimeError):

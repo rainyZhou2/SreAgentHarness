@@ -29,27 +29,46 @@ class IsolationTest(unittest.TestCase):
 
 class ContractTest(unittest.TestCase):
     def test_fixed_targets_and_ambiguous_health(self):
-        from bridge import observer, select_change
+        from bridge import observer, observation, validate_change
         target = "configmap://blind/west-routes"
         self.assertEqual(observer(target, "data.pricing"), "west-observer-pricing")
         for ref, key in [(target, "pricing"), (target, "data.other"), ("https://other", "data.pricing")]:
             with self.assertRaises(ValueError):
                 observer(ref, key)
-        for inv, price, reserve, answer in [(True, True, True, "inventory"), (True, False, True, "inventory"),
-                                            (True, False, False, "pricing"), (False, False, True, "inventory"),
-                                            (False, True, True, "abstain")]:
-            self.assertIsNone(select_change(dict(inventory=inv, pricing=price, reserve=reserve), {}, "relief", answer))
-        health = dict(inventory=False, pricing=True, reserve=True)
-        self.assertEqual(select_change(health, {}, "relief", "inventory")["key"], "inventory")
-        self.assertIsNone(select_change(health, {"inventory": "reserve"}, "repair", "adaptive"))
+        def labels(dep, probe="unreachable"):
+            return dict(service="west-checkout", dependency=dep, route="primary", probe=probe)
+
+        def probe(*entries):
+            result = {"series": [dict(value=1, labels=entry) for entry in entries], "total": len(entries)}
+            return observation(["[observation step=2 tool=prometheus.query outcome=ok]\n"
+                                "<<<DATA id=ab source=tool:prometheus.query trust=T4>>>\n" + json.dumps(result)], "west-")
+
+        change = dict(key="inventory", before="primary", after="reserve", cause="unreachable")
+        inventory, pricing = labels("inventory"), labels("pricing", "bad_response")
+        validate_change(probe(inventory), "relief", change)
+        for events in ([], [pricing], [inventory, pricing], [pricing, labels("reserve")],
+                       [labels("reserve")], [labels("inventory", "healthy")]):
+            with self.assertRaises(ValueError):
+                validate_change(probe(*events), "relief", change)
+        for args in (dict(change, key="abstain"), dict(change, after="adaptive"), {}, dict(change, cause="healthy")):
+            with self.assertRaises(ValueError):
+                validate_change(probe(inventory), "relief", args)
+        with self.assertRaises(ValueError):
+            validate_change(probe(dict(inventory, route="reserve")), "repair",
+                            dict(change, before="reserve", after="adaptive"))
 
     def test_observed_series_has_no_invented_points(self):
-        from bridge import series
-        points = [[2.1, 1], [2.4, 0], [2.8, 1], [3.9, 0]]
-        self.assertEqual(series(points, 3, 8, 1), [[3, str(2/3)], [4, "0.5"]])
-        for start, end, step in [(3, 2, 1), (2, 4, 0), (1, 10000, 1)]:
-            with self.assertRaises(ValueError):
-                series(points, start, end, step)
+        from telemetry import Prometheus
+        from unittest.mock import Mock
+        prom = Prometheus.__new__(Prometheus)
+        sample = dict(metric=dict(dependency="inventory", route="primary", service="west-checkout",
+                                  probe="unreachable"), value=[123, "1"])
+        prom.get = Mock(return_value={"result": [sample]})
+        self.assertEqual(prom.signal("west-", "inventory"), sample)
+        self.assertIsNone(prom.signal("east-", "inventory"))
+        for rows in ([], [sample, sample], [dict(sample, value=[123, "0"])]):
+            prom.get.return_value = {"result": rows}
+            self.assertIsNone(prom.signal("west-", "inventory"))
 
     def test_review_vote_uses_observed_successes_and_intent(self):
         from bridge import review

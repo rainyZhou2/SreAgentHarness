@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import secrets
+import ssl
 import tempfile
 import threading
 import time
@@ -13,7 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+import ha
 import proof
+import telemetry
+from bridge import request
 from cluster import Cluster, KEYS
 from release_lab import IMAGES, LANES, NS, Release, incident, target
 from run import Traffic, require
@@ -118,7 +122,15 @@ def routes(cluster, lane, key=None, mode="primary"):
     return dict(uid=obj["metadata"]["uid"], version=obj["metadata"]["resourceVersion"], data=obj["data"])
 
 
-def exercise(release, client, lane, key, url, sync, report):
+def recovered(cluster, adapter, lane):
+    conn = http.client.HTTPSConnection("127.0.0.1", urlsplit(adapter).port, timeout=5,
+                                       context=ssl.create_default_context(cafile=str(cluster.root / "tls.crt")))
+    status, _ = request(conn, "POST", "/restored", json.dumps(dict(lane=lane)),
+                        {"Authorization": "Bearer " + (cluster.root / "token").read_text()})
+    require(status == 204, "repair barrier failed")
+
+
+def exercise(release, client, lane, key, url, sync, report, prom, adapter):
     cluster = release.c
     traffic = Traffic(url, cluster.root / "tls.crt")
     initial = routes(cluster, lane)
@@ -135,6 +147,7 @@ def exercise(release, client, lane, key, url, sync, report):
             cluster.connect(key, False, lane)
             traffic.converge(key)
             report["fault"] = traffic.verify(lane + "fault", 503, "primary")
+            report["signal"] = until("missing incident series", lambda: prom.signal(lane, key), 15)
             sync.wait(30)
             work = client.submit(lane)
             report["work"] = work
@@ -145,6 +158,8 @@ def exercise(release, client, lane, key, url, sync, report):
         finally:
             cluster.connect(key, True, lane)
         traffic.converge()
+        report["fresh"] = until("fresh primary probe", lambda: prom.signal(lane, key, "reserve"), 12)
+        recovered(cluster, adapter, lane)
         repair = receipt["correction_id"]
         report["repair_id"] = repair
         print(lane, "repair", repair, flush=True)
@@ -206,40 +221,60 @@ def collect(futures):
         future.result()
 
 
-def concurrent(release, api, endpoints, lanes):
-    client = Client(api, release.token)
+def concurrent(release, client, endpoints, prom, report):
+    lanes = report["lanes"]
     sync = threading.Barrier(len(LANES))
+    adapter = release.c.forward("bridge")
     draws = list(KEYS)
     secrets.SystemRandom().shuffle(draws)
     with ThreadPoolExecutor(max_workers=len(LANES)) as pool:
-        futures = {lane: pool.submit(exercise, release, client, lane, key, endpoints[lane + "live"], sync, lanes[lane])
+        futures = {lane: pool.submit(exercise, release, client, lane, key, endpoints[lane + "live"], sync, lanes[lane], prom, adapter)
                    for lane, key in zip(LANES, draws)}
         for f in futures.values():
             f.add_done_callback(lambda done: sync.abort() if done.exception() else None)
+        try:
+            report["victim"] = ha.crash(release, report["initial"], futures.values())
+            for role in ("api", "scheduler"):
+                _, victim = sorted(report["initial"][role])
+                release.k("delete", "pod", victim, "--wait=false")
+            work = until("no incident", lambda: lanes[LANES[0]].get("work"), 10)
+            require(client.get(work)["id"] == work, "surviving API did not serve incident")
+            report["survivor_read"] = work
+        except Exception:
+            sync.abort()
+            raise
         collect(futures)
 
 
 def measure_round(cluster, report):
     endpoints = cluster.deploy()
+    telemetry.install(cluster, report["prometheus_image"])
+    prom = telemetry.Prometheus(cluster)
+    report["prometheus"] = prom.get("status/buildinfo")
+    report["targets"] = until("Prometheus scrapes", prom.ready, 20)
     release = Release(cluster)
     release.adapter()
     release.setup()
-    api = release.install()
-    nats = cluster.forward("nats", NS, 8222, "pod", "http")
+    release.install()
+    initial = until("initial placement", lambda: ha.replicas(release), 20)
+    report["initial"] = initial
+    api = cluster.forward(sorted(initial["api"])[0], NS, 8080, "pod", "http")
+    client = Client(api, release.token)
+    peers = {name: cluster.forward(name, NS, 8222, "pod", "http") for name in ("jet-0", "jet-1", "jet-2")}
 
     def snapshot():
-        return proof.streams(call(nats, "/jsz?streams=true&consumers=true&config=true"))
+        return proof.streams({name: call(url, "/jsz?streams=true&consumers=true&config=true")
+                              for name, url in peers.items()})
 
     call(api, "/api/works", body=incident(LANES[0]), expected=(401,))
-    report["before"] = snapshot()
+    report["before"] = until("JetStream replication", snapshot, 30)
     lanes = {lane: {} for lane in LANES}
     report["lanes"] = lanes
     try:
-        concurrent(release, api, endpoints, lanes)
+        concurrent(release, client, endpoints, prom, report)
     finally:
         lines = cluster.kube("logs", "bridge", "--limit-bytes=1048576").splitlines()
-        report["model_calls"] = [json.loads(line) for line in lines if line.startswith('{"kind":')]
-    client = Client(api, release.token)
+        report["model_calls"] = [json.loads(line) for line in lines if line.startswith("{") and '"kind":' in line]
     for lane, result in lanes.items():
         validate(client, lane, result)
     proof.check_overlap(lanes)
@@ -247,15 +282,27 @@ def measure_round(cluster, report):
     records = [lane[stage]["action"] for lane in lanes.values() for stage in ("relief", "repair")]
     expected = {item["work_id"]: item["run_id"] for item in records}
     require(len(expected) == len({item["effect_key"] for item in records}) == 4, "duplicate work or effect")
-    pods = json.loads(release.k("get", "pods", "-o", "json"))["items"]
-    workers = {p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("live-worker-")}
+    final = until("restored placement", lambda: ha.replicas(release), 30)
+    report["final"] = final
+    for role in initial:
+        require(len(set(initial[role]) & set(final[role])) == 1, "expected one replaced " + role)
+    workers = set(final["worker"])
     report.update(executions=rows, workers=sorted(workers))
     proof.check_runs(rows, expected, workers)
-    proof.check_models(report["model_calls"], lanes)
+    report["queries"] = proof.instrumented_runs(release, rows, expected)
+    proof.check_models(report["model_calls"], lanes, interrupted=1)
+    victim = report["victim"]
+    require(victim["run"] in expected.values(), "lost an unrelated run")
+    report["attempts"] = ha.attempts(release)
+    report["takeover"] = ha.takeover(report["attempts"], victim)
+    report["redelivery"] = until("JetStream redelivery", lambda: ha.redelivery(release, workers, victim["run"]), 65)
+    report["last_scrapes"] = until("Prometheus recovery", prom.ready, 15)
 
     def acknowledged():
         after = snapshot()
-        return after if proof.progressed(report["before"], after) else None
+        return after if (after and proof.progressed(report["before"], after)
+                         and all(not stream["pending"] for stream in after.values())
+                         and after["HARNESS_RUNS"]["deliveries"] > after["HARNESS_RUNS"]["seq"]) else None
 
     report["after"] = until("JetStream acknowledgement", acknowledged, 20)
     print("verified", cluster.name, sorted(workers), flush=True)
@@ -266,20 +313,22 @@ def main():
     args.add_argument("image")
     args.add_argument("output", type=Path)
     args.add_argument("--rounds", type=int, choices=range(1, 11), default=2)
+    args.add_argument("--prometheus-image", default=telemetry.IMAGE)
     options = args.parse_args()
-    require(not options.image.startswith("-") and ":" in options.image.rsplit("/", 1)[-1],
+    require(all(not tag.startswith("-") and ":" in tag.rsplit("/", 1)[-1]
+                for tag in (options.image, options.prometheus_image)),
             "specify a tagged local image")
     os.umask(0o077)
     out = options.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     for index in range(1, options.rounds + 1):
-        report = dict(image=options.image, started=time.time(), passed=False, round=index)
+        report = dict(image=options.image, prometheus_image=options.prometheus_image, started=time.time(), passed=False, round=index)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 cluster = Cluster(Path(tmp), options.image, LANES)
                 report["cluster"] = cluster.name
                 print("round", index, cluster.name, flush=True)
-                with cluster.isolated(IMAGES):
+                with cluster.isolated(IMAGES + (options.prometheus_image,)):
                     report["image_id"] = cluster.run("docker", "image", "inspect", options.image,
                                                      "--format", "{{.Id}}")
                     measure_round(cluster, report)

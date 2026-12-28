@@ -34,21 +34,41 @@ def routes():
         conn.close()
 
 
-def available(name):
+def probe(name):
     conn = http.client.HTTPSConnection(LANE + name, 8443, context=trust, timeout=0.2)
     try:
         conn.request("GET", "/record")
         res = conn.getresponse()
-        return res.status == 200 and res.read(128) == ORDER
-    except OSError:
-        return False
+        return "healthy" if res.status == 200 and res.read(128) == ORDER else "bad_response"
+    except (OSError, http.client.HTTPException):
+        return "unreachable"
     finally:
         conn.close()
+
+
+def available(name):
+    return probe(name) == "healthy"
+
+
+def metrics(totals, config):
+    lines = ["# TYPE checkout_orders_total counter"]
+    for status in (200, 503):
+        lines.append(f'checkout_orders_total{{code="{status}"}} {totals[status]}')
+    for key in (*KEYS, "reserve"):
+        state = probe(key)
+        route = config.get(key, "standby")
+        labels = f'dependency="{key}",probe="{state}",route="{route}"'
+        lines.append(f'checkout_dependency{{{labels}}} 1')
+        if state != "healthy" or route == "reserve":
+            lines.append(f'{LANE[:-1]}_checkout{{{labels}}} 1')
+    return ("\n".join(lines) + "\n").encode()
 
 
 class Checkout(BaseHTTPRequestHandler):
     def reply(self, status, body=b"", **headers):
         self.send_response(status)
+        if self.path == "/metrics":
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
         for k, v in headers.items():
             self.send_header("X-Sre-" + k.replace("_", "-"), v)
         self.send_header("Content-Length", str(len(body)))
@@ -60,6 +80,10 @@ class Checkout(BaseHTTPRequestHandler):
         key = url.path[1:]
         if key == "ready":
             return self.reply(200)
+        if live and key == "metrics":
+            return self.reply(200, metrics(self.server.totals, routes()["data"]))
+        if os.environ["MODE"] == "corrupt":
+            return self.reply(200, b'{"order":42,"total":0}') if key == "record" else self.reply(404)
         if os.environ["MODE"] == "backend":
             return self.reply(200, ORDER) if key == "record" else self.reply(404)
         if live and key == "dependencies":
@@ -96,13 +120,15 @@ class Checkout(BaseHTTPRequestHandler):
             mode = data.get(dep, "primary")
             if mode not in ("primary", "reserve", "adaptive"):
                 return self.reply(500)
-            if mode != "reserve" and available("disconnected" if replay and dep == key else dep):
+            fault = "corrupt" if LANE and dep == "pricing" else "disconnected"
+            if mode != "reserve" and available(fault if replay and dep == key else dep):
                 continue
             if mode == "primary" or not available("reserve"):
                 ok = False
                 break
             fallback = True
         if key == "order":
+            self.server.totals[200 if ok else 503] += 1
             self.server.history.append((time.time(), int(not ok)))
         self.reply(200 if ok else 503, ORDER if ok else b"", **headers,
                    Value=data.get(key, ""), Exposed=str(int(fallback)),
@@ -113,6 +139,7 @@ if __name__ == "__main__":
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
     with HTTPServer(("0.0.0.0", 8443), Checkout) as server:
+        server.totals = collections.Counter()
         server.history = collections.deque(maxlen=4096)
         server.socket = context.wrap_socket(server.socket, server_side=True)
         server.serve_forever()

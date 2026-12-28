@@ -26,25 +26,49 @@ def progressed(before, after):
                for name in ("HARNESS_WORKS", "HARNESS_RUNS") for key in ("seq", "ack"))
 
 
-def streams(js):
+def streams(monitors):
     result = {}
-    consumers = {"HARNESS_RUNS": "harness-workers", "HARNESS_WORKS": "harness-work-orchestrators"}
-    for account in js["account_details"]:
-        for s in account["stream_detail"]:
-            name = s["name"]
-            if name not in consumers:
-                continue
-            consumer, = [c for c in s["consumer_detail"] if c["name"] == consumers[name]]
-            result[name] = dict(seq=s["state"]["last_seq"], consumer=consumer["name"],
-                                delivered=consumer["delivered"]["stream_seq"],
-                                ack=consumer["ack_floor"]["stream_seq"],
-                                pending=consumer["num_ack_pending"])
-    require(result.keys() == consumers.keys(), "missing JetStream consumer")
+    for name, durable in (("HARNESS_RUNS", "harness-workers"), ("HARNESS_WORKS", "harness-work-orchestrators")):
+        streams = {}
+        consumers = {}
+        for peer, js in monitors.items():
+            for account in js.get("account_details", []):
+                for stream in account.get("stream_detail", []):
+                    if stream["name"] != name:
+                        continue
+                    streams[peer] = stream
+                    for info in stream.get("consumer_detail", []):
+                        if info["name"] == durable:
+                            consumers[peer] = info
+        if not synced(streams, monitors) or not synced(consumers, monitors):
+            return None
+        stream = next(s for node, s in streams.items() if node == s["cluster"]["leader"])
+        consumer = next(c for node, c in consumers.items() if node == c["cluster"]["leader"])
+        require(stream["config"]["num_replicas"] == 3 and consumer["config"]["ack_wait"] == 50_000_000_000,
+                "unexpected durable configuration")
+        result[name] = dict(seq=stream["state"]["last_seq"], consumer=durable,
+                            replicas=stream["cluster"], group=consumer["cluster"],
+                            deliveries=consumer["delivered"]["consumer_seq"],
+                            delivered=consumer["delivered"]["stream_seq"],
+                            ack=consumer["ack_floor"]["stream_seq"],
+                            pending=consumer["num_ack_pending"])
     return result
 
 
+def synced(states, monitors):
+    if len(monitors) != 3 or states.keys() != monitors.keys():
+        return False
+    leaders = {state.get("cluster", {}).get("leader") for state in states.values()}
+    if len(leaders) != 1 or not leaders <= monitors.keys():
+        return False
+    leader = leaders.pop()
+    followers = states[leader]["cluster"].get("replicas", [])
+    return ({f["name"] for f in followers} == monitors.keys() - {leader}
+            and all(f["current"] and not f.get("lag") for f in followers))
+
+
 def check_runs(rows, expected, pods):
-    require(len(rows) == len(expected) and {r["work"]: r["run"] for r in rows} == expected,
+    require({(r["work"], r["run"]) for r in rows} == set(expected.items()),
             "PostgreSQL work/run mismatch")
     observed = {row["worker"].rsplit("-", 1)[0] for row in rows}
     require(len(observed) >= 2 and observed == pods, "expected both worker pods")
@@ -53,12 +77,29 @@ def check_runs(rows, expected, pods):
 def executions(release):
     output = release.sql("""SELECT json_build_object(
         'work', r.work_owner->>'work_id', 'run', r.id, 'request', m.id,
-        'worker', s.worker_id, 'alias', m.model_alias, 'step', s.id)
+        'worker', s.worker_id, 'alias', m.model_alias, 'step', s.step_id, 'seq', st.seq)
         FROM agent_runs r JOIN step_attempts s ON s.tenant_id=r.tenant_id AND s.run_id=r.id
+        JOIN agent_steps st ON st.tenant_id=s.tenant_id AND st.id=s.step_id
         JOIN model_requests m ON m.tenant_id=r.tenant_id AND m.run_id=r.id AND m.step_attempt_id=s.id
         WHERE r.tenant_id='blind' AND r.status='COMPLETED' AND s.status='SUCCEEDED'
         AND m.status='SUCCEEDED' AND m.model_alias='sre-reasoning';""")
     return [json.loads(line) for line in output.splitlines()]
+
+
+def instrumented_runs(release, rows, expected):
+    result = release.sql("""SELECT json_build_object('run',s.run_id,'step',s.id,'tool',e.payload->>'tool',
+        'output', s.output_hash,'seq',s.seq) FROM agent_steps s JOIN run_events e
+        ON s.tenant_id=e.tenant_id AND s.run_id=e.run_id AND s.id=e.step_id AND e.event_type='step.succeeded'
+        WHERE s.tenant_id='blind' AND s.kind='tool' AND s.status='SUCCEEDED' ORDER BY s.run_id,s.seq""")
+    calls = [json.loads(line) for line in result.splitlines()]
+    for run in expected.values():
+        queries = [c for c in calls if c["run"] == run]
+        reasons = [r for r in rows if r["run"] == run]
+        require(len(queries) == 1 and queries[0]["tool"] == "prometheus.query" and queries[0]["output"]
+                and len(reasons) == len({r["step"] for r in reasons}) == 2
+                and sorted(r["seq"] for r in reasons) == [queries[0]["seq"]-1, queries[0]["seq"]+1],
+                "missing successful query between inferences")
+    return calls
 
 
 def check_replay(observation, action, outcome):
@@ -98,18 +139,25 @@ def action_evidence(client, work, target, uid, version, change):
     return dict(action={k: action[k] for k in fields}, outcome=outcome, run=run)
 
 
-def check_models(votes, reports):
+def check_models(votes, reports, interrupted=0):
     from bridge import PROPOSER, REVIEWER
-    require(len(votes) == len(reports) * 4 and len({v["request"] for v in votes if v["request"]}) == len(votes),
-            "missing or duplicate inference")
+    require(len(reports) * 6 <= len(votes) <= len(reports) * 6 + interrupted
+            and len({v["request"] for v in votes if v["request"]}) == len(votes), "missing or duplicate inference")
     for lane, report in reports.items():
-        for phase, choice in (("relief", report["key"]), ("repair", "adaptive")):
+        key = report["key"]
+        cause = "bad_response" if key == "pricing" else "unreachable"
+        for phase, before, after, probe in (("relief", "primary", "reserve", cause),
+                                            ("repair", "reserve", "adaptive", "healthy")):
+            tools = [v for v in votes if v["kind"] == "tool" and v["lane"] == lane and v["phase"] == phase]
+            require(tools and all(t["query"] == lane[:-1] + "_checkout" and t["model"] == PROPOSER for t in tools),
+                    "missing scoped model query")
             proposal, = [v for v in votes if v["kind"] == phase and v["lane"] == lane]
             action = report[phase]["action"]
             review, = [v for v in votes if v["kind"] == "review" and v["action"] == action["id"]]
-            require(proposal["model"] == PROPOSER and proposal["choice"] == choice and proposal["eligible"]
+            require(proposal["model"] == PROPOSER and proposal["proposed"] ==
+                    dict(key=key, before=before, after=after, cause=probe)
                     and review["model"] == REVIEWER and review["choice"] == "approve"
-                    and review["target"] == lane + "observer-" + report["key"], "missing model decision")
+                    and review["target"] == lane + "observer-" + key, "missing model decision")
 
 
 def check_overlap(reports):

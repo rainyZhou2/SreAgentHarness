@@ -6,6 +6,7 @@ import secrets
 
 from bridge import LANES, PROPOSER, REVIEWER
 from cluster import HERE, KEYS
+import telemetry
 
 
 ORIGIN = "https://bridge.blind:8443"
@@ -40,7 +41,7 @@ def incident(lane):
     return dict(kind="incident", title="Checkout order errors", template="relief",
                 goal=dict(intent="Restore checkout", subject_refs=[subject(lane), target(lane)],
                           labels={"environment": "staging"},
-                          constraints=dict(production_writes="approval_required"),
+                          constraints=dict(production_writes="approval_required", allowed_tools=["prometheus.query"]),
                           success=dict(stable_for="20s", all_of=[objective])))
 
 
@@ -70,10 +71,12 @@ def runtime_config(token):
                   aliases={"sre-reasoning": ["investigator"], "sre-fast": ["investigator"], "review": ["critic"]})
     sre = dict(tenant="blind", kubernetes=dict(in_cluster=True, namespaces=["blind"], dry_run=False,
                                              config_transitions=transitions, collect_every="5s"),
-               prometheus=dict(url=ORIGIN, ca_file="/auth/ca.crt", scrape_interval_seconds=1,
-                               queries={"checkout_errors": "${service}"}, collect_every="-1s"))
+               prometheus=dict(url=telemetry.ORIGIN, ca_file="/auth/ca.crt", scrape_interval_seconds=1,
+                               queries={"checkout_errors": telemetry.error_query("${service}")}, collect_every="-1s"))
     return dict(settings=dict(default_tenant="blind"),
-                plugins=dict(model_provider=[dict(name="openai", config=models)],
+                plugins=dict(broker=dict(name="nats", config=dict(url="nats://nats:4222", replicas=3,
+                                                                     ack_wait="50s", max_batch=1)),
+                             model_provider=[dict(name="openai", config=models)],
                              work_extension=[dict(name="sre", config=sre)],
                              policy=dict(name="default", config=dict(environment="staging"))),
                 work=dict(templates=[template("relief", "incident"), template("repair", "request")]),
@@ -113,25 +116,23 @@ class Release:
         self.k("create", "clusterrolebinding", "node-observer", "--clusterrole=node-observer", "--serviceaccount=runtime:control")
         password, runtime = secrets.token_hex(20), secrets.token_hex(20)
         self.create("Secret", "db", stringData={"POSTGRES_PASSWORD": password})
-        for name, image, port in [("postgres", IMAGES[0], 5432), ("nats", IMAGES[1], 4222)]:
-            container = dict(name=name, image=image, imagePullPolicy="Never", ports=[dict(containerPort=port)])
-            if name == "postgres":
-                container["envFrom"] = [dict(secretRef=dict(name="db"))]
-                container["readinessProbe"] = {"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]}, "periodSeconds": 2}
-            else:
-                container["args"] = ["-js", "-m", "8222"]
-                container["readinessProbe"] = {"httpGet": {"path": "/healthz", "port": 8222}, "periodSeconds": 2}
-            self.create("Pod", name, spec=dict(automountServiceAccountToken=False, containers=[container]))
-            self.k("label", "pod", name, "app=" + name)
-            self.k("expose", "pod", name, "--port=" + str(port))
-        self.k("wait", "--for=condition=Ready", "--timeout=35s", "pod/postgres", "pod/nats")
+        pg = dict(name="postgres", image=IMAGES[0], imagePullPolicy="Never",
+                  envFrom=[dict(secretRef=dict(name="db"))],
+                  readinessProbe={"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]},
+                                  "periodSeconds": 2})
+        self.create("Pod", "postgres", spec=dict(automountServiceAccountToken=False, containers=[pg]))
+        self.k("label", "pod", "postgres", "app=postgres")
+        self.k("expose", "pod", "postgres", "--port=5432")
+        self.nats()
+        self.k("wait", "--for=condition=Ready", "--timeout=35s", "pods", "--all")
         self.sql(f"""CREATE ROLE runtime LOGIN PASSWORD '{runtime}';
             ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO runtime;
             ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO runtime;""")
         self.create("Secret", "harness-migration", stringData={
             "database-url": f"postgres://postgres:{password}@postgres/postgres?sslmode=disable"})
         self.create("Secret", "environment", stringData={"SSL_CERT_FILE": "/auth/ca.crt",
-                    "HARNESS_WORKER_MAX_INFLIGHT": "1"})
+                    "HARNESS_WORKER_MAX_INFLIGHT": "1", "HARNESS_LEASE_TTL": "12s",
+                    "HARNESS_STEP_TIMEOUT": "40s"})
         key = (self.c.root / "token").read_text()
         tokens = [dict(sha256=hashlib.sha256(self.token.encode()).hexdigest(), tenant="blind",
                        subject="oncall", roles=["operator", "viewer"])]
@@ -139,8 +140,28 @@ class Release:
             "database-url": f"postgres://runtime:{runtime}@postgres/postgres?sslmode=disable",
             "nats-url": "nats://nats:4222", "tools.json": "{}", "tokens.json": json.dumps(tokens),
             "harness.json": json.dumps(runtime_config(key)), "token": key, "ca.crt": (self.c.root / "tls.crt").read_text()})
-        self.create("PersistentVolumeClaim", "harness-artifacts",
-                    spec=dict(accessModes=["ReadWriteOnce"], resources={"requests": {"storage": "1Gi"}}))
+        self.create("PersistentVolume", "shared", spec=dict(storageClassName="", accessModes=["ReadWriteMany"],
+                    capacity={"storage":"1Gi"}, hostPath=dict(path="/srv/blind-artifacts", type="Directory")))
+        self.create("PersistentVolumeClaim", "harness-artifacts", spec=dict(storageClassName="", volumeName="shared",
+                    accessModes=["ReadWriteMany"], resources={"requests": {"storage": "1Gi"}}))
+
+    def nats(self):
+        nodes = [node["metadata"]["name"] for node in json.loads(self.k("get", "nodes", "-o", "json"))["items"]]
+        if len(nodes) != 3:
+            raise RuntimeError("three distinct nodes required")
+        peers = ["jet-" + str(i) for i in range(len(nodes))]
+        self.create("Service", "nats", spec=dict(selector={"app":"nats"}, ports=[dict(port=4222)]))
+        for name in peers:
+            self.create("Service", name, spec=dict(publishNotReadyAddresses=True, selector={"peer":name},
+                                                   ports=[dict(port=6222)]))
+        for name, node in zip(peers, nodes):
+            routes = ",".join("nats://" + host + ":6222" for host in peers if name != host)
+            container = dict(name="nats", image=IMAGES[1], imagePullPolicy="Never",
+                             args=["-js","-m","8222","--name",name,"--cluster_name","blind",
+                                   "--cluster","nats://0.0.0.0:6222","--routes",routes],
+                             readinessProbe={"httpGet":{"path":"/healthz","port":8222},"periodSeconds":2})
+            self.create("Pod", name, spec=dict(nodeName=node, automountServiceAccountToken=False, containers=[container]))
+            self.k("label", "pod", name, "app=nats", "peer=" + name)
 
     def sql(self, statement):
         return self.k("exec", "-i", "postgres", "--", "psql", "-XqAt", "-U", "postgres", "-v", "ON_ERROR_STOP=1",
@@ -148,8 +169,8 @@ class Release:
 
     def install(self):
         repo, tag = self.c.image.rsplit(":", 1)
-        values = dict(image=dict(repository=repo, tag=tag, pullPolicy="Never"), jetstreamReplicas=1,
-                      replicas=dict(api=1, scheduler=1, worker=2), runtimeConfigKey="harness.json",
+        values = dict(image=dict(repository=repo, tag=tag, pullPolicy="Never"), jetstreamReplicas=3, strictSpread=True,
+                      replicas=dict(api=2, scheduler=2, worker=2), runtimeConfigKey="harness.json",
                       runtimeFileKeys=["token", "ca.crt"], runtimeEnvSecret="environment",
                       actions=dict(enabled=True, dryRun=False, allowlist=["config.transition"],
                                    scope=[target(lane) for lane in LANES]),
@@ -158,4 +179,3 @@ class Release:
                    "-f", "-", "--timeout", "120s", data=json.dumps(values), timeout=160)
         for role in ("api", "scheduler", "worker"):
             self.k("rollout", "status", "deployment/live-" + role, "--timeout=36s")
-        return self.c.forward("live-api", NS, 8080, "service", "http")
