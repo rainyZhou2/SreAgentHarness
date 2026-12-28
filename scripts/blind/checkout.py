@@ -1,0 +1,117 @@
+"""Read-only workload for the disposable kind cluster."""
+
+import collections
+import http.client
+import json
+import os
+import ssl
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+KEYS = ("inventory", "pricing")
+ORDER = b'{"order":42,"total":19}'
+SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+trust = ssl.create_default_context(cafile="/tls/tls.crt")
+live = os.environ["MODE"] == "live"
+if live:
+    api_trust = ssl.create_default_context(cafile=SA / "ca.crt")
+
+
+def routes():
+    conn = http.client.HTTPSConnection("kubernetes.default.svc", context=api_trust, timeout=2)
+    try:
+        token = (SA / "token").read_text()
+        conn.request("GET", "/api/v1/namespaces/blind/configmaps/routes",
+                     headers={"Authorization": "Bearer " + token})
+        res = conn.getresponse()
+        if res.status != 200:
+            raise ValueError("route unavailable")
+        return json.loads(res.read(16384))
+    finally:
+        conn.close()
+
+
+def available(name):
+    conn = http.client.HTTPSConnection(name, 8443, context=trust, timeout=0.2)
+    try:
+        conn.request("GET", "/record")
+        res = conn.getresponse()
+        return res.status == 200 and res.read(128) == ORDER
+    except OSError:
+        return False
+    finally:
+        conn.close()
+
+
+class Checkout(BaseHTTPRequestHandler):
+    def reply(self, status, body=b"", **headers):
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header("X-Sre-" + k.replace("_", "-"), v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        key = url.path[1:]
+        if key == "ready":
+            return self.reply(200)
+        if os.environ["MODE"] == "backend":
+            return self.reply(200, ORDER) if key == "record" else self.reply(404)
+        if live and key == "dependencies":
+            return self.reply(200, json.dumps({k: available(k) for k in (*KEYS, "reserve")}).encode())
+        if live and key == "samples":
+            return self.reply(200, json.dumps(list(self.server.history)).encode())
+        if live and key == "api/v1/query":
+            q = parse_qs(url.query)
+            ts = q.get("time", [""])[0]
+            if not ts.isdigit() or len(ts) > 11 or q.get("query") != ["checkout_errors"]:
+                return self.reply(400)
+            points = [err for at, err in self.server.history if int(ts)-2 < at <= int(ts)]
+            if len(points) < 3:
+                return self.reply(503)
+            value = [int(ts), str(sum(points) / len(points))]
+            return self.reply(200, json.dumps({"status": "success", "data": {
+                "resultType": "vector", "result": [{"value": value}]}}).encode())
+        if key not in KEYS and not (live and key == "order"):
+            return self.reply(404)
+        replay = self.headers.get("X-Sre-Replay") == "1"
+        if live:
+            try:
+                cfg = routes()
+            except (OSError, ValueError, http.client.HTTPException):
+                return self.reply(503)
+            data = cfg["data"]
+            headers = dict(Target_Uid=cfg["metadata"]["uid"], Version=cfg["metadata"]["resourceVersion"])
+        else:
+            data = {key: os.environ["MODE"]}
+            headers = dict(Unit=os.environ["POD_UID"], Digest=os.environ["DIGEST"])
+        fallback = False
+        ok = True
+        for dep in KEYS:
+            mode = data.get(dep, "primary")
+            if mode not in ("primary", "reserve", "adaptive"):
+                return self.reply(500)
+            if mode != "reserve" and available("disconnected" if replay and dep == key else dep):
+                continue
+            if mode == "primary" or not available("reserve"):
+                ok = False
+                break
+            fallback = True
+        if key == "order":
+            self.server.history.append((time.time(), int(not ok)))
+        self.reply(200 if ok else 503, ORDER if ok else b"", **headers,
+                   Value=data.get(key, ""), Exposed=str(int(fallback)),
+                   Route="fallback" if fallback else "primary")
+
+
+if __name__ == "__main__":
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
+    with HTTPServer(("0.0.0.0", 8443), Checkout) as server:
+        server.history = collections.deque(maxlen=4096)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.serve_forever()
