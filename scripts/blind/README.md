@@ -1,5 +1,28 @@
 # 本地 Kubernetes 故障盲测
 
+## Helm 主服务并发验收
+
+在仓库根目录运行。需要本地 Docker Desktop 和 Model Runner、Helm、kind、kubectl、OpenSSL、Python 3.9+、Go 和 BuildKit。预先在本机缓存 Go 模块、构建用的 Go 镜像、`kindest/node:v1.35.0`、`python:3.12-slim`、`postgres:17-alpine`、`nats:2.11-alpine`，以及 `ai/qwen2.5:1.5B-F16` 和 `ai/qwen2.5:0.5B-F16`。集群内需能访问本机 `model-runner.docker.internal:80/engines/v1`。仅适用于受信任的单机实验环境，PostgreSQL、JetStream 和模型运行器使用隔离网络内的明文协议。
+
+```sh
+python3 -B -m unittest discover -s scripts/blind
+scripts/release/package-harness.sh local.test/sre-blind:lab
+python3 -B scripts/blind/distributed.py local.test/sre-blind:lab .tmp/helm-blind-01 --rounds 2
+```
+
+默认两轮，可指定 1 到 10 轮。每轮新建独立的单节点 kind 集群、临时 kubeconfig、凭据、存储卷与两条订单链路。指定全新的输出目录。只使用脚本创建的上下文，退出时回收本轮集群和临时文件。进程被强制终止时按下文检查遗留资源。测试不会连接已有 Kubernetes 集群，也不会推送镜像。
+
+1. 在 `runtime` 中安装仓库里的主服务 Chart，执行迁移，启动一个 API、一个 Scheduler、两个单并发 Worker。分别启动 PostgreSQL 和开启 JetStream 的 NATS。主服务身份只能修改 `blind` 下两份受测路由 ConfigMap，还具有采集拓扑所需的只读权限。注入器只改依赖 Service 的 selector。
+2. 每轮随机分配 inventory 和 pricing 两种故障，分别公布带盐承诺。两条链路在基线和故障检查处同步，确认各自 20 个真实订单失败后并发 `POST /api/works`，复用幂等键验证不重复创建。调用身份只有 operator 和 viewer。整改由服务端创建，驱动不提交审批、证据或验收结论。
+3. Worker 通过模型网关发起请求。实验适配器将受限任务和实时探测编码为选择题，调用本机 Qwen 1.5B，转换为 `submit_conclusion`。选错、弃权、状态异常都不能产生可执行提案。Qwen 0.5B 独立评估实测成功数和总数。服务端继续校验范围、版本、候选实验及审批绑定。适配器没有抽签结果、集群写权限或审批身份。指标查询从真实订单历史计算两秒滑窗错误率，无样本时留空。
+4. 保持主依赖离线，核对备用订单和两组反向顺序实验，要求四个独立 Pod。恢复依赖后验证自动回切整改。每 5 秒复查，稳定期 20 秒，自动验收超时 105 秒。若生命周期已关闭，同代自动验收会被拦截。人工重试须显式发起新验证并采集新证据。最后两侧再次同时断开同一依赖并恢复，验证订单正文、备用、回切和配置版本不变。
+
+每轮输出 `round-N.json`。检查 `passed`、`image_id`、`workers`、`executions`、`model_calls`、`before` 和 `after`。每条链路的 `lanes` 数据包含抽签承诺 `sha256((nonce + key).encode()).hexdigest()`、订单样本、配置版本、动作、评审、复现和验收记录。驱动比对 Work API 和 PostgreSQL 中的 Run、Step、模型请求、Worker Pod，并要求两个 JetStream 持久消费者的序号和确认位置均推进。消息指标是集群内的汇总计数，不能证明每条消息只消费一次。管理 API 与 JetStream 的只读查询遇到连接中断、超时或 HTTP 502、503、504 时最多尝试三次，带退避与抖动，并在标准输出记录。工单 POST 不自动重试，订单错误不重试。异常时非零退出，未通过的轮次可能仅有部分记录。
+
+这些结果只覆盖预设故障、受限模型选项、单节点和小流量。没有部署完整 Prometheus，没有验证任意根因发现、生产容量、多节点高可用或跨节点故障切换。
+
+## 单链路组件测试
+
 在新建的单节点 kind 集群测试只读订单服务。每次只抽一个依赖，写入只能涉及本轮命名空间内的路由配置。要求本机有 Docker Desktop、Docker Model Runner、Go、BuildKit、kind、kubectl、OpenSSL 和 Python 3.9+，已缓存 Go 依赖、Go 基础镜像、`kindest/node:v1.35.0`、`python:3.12-slim` 与 Qwen 模型。模型套接字默认使用 macOS Docker Desktop 的路径。
 
 ```sh

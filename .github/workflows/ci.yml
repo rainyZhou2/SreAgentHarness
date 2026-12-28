@@ -48,6 +48,7 @@ jobs:
       - name: Check blind trial contracts without cluster credentials
         run: |
           python3 -m py_compile scripts/blind/*.py
+          python3 -B -m unittest discover -s scripts/blind
           go test -race -tags kube_blind -run '^TestBlind' ./plugins/sre
       - name: migrations are append-only
         run: go test ./migrations -run AppendOnly -count=1
