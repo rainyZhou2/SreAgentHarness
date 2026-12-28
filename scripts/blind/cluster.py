@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import re
 import time
 import subprocess
 from contextlib import ExitStack, contextmanager
@@ -22,7 +23,11 @@ def sha(data):
 
 
 class Cluster:
-    def __init__(self, root, image):
+    def __init__(self, root, image, lanes=("",)):
+        if (not lanes or len(set(lanes)) != len(lanes) or len(lanes) > 4
+                or lanes != ("",) and not all(re.fullmatch("[a-z]{1,12}-", lane) for lane in lanes)):
+            raise ValueError("invalid checkout lanes")
+        self.lanes = lanes
         self.root = root
         self.image = image
         self.name = "sre-blind-" + secrets.token_hex(6)
@@ -43,7 +48,7 @@ class Cluster:
         self.kube("create", "-f", "-", data=json.dumps(resource))
 
     @contextmanager
-    def isolated(self):
+    def isolated(self, images=()):
         with self.stack:
             endpoint = self.run("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
             if not endpoint.startswith("unix:///") or self.name in self.run("kind", "get", "clusters").split():
@@ -51,7 +56,7 @@ class Cluster:
             node = "kindest/node:v1.35.0"
             platform = self.run("docker", "image", "inspect", node, "--format", "{{.Os}}/{{.Architecture}}")
             self.run("docker", "image", "save", "--platform", platform, "-o", "images.tar",
-                     PYTHON, self.image, timeout=120)
+                     PYTHON, self.image, *images, timeout=120)
             self.stack.callback(self.run, "kind", "delete", "cluster", "--name", self.name, timeout=150)
             self.run("kind", "create", "cluster", "--name", self.name, "--image", node,
                      "--kubeconfig", self.env["KUBECONFIG"], "--wait", "150s", timeout=230)
@@ -63,33 +68,42 @@ class Cluster:
             self.run("kind", "load", "image-archive", "--name", self.name, "images.tar", timeout=120)
             self.kube("create", "namespace", "blind")
             self.kube("label", "namespace", "blind", "pod-security.kubernetes.io/enforce=restricted")
-            for role, verbs in (("reader", "get"), ("writer", "get,patch")):
-                self.kube("create", "serviceaccount", role)
-                self.kube("create", "role", role, "--resource=configmaps", "--resource-name=routes", "--verb=" + verbs)
-                self.kube("create", "rolebinding", role, "--role=" + role, "--serviceaccount=blind:" + role)
-            (self.root / "writer").write_text(self.kube("create", "token", "writer", "--duration=15m"))
+            for lane in self.lanes:
+                reader = lane + "reader"
+                self.kube("create", "serviceaccount", reader)
+                self.kube("create", "role", reader, "--resource=configmaps", "--resource-name=" + lane + "routes", "--verb=get")
+                self.kube("create", "rolebinding", reader, "--role=" + reader, "--serviceaccount=blind:" + reader)
+            if self.lanes == ("",):
+                self.kube("create", "serviceaccount", "writer")
+                self.bind_writer("blind:writer")
+                (self.root / "writer").write_text(self.kube("create", "token", "writer", "--duration=15m"))
             yield api["server"]
+
+    def bind_writer(self, account):
+        self.kube("create", "role", "writer", "--resource=configmaps", "--verb=get,patch",
+                  *("--resource-name=" + lane + "routes" for lane in self.lanes))
+        self.kube("create", "rolebinding", "writer", "--role=writer", "--serviceaccount=" + account)
 
     def service(self, name, target):
         self.apply("Service", name, spec=dict(selector=dict(app=target), ports=[dict(port=PORT)]))
 
-    def connect(self, key, up):
-        if key not in KEYS:
+    def connect(self, key, up, lane=""):
+        if key not in KEYS or lane not in self.lanes:
             raise ValueError("unknown dependency")
-        patch = {"spec": {"selector": {"app": "backend-" + key if up else "none"}}}
-        self.kube("patch", "service", key, "--type=merge", "-p", json.dumps(patch))
+        patch = {"spec": {"selector": {"app": lane + "backend-" + key if up else "none"}}}
+        self.kube("patch", "service", lane + key, "--type=merge", "-p", json.dumps(patch))
 
-    def pod(self, name, mode, mounts, env):
+    def pod(self, name, mode, mounts, env, lane=""):
         observer = mode == "observer"
         security = dict(allowPrivilegeEscalation=False, readOnlyRootFilesystem=True, capabilities={"drop": ["ALL"]})
         container = dict(name="app", securityContext=security, image=self.image if observer else PYTHON,
                          imagePullPolicy="Never", command=["/harness-observer"] if observer else
-                         ["python", "-B", "/src/checkout.py"], env=env,
+                         ["python", "-B", "/src/bridge.py" if mode == "bridge" else "/src/checkout.py"], env=env,
                          readinessProbe=dict(httpGet=dict(scheme="HTTPS", path="/readyz" if observer else "/ready",
                                                           port=PORT), periodSeconds=2, timeoutSeconds=2),
                          volumeMounts=[dict(name=k, mountPath="/" + k, readOnly=k != "data") for k in mounts])
         spec = dict(automountServiceAccountToken=mode == "live",
-                    serviceAccountName="reader" if mode == "live" else "default",
+                    serviceAccountName=lane + "reader" if mode == "live" else "default",
                     securityContext=dict(runAsUser=65532, runAsGroup=65532, runAsNonRoot=True,
                                          fsGroup=65532, seccompProfile={"type": "RuntimeDefault"}),
                     containers=[container], volumes=[dict(name=k, **v) for k, v in mounts.items()])
@@ -97,11 +111,10 @@ class Cluster:
                   metadata=dict(name=name, labels=dict(app=name)), spec=spec)))
 
     def deploy(self):
-        self.apply("ConfigMap", "routes", data={k: "primary" for k in KEYS})
-        uid = self.kube("get", "cm", "routes", "-o", "jsonpath={.metadata.uid}")
         names = [mode + str(i) for mode in MODES for i in range(2)]
         hosts = ["live", "history", "reserve", "disconnected", *KEYS, *names]
-        sans = "IP:127.0.0.1," + ",".join("DNS:" + name for name in hosts)
+        services = [lane + name for lane in self.lanes for name in [*hosts, *("observer-" + k for k in KEYS)]]
+        sans = "IP:127.0.0.1,DNS:bridge.blind," + ",".join("DNS:" + name for name in services)
         (self.root / "openssl.cnf").write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=" + sans + "\n")
         self.run("openssl", "req", "-config", "openssl.cnf", "-x509", "-newkey", "ec",
@@ -112,41 +125,55 @@ class Cluster:
         self.kube("create", "configmap", "src", "--from-file=" + str(HERE / "checkout.py"))
         (self.root / "token").write_text(secrets.token_hex(32))
         self.kube("create", "secret", "generic", "auth", "--from-file=token")
-        for host in hosts:
-            target = "backend-" + host if host in (*KEYS, "reserve") else "live" if host == "history" else host
-            self.service(host, target)
-        tls = {"secret": {"secretName": "tls"}}
-        backends = ["backend-" + k for k in (*KEYS, "reserve")]
-        for name in [*backends, "live", *names]:
-            mode = "backend" if name in backends else name.rstrip("01")
-            self.pod(name, mode, dict(tls=tls, src={"configMap": {"name": "src"}}), [
-                dict(name="MODE", value=mode), dict(name="DIGEST", value=sha(mode.encode())),
-                dict(name="POD_UID", valueFrom={"fieldRef": {"fieldPath": "metadata.uid"}})])
-        for key in KEYS:
-            name = "observer-" + key
-            config = dict(tenant="blind", actor="verifier", environment="staging", subject="service://blind/checkout",
-                          target="configmap://blind/routes", target_uid=uid, field="data." + key, objective="errors",
-                          review_stage="apply", metrics="https://history:8443", query="checkout_errors",
-                          canary="https://live:8443", path="/" + key, samples=20,
-                          expected=sha(b'{"order":42,"total":19}'),
-                          variants=[dict(value=m, digest=sha(m.encode()),
-                                         urls=[f"https://{m}{i}:8443" for i in range(2)]) for m in MODES])
-            self.apply("ConfigMap", name, data={"config.json": json.dumps(config)})
-            self.pod(name, "observer", dict(tls=tls, auth={"secret": {"secretName": "auth"}},
-                     trust={"configMap": {"name": "trust"}}, config={"configMap": {"name": name}},
-                     data={"emptyDir": {"sizeLimit": "32Mi"}}), [])
+        for lane in self.lanes:
+            self.deploy_lane(lane, hosts, names)
+        self.wait_ready()
+        endpoints = {lane + "live": self.forward(lane + "live") for lane in self.lanes}
+        if self.lanes == ("",):
+            for k in KEYS:
+                endpoints["observer-" + k] = self.forward("observer-" + k)
+        return endpoints
+
+    def wait_ready(self):
         try:
             self.kube("wait", "--for=condition=Ready", "--timeout=28s", "pods", "--all")
         except subprocess.CalledProcessError:
             print(self.kube("get", "pods"))
             raise
-        return {n: self.forward(n) for n in ["live", *("observer-" + k for k in KEYS)]}
 
-    def forward(self, name):
-        log = self.root / (name + ".log")
+    def deploy_lane(self, lane, hosts, names):
+        self.apply("ConfigMap", lane + "routes", data={k: "primary" for k in KEYS})
+        uid = self.kube("get", "cm", lane + "routes", "-o", "jsonpath={.metadata.uid}")
+        for host in hosts:
+            target = "backend-" + host if host in (*KEYS, "reserve") else "live" if host == "history" else host
+            self.service(lane + host, lane + target)
+        tls = {"secret": {"secretName": "tls"}}
+        backends = ["backend-" + k for k in (*KEYS, "reserve")]
+        for name in [*backends, "live", *names]:
+            mode = "backend" if name in backends else name.rstrip("01")
+            self.pod(lane + name, mode, dict(tls=tls, src={"configMap": {"name": "src"}}), [
+                dict(name="LANE", value=lane), dict(name="MODE", value=mode), dict(name="DIGEST", value=sha(mode.encode())),
+                dict(name="POD_UID", valueFrom={"fieldRef": {"fieldPath": "metadata.uid"}})], lane)
+        for key in KEYS:
+            name = lane + "observer-" + key
+            self.service(name, name)
+            config = dict(tenant="blind", actor="verifier", environment="staging", subject=f"service://blind/{lane}checkout",
+                          target=f"configmap://blind/{lane}routes", target_uid=uid, field="data." + key, objective="errors",
+                          review_stage="apply", metrics=f"https://{lane}history:8443", query="checkout_errors",
+                          canary=f"https://{lane}live:8443", path="/" + key, samples=20,
+                          expected=sha(b'{"order":42,"total":19}'),
+                          variants=[dict(value=m, digest=sha(m.encode()),
+                                         urls=[f"https://{lane}{m}{i}:8443" for i in range(2)]) for m in MODES])
+            self.apply("ConfigMap", name, data={"config.json": json.dumps(config)})
+            self.pod(name, "observer", dict(tls=tls, auth={"secret": {"secretName": "auth"}},
+                     trust={"configMap": {"name": "trust"}}, config={"configMap": {"name": name}},
+                     data={"emptyDir": {"sizeLimit": "32Mi"}}), [])
+
+    def forward(self, name, namespace="blind", port=8443, resource="pod", scheme="https"):
+        log = self.root / (name + "-" + secrets.token_hex(4) + ".log")
         output = self.stack.enter_context(log.open("w"))
-        proc = subprocess.Popen(["kubectl", "--context", "kind-" + self.name, "-n", "blind",
-                                 "port-forward", "--address=127.0.0.1", "pod/" + name, ":8443"],
+        proc = subprocess.Popen(["kubectl", "--context", "kind-" + self.name, "-n", namespace,
+                                 "port-forward", "--address=127.0.0.1", resource + "/" + name, ":" + str(port)],
                                 env=self.env, stdout=output, text=True)
 
         def stop():
@@ -167,4 +194,4 @@ class Cluster:
         if not line.startswith("Forwarding from 127.0.0.1:"):
             raise RuntimeError(name)
         port = int(line.split()[2].split(":")[1])
-        return "https://127.0.0.1:" + str(port)
+        return scheme + "://127.0.0.1:" + str(port)

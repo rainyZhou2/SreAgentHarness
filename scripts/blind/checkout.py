@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+LANE = os.environ["LANE"]
 KEYS = ("inventory", "pricing")
 ORDER = b'{"order":42,"total":19}'
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
@@ -23,7 +24,7 @@ def routes():
     conn = http.client.HTTPSConnection("kubernetes.default.svc", context=api_trust, timeout=2)
     try:
         token = (SA / "token").read_text()
-        conn.request("GET", "/api/v1/namespaces/blind/configmaps/routes",
+        conn.request("GET", f"/api/v1/namespaces/blind/configmaps/{LANE}routes",
                      headers={"Authorization": "Bearer " + token})
         res = conn.getresponse()
         if res.status != 200:
@@ -34,7 +35,7 @@ def routes():
 
 
 def available(name):
-    conn = http.client.HTTPSConnection(name, 8443, context=trust, timeout=0.2)
+    conn = http.client.HTTPSConnection(LANE + name, 8443, context=trust, timeout=0.2)
     try:
         conn.request("GET", "/record")
         res = conn.getresponse()
