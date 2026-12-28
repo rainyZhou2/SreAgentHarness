@@ -64,6 +64,22 @@ func (v ReviewTrial) validFor(a action.Record, at time.Time, requireFailback boo
 		p.During.Protected() && p.During.Requests == prior.Candidate.Samples && p.During.Start.Equal(prior.Start) && p.During.End.Equal(prior.End) &&
 		p.After.PrimaryHealthy() && p.After.Requests == current.Candidate.Samples && p.After.Start.Equal(current.Start) && p.After.End.Equal(current.End)
 }
+
+// SupportsTrial verifies evidence for a scoped intervention. It confers no vote or dispatch authority.
+func (g ReviewGrant) SupportsTrial(w work.Work, a action.Record, obs ReviewEvidence, now time.Time) bool {
+	if !g.permits(w, a, obs, now) || obs.Trial == nil {
+		return false
+	}
+	switch w.Kind {
+	case work.KindIncident:
+		return !w.Template.RequireFailback && obs.Trial.validMitigation(a, obs.ObservedAt)
+	case work.KindRequest:
+		return w.Template.RequireFailback && obs.Trial.validFor(a, obs.ObservedAt, true)
+	default:
+		return false
+	}
+}
+
 func (r ModelReviewer) permits(w work.Work, a action.Record, obs ReviewEvidence) bool {
 	if !r.authorized(w, a) || !obs.valid(time.Now()) {
 		return false

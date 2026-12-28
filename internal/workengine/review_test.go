@@ -2,11 +2,13 @@ package workengine
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/evidence"
 	"go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/work"
@@ -30,6 +32,28 @@ func TestDelegatedReviewScope(t *testing.T) {
 	}
 	reviewer := ModelReviewer{Gateway: new(gateway.Gateway), Alias: "review", Actor: "reviewer", Grants: []ReviewGrant{grant}, RequireCorrectionTrial: true}
 	w.Kind = work.KindIncident
+	a.CreatedAt = now.Add(-time.Minute)
+	if grant.SupportsTrial(w, a, obs, now) {
+		t.Fatal("missing trial")
+	}
+	arm := evidence.TrialArm{Value: "b", Unit: "one", Samples: 20, Input: "sha256:" + strings.Repeat("a", 64), Digest: "sha256:" + strings.Repeat("b", 64)}
+	control := arm
+	control.Value, control.Unit, control.Failures, control.Digest = "a", "two", 10, "sha256:"+strings.Repeat("c", 64)
+	proof := obs
+	proof.Trial = &ReviewTrial{ActionID: a.ID, IntentHash: a.IntentHash, TargetUID: a.TargetUID, TargetVersion: a.TargetVersion, Diff: d, Exposures: 10,
+		Trial: evidence.MatchedTrial{Start: now.Add(-10 * time.Second), End: now.Add(-time.Second), Candidate: arm, Control: control}}
+	if !grant.SupportsTrial(w, a, proof, now) || grant.SupportsTrial(w, a, proof, now.Add(time.Minute)) {
+		t.Fatal("expected only fresh, scoped trial")
+	}
+	wrong := grant
+	wrong.Diff.After = "other"
+	if wrong.SupportsTrial(w, a, proof, now) {
+		t.Fatal("trial reused for different transition")
+	}
+	proof.Trial.TargetVersion = "stale"
+	if grant.SupportsTrial(w, a, proof, now) {
+		t.Fatal("trial reused for different target version")
+	}
 	if !reviewer.permits(w, a, obs) {
 		t.Fatal("incident relief rejected")
 	}
