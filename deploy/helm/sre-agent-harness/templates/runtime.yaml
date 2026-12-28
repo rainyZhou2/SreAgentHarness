@@ -56,7 +56,12 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
+          {{- if $.Values.strictSpread }}
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          {{- else }}
           whenUnsatisfiable: ScheduleAnyway
+          {{- end }}
           labelSelector:
             matchLabels:
               {{- toYaml $selector | nindent 14 }}

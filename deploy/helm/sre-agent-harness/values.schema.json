@@ -157,6 +157,7 @@
     },
     "serviceAccountName": {"$ref": "#/definitions/optionalName"},
     "serviceAccountToken": {"type": "boolean"},
+    "strictSpread": {"type": "boolean"},
     "metrics": {
       "type": "object",
       "additionalProperties": false,

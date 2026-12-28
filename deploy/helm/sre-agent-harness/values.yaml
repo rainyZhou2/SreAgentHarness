@@ -9,6 +9,7 @@ replicas:
   worker: 3
   scheduler: 2
 jetstreamReplicas: null
+strictSpread: false
 runtimeSecret: harness-runtime
 # Optional runtimeSecret keys mounted read-only as /auth/<key>.
 runtimeConfigKey: ""

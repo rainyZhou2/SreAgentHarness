@@ -24,6 +24,8 @@ def expect(data, counts):
             sys.exit(f"expected {count} occurrences of {item!r}, got {data.count(item)}")
 
 defaults = render({})
+expect(render({"strictSpread": True}), {"whenUnsatisfiable: DoNotSchedule": 3, "nodeTaintsPolicy: Honor": 3})
+expect(defaults, {"whenUnsatisfiable: ScheduleAnyway": 3})
 expect(defaults, {
     "kind: Deployment": 3, "kind: PodDisruptionBudget": 3, "kind: Job": 1, "kind: Service": 1,
     "automountServiceAccountToken: false": 4, "readOnlyRootFilesystem: true": 4,
