@@ -38,3 +38,17 @@ helm uninstall trial -n observer-lab --wait
 参阅仓库 `docs/controlled-experiments.zh-CN.md` 的指标、路由、身份响应头和人工恢复流程。观察器和六个隔离单元使用不同的启动命令。观察器镜像来自仓库根 Dockerfile，每个实验单元由运维方提供对应业务镜像。`config.expected` 是业务响应体摘要，业务镜像的 `digest` 用于标识生效配置。`config.metrics` 和 `config.canary` 是独立的 HTTPS 源地址。所有地址必须不同。认证令牌至少 24 字节。
 
 将主程序的 `lifecycle[].endpoint.url` 设为 `https://exp-trial-observer.observer-lab.svc:8443`，`ca_file` 和 `token_file` 使用客户端只读挂载的证书与令牌路径。`lifecycle[].grants[]` 的目标、指标、环境和三个变更值需与本发布一致。按主程序原有授权要求配置独立审批人，优先在隔离环境验证历史样本、请求级故障和回切，缺任一条件时不应启用生产写入。
+
+## 单独构建观察器镜像
+
+需要将观察器单独分发时，在仓库根目录运行下列命令。离线构建前需在受信任环境准备 `go.mod` 指定的工具链、平台依赖缓存和 Docker。`go mod download` 只在准备缓存时需要网络。
+
+```sh
+go mod download
+scripts/release/package-observer.sh local.test/experiment-observer:local linux/arm64
+scripts/release/check-observer.sh
+```
+
+也可指定 `linux/amd64`。省略平台时按本机 Go 架构选择 Linux 目标。构建使用 `GOPROXY=off`、静态二进制与 `FROM scratch`，上下文只包含程序和许可证。脚本生成本地标签，不上传镜像。Chart 部署时应使用实际导入集群或受信任仓库后的镜像摘要。
+
+验收脚本需要 Helm、Ruby、OpenSSL 与 curl。它单独构建当前架构的临时镜像，检查非 root 身份、缺配置拒绝启动、只读根文件系统、TLS 探针和未认证请求拒绝，退出时清理临时容器、镜像与证书。该检查使用临时数据盘，重启后回执持久性需要在真实 PVC 上另外验收。

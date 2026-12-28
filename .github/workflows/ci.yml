@@ -239,6 +239,10 @@ jobs:
         run: |
           scripts/release/package-cli.sh v0.0.0 linux/amd64
           scripts/release/check-install.sh v0.0.0
+      - name: Verify standalone observer image and TLS probes
+        run: |
+          go mod download
+          scripts/release/check-observer.sh
       - name: Validate chart and image
         run: |
           docker build --build-arg VERSION=v0.0.0 -t sre-harness-acceptance:local .
