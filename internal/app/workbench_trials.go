@@ -8,7 +8,7 @@ import (
 	"go-sre-harness/internal/workbench"
 )
 
-type trialOptions struct{ path, key, signature string }
+type trialOptions struct{ path, key, signature, dataset string }
 
 func (o trialOptions) run(ctx context.Context, cmd, path, probes string, emit func(any) error) (bool, error) {
 	if o.path == "" {
@@ -22,14 +22,14 @@ func (o trialOptions) run(ctx context.Context, cmd, path, probes string, emit fu
 		if err != nil {
 			return false, err
 		}
-		seal, err := workbench.SealTrials(ctx, o.path, path, key)
+		seal, err := workbench.SealDatasetTrials(ctx, o.path, path, o.dataset, key)
 		if err != nil {
 			return false, err
 		}
 		return true, emit(map[string]string{"manifest_digest": seal})
 	}
-	if o.key != "" {
-		return false, errors.New("the judge key is fixed at seal time")
+	if o.key != "" || o.dataset != "" {
+		return false, errors.New("the judge key and dataset are fixed at seal time")
 	}
 	signature, err := hex.DecodeString(o.signature)
 	if err != nil {

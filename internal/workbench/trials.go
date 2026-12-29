@@ -17,6 +17,7 @@ import (
 )
 
 type trialManifest struct {
+	Dataset    string        `json:"dataset_digest,omitempty"`
 	Version    int           `json:"schema_version"`
 	Experiment string        `json:"experiment_id"`
 	Baseline   string        `json:"baseline"`
@@ -155,6 +156,9 @@ func JudgeTrials(ctx context.Context, manifestFile, probeFile string) (TrialRepo
 	var m trialManifest
 	if err := readTrialFile(manifestFile, &m); err != nil {
 		return TrialReport{}, fmt.Errorf("manifest: %w", err)
+	}
+	if m.Dataset != "" {
+		return TrialReport{}, invalid("dataset-bound trials require a sealed ledger")
 	}
 	var probes []probeResult
 	if err := readTrialFile(probeFile, &probes); err != nil {

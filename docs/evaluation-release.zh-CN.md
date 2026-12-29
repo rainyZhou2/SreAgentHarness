@@ -38,6 +38,16 @@ harness work-bench judge manifest.json -probes probes.json -out report.json
 | `PASS` | 0 | 仅表示本项独立恢复率比较通过，继续其他发布检查和人工审批 |
 | 输入无效 | 2 | 修正清单、文件或参数，检查标准错误输出 |
 
+## 按事故封存留出集
+
+在受控数据目录中运行 `harness work-bench freeze cases/ -policy policy.json -out index.json`。命令只创建新索引，标准输出只包含 `dataset_digest`。评测人保留原始语料、索引和摘要，开发和模型进程不应有读取权限。索引含留出题 ID、组 ID、分区计数、规范化用例的摘要和策略，不含原始案例正文。
+
+每个用例须有唯一的 `name`、显式 `start`，以及 `metadata` 下的 `incident_batch`、`incident_end`、`evidence_cutoff`。前两项时间戳使用 RFC 3339，证据截止时间是相对于开始时间的时长。将脱敏的全局标识放入 `metadata.related_ids`，每题至多 64 项。前缀 `work:`、`change:`、`request:`、`injection:`、`duplicate:` 分别代表工单、变更、重复请求、注入模板和人工确认的近重复。共享任意一项或同批次的用例会传递合并。旧的 `split` 命令也会拒绝跨分区的关联组。
+
+策略文件须包含 `cutoff`（RFC 3339）、`lookback`（最长回看时长）、`embargo`（不小于回看时长）和 `tools_digest`、`labels_digest`、`scoring_digest`（各为带 `sha256:` 前缀的工具契约、标注规范和计分规则摘要）。整组结束时间严格早于切点才进入开发集，整组开始时间严格晚于隔离期才进入留出集，其他组隔离。冻结前须独立复核标识关系、近重复及策略文件来源。
+
+将返回的 `dataset_digest` 原样写入试验清单，使用索引 `holdout` 映射中的题 ID 和组 ID，在下方的 `seal` 命令中追加 `-dataset index.json`。更换分组、漏题、引入额外题目或摘要改变都会阻断封存。带该摘要的清单必须通过账本裁决。旧清单可继续走原流程，其结果没有数据集绑定。索引本身不负责存储访问控制和独立签收。
+
 ## 独立签收与复核
 
 在与生产身份隔离的可信目录中，每个实验创建一份私有 SQLite 账本。裁判公钥为原始 32 字节 Ed25519 公钥的十六进制形式。文件需要保持原始字节，包括结尾换行。运行后已知实际 Work 和声明时封存这一版清单。实验前的留出集、参数与分组另在受控仓库冻结，两处摘要由评测人核对。

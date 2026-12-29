@@ -79,13 +79,16 @@ func SplitDataset(cases []Case, opts SplitOptions) (HoldoutSplit, error) {
 	}
 
 	out := HoldoutSplit{Axis: opts.By}
-	trainBatches := map[string]bool{}
-	holdoutBatches := map[string]bool{}
+	partitions := map[int]bool{}
 
 	sorted := append([]Case(nil), cases...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 
-	for _, c := range sorted {
+	groups, err := incidentGroups(sorted)
+	if err != nil {
+		return HoldoutSplit{}, err
+	}
+	for i, c := range sorted {
 		isHoldout := false
 		batchKey := caseBatchKey(c)
 		switch opts.By {
@@ -114,6 +117,10 @@ func SplitDataset(cases []Case, opts SplitOptions) (HoldoutSplit, error) {
 			cutoff = c.Metadata.EvidenceCutoff
 		}
 
+		if previous, ok := partitions[groups[i]]; ok && previous != isHoldout {
+			return HoldoutSplit{}, fmt.Errorf("holdout leakage detected: related incidents span train and holdout")
+		}
+		partitions[groups[i]] = isHoldout
 		if isHoldout {
 			if cutoff != nil {
 				var dSig, dFact, dEv int
@@ -129,16 +136,8 @@ func SplitDataset(cases []Case, opts SplitOptions) (HoldoutSplit, error) {
 				}
 			}
 			out.Holdout = append(out.Holdout, c)
-			holdoutBatches[batchKey] = true
 		} else {
 			out.Train = append(out.Train, c)
-			trainBatches[batchKey] = true
-		}
-	}
-
-	for b := range holdoutBatches {
-		if trainBatches[b] {
-			return HoldoutSplit{}, fmt.Errorf("holdout leakage detected: incident batch %q spans train and holdout", b)
 		}
 	}
 	return out, nil

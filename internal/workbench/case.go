@@ -69,6 +69,8 @@ type Case struct {
 // CaseMetadata annotates a benchmark or recorded incident case for holdout
 // partitioning and §8.2 5-metric paired evaluation.
 type CaseMetadata struct {
+	Related              []string        `json:"related_ids,omitempty"`
+	IncidentEnd          *time.Time      `json:"incident_end,omitempty"`
 	IncidentBatch        string          `json:"incident_batch,omitempty"`
 	Region               string          `json:"region,omitempty"`
 	Version              string          `json:"version,omitempty"`
@@ -290,6 +292,9 @@ func (c *Case) Normalize() error {
 		c.Tenant = DefaultTenant
 	}
 	if c.Start.IsZero() {
+		if c.Metadata != nil && c.Metadata.IncidentEnd != nil {
+			return invalid("incident end requires explicit start")
+		}
 		c.Start = DefaultStart
 	}
 	c.Start = c.Start.UTC()

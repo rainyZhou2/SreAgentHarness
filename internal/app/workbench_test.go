@@ -122,3 +122,30 @@ func TestWorkBenchIndependentTrialGate(t *testing.T) {
 		})
 	}
 }
+
+func TestFreezeRequiresReviewedCorpusAndNewDestination(t *testing.T) {
+	dir := t.TempDir()
+	corpus, index, policy := filepath.Join(dir, "corpus.json"), filepath.Join(dir, "index.json"), filepath.Join(dir, "policy.json")
+	digest := "sha256:" + strings.Repeat("a", 64)
+	if err := os.WriteFile(policy, []byte(fmt.Sprintf(`{"cutoff":"2026-01-01T00:00:00Z","lookback":"30m","embargo":"1h","tools_digest":%q,"labels_digest":%q,"scoring_digest":%q}`, digest, digest, digest)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"name":"BlindCase","start":"2026-01-02T00:00:00Z","work":{"kind":"incident"},"metadata":{"incident_end":"2026-01-02T00:05:00Z","evidence_cutoff":"1m","incident_batch":"private-incident","ground_truth_cause":"private-cause"}}`
+	if err := os.WriteFile(corpus, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	run := func() int {
+		return WorkBench(t.Context(), []string{"freeze", corpus, "-policy", policy, "-out", index}, func(string) string { return "" }, &out, &errs)
+	}
+	if run() != 0 || !strings.Contains(out.String(), "dataset_digest") || strings.Contains(out.String(), "BlindCase") {
+		t.Fatalf("unexpected output %q %q", out.String(), errs.String())
+	}
+	b, err := os.ReadFile(index)
+	if err != nil || strings.Contains(string(b), "private") || !strings.Contains(string(b), "BlindCase") {
+		t.Fatalf("index %s: %v", b, err)
+	}
+	if run() == 0 {
+		t.Fatal("overwritten index")
+	}
+}

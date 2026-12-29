@@ -31,11 +31,18 @@ func loadTrialManifest(path string) (trialManifest, []byte, error) {
 }
 
 func SealTrials(ctx context.Context, ledger, manifest string, pub ed25519.PublicKey) (string, error) {
+	return SealDatasetTrials(ctx, ledger, manifest, "", pub)
+}
+
+func SealDatasetTrials(ctx context.Context, ledger, manifest, dataset string, pub ed25519.PublicKey) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", invalid("invalid verification key")
 	}
 	m, b, err := loadTrialManifest(manifest)
 	if err != nil {
+		return "", err
+	}
+	if err = bindDataset(m, dataset); err != nil {
 		return "", err
 	}
 	e := trialstore.Experiment{ID: m.Experiment, Digest: cpkit.HashBytes(b), Manifest: b, PublicKey: pub}
