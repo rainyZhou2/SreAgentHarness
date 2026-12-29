@@ -9,11 +9,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/cognitive"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/memory"
 	"go-sre-harness/internal/policy"
 	"go-sre-harness/internal/profile"
 	"go-sre-harness/internal/security"
@@ -29,6 +31,7 @@ const (
 	DefaultCompactTokens      = 16000
 	speculationTTL            = 2 * time.Minute
 	maxSpeculations           = 256
+	maxRunSpeculations        = 16
 )
 
 // ---------- artifact cache ----------
@@ -192,10 +195,6 @@ type specEntry struct {
 	at      time.Time
 }
 
-func specKey(tenantID, runID, name string, args json.RawMessage) string {
-	return tenantID + "\x00" + runID + "\x00" + callKey(name, args)
-}
-
 // start runs fn unless the same call is already held. It reports whether it
 // started.
 func (s *speculation) start(key, version string, risk domain.RiskClass, fn func() (json.RawMessage, error)) bool {
@@ -241,7 +240,7 @@ func (s *speculation) take(ctx context.Context, key, version string, risk domain
 	case <-ctx.Done():
 		return nil, false
 	}
-	if e.err != nil || e.version != version || e.risk != risk || time.Since(e.at) > speculationTTL {
+	if ctx.Err() != nil || e.err != nil || e.version != version || e.risk != risk || time.Since(e.at) > speculationTTL {
 		return nil, false
 	}
 	return e.out, true
@@ -250,12 +249,13 @@ func (s *speculation) take(ctx context.Context, key, version string, risk domain
 // speculator returns the callback that starts eligible calls of a streaming
 // response, or nil when speculation is off.
 func (w *Worker) speculator(ctx context.Context, lease domain.Lease, rules profile.Rules, in cognitive.ReasoningInput,
-	visible []tools.Descriptor, ls loopState, l loopLimits) func(string, json.RawMessage) {
-	if !w.cfg.SpeculativeTools || in.ForceConclude {
+	visible []tools.Descriptor, ls loopState, l loopLimits, startedCount *atomic.Int32) func(string, json.RawMessage) {
+	limit := min(l.parallel, DefaultMaxParallelTools, maxRunSpeculations-in.Speculations)
+	if !w.cfg.SpeculativeTools || in.ForceConclude || limit <= 0 || lease.AttemptNo > 1 {
 		return nil
 	}
 	return func(name string, args json.RawMessage) {
-		if name == cognitive.ConclusionTool || name == BatchToolName || name == LoadToolsName ||
+		if ctx.Err() != nil || name == cognitive.ConclusionTool || tools.IsBuiltin(name) ||
 			name == verify.ReviewToolName || name == domain.SandboxExecToolName || !visibleTool(visible, name) || !json.Valid(args) {
 			return
 		}
@@ -266,30 +266,42 @@ func (w *Worker) speculator(ctx context.Context, lease domain.Lease, rules profi
 		raw := t.Descriptor()
 		args = fillTimeArgs(&raw, args, in.Time)
 		call := domain.ToolCall{Name: name, Args: args}
-		if ls.refuse(call, l.maxRepeats) != "" {
+		if ls.refuse(call, &raw, l.maxRepeats) != "" {
 			return
 		}
 		pd, eff := rules.DecideCall(ctx, w.policy, profile.Call{TenantID: lease.TenantID, RunID: lease.RunID,
 			Name: name, Args: args}, &raw)
-		if eff == nil || pd.Verdict != policy.Allow || eff.Risk.HasSideEffects() {
+		if eff == nil || pd.Verdict != policy.Allow || eff.Risk != domain.RiskR0 || eff.Trust == "T4" || eff.Labels["cost_micros"] != "" && eff.Labels["cost_micros"] != "0" {
 			return
 		}
 		desc := *eff
-		key := specKey(lease.TenantID, lease.RunID, name, args)
+		key := scopedCallKey(lease, name, desc.Version, args)
+		if startedCount.Add(1) > int32(limit) {
+			startedCount.Add(-1)
+			return
+		}
+		select {
+		case w.toolSem <- struct{}{}:
+		default:
+			startedCount.Add(-1)
+			w.loopEvent("speculation_saturated")
+			return
+		}
 		started := w.spec.start(key, desc.Version, desc.Risk, func() (json.RawMessage, error) {
-			sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.cfg.StepTimeout)
+			sctx, cancel := context.WithTimeout(ctx, w.cfg.StepTimeout)
 			defer cancel()
-			select {
-			case w.toolSem <- struct{}{}:
-			case <-sctx.Done():
-				return nil, sctx.Err()
-			}
 			defer func() { <-w.toolSem }()
+			if err := sctx.Err(); err != nil {
+				return nil, err
+			}
 			sctx = domain.WithMemoryExclude(sctx, rules.MemoryExcludeFor(lease.RunID))
 			callLease := lease
 			callLease.Deadline = time.Now().Add(w.cfg.StepTimeout)
 			sctx = security.WithDecisionSlot(tools.WithCallInfo(sctx, newToolCallInfo(callLease)))
 			out, err := t.Invoke(sctx, "spec:"+artifact.Hash([]byte(key)), args)
+			if err == nil {
+				err = sctx.Err()
+			}
 			outcome := "speculative_ok"
 			if err != nil {
 				outcome = "speculative_error"
@@ -299,18 +311,25 @@ func (w *Worker) speculator(ctx context.Context, lease domain.Lease, rules profi
 		})
 		if started {
 			w.loopEvent("speculation_started")
+		} else {
+			<-w.toolSem
+			startedCount.Add(-1)
 		}
 	}
 }
 
 // takeSpeculative returns the result of a call already started while the
 // model streamed, if any.
-func (w *Worker) takeSpeculative(ctx context.Context, lease domain.Lease, desc tools.Descriptor, name string, args json.RawMessage) (json.RawMessage, bool) {
+func (w *Worker) takeSpeculative(ctx context.Context, lease domain.Lease, tool tools.Tool, desc tools.Descriptor, name string, args json.RawMessage) (json.RawMessage, bool) {
 	if !w.cfg.SpeculativeTools || desc.Risk.HasSideEffects() {
 		return nil, false
 	}
-	out, ok := w.spec.take(ctx, specKey(lease.TenantID, lease.RunID, name, args), desc.Version, desc.Risk)
+	out, ok := w.spec.take(ctx, scopedCallKey(lease, name, desc.Version, args), desc.Version, desc.Risk)
 	if ok {
+		if _, _, err := tools.AuthorizeCall(ctx, tool, args); err != nil || ctx.Err() != nil {
+			w.loopEvent("speculation_discarded")
+			return nil, false
+		}
 		w.loopEvent("speculation_hit")
 	}
 	return out, ok
@@ -339,14 +358,18 @@ func (l LoadToolsTool) Invoke(ctx context.Context, _ string, args json.RawMessag
 	if err := json.Unmarshal(args, &in); err != nil {
 		return nil, fmt.Errorf("arguments: %w", err)
 	}
+	if len(in.Names) > 20 {
+		return nil, fmt.Errorf("at most 20 tools can be loaded")
+	}
 	info, _ := tools.CallInfoFrom(ctx)
+	allowed, _ := ctx.Value(catalogScopeKey{}).([]tools.Descriptor)
 	out := map[string][]string{"loaded": {}, "unknown": {}}
 	for _, n := range in.Names {
 		n = strings.TrimSpace(n)
 		if n == "" {
 			continue
 		}
-		if _, ok := l.Registry.LookupFor(info.TenantID, n); ok && !tools.IsBuiltin(n) {
+		if _, ok := l.Registry.LookupFor(info.TenantID, n); ok && !tools.IsBuiltin(n) && visibleTool(allowed, n) {
 			out["loaded"] = append(out["loaded"], n)
 		} else {
 			out["unknown"] = append(out["unknown"], n)
@@ -365,12 +388,7 @@ func loadedTools(content json.RawMessage) []string {
 }
 
 // selectTools picks the tools whose schemas the model sees when there are
-// more than k. The choice depends only on the goal, the user's messages and
-// the tools used or loaded in this run, so it is stable from step to step
-// and keeps the prompt-cache prefix warm. Tools used or loaded, builtins
-// and tools named in the request always stay; the rest are ranked by word
-// overlap with the request. The others are listed by name and can be
-// loaded with harness.load_tools.
+// more than k. Ranking runs only on the authorized catalog.
 func selectTools(visible []tools.Descriptor, request string, keep map[string]bool, k int) ([]tools.Descriptor, []cognitive.ToolHint) {
 	hasLoader := false
 	for _, d := range visible {
@@ -389,14 +407,16 @@ func selectTools(visible []tools.Descriptor, request string, keep map[string]boo
 	}
 	req := strings.ToLower(request)
 	words := cognitive.Tokens(request)
+	embedder := memory.HashingEmbedder{Dims: 512}
+	query := embedder.Embed(request)
 	type ranked struct {
 		d      tools.Descriptor
 		pinned bool
-		score  int
+		score  float64
 	}
 	rs := make([]ranked, 0, len(visible))
 	for _, d := range visible {
-		r := ranked{d: d}
+		r := ranked{d: d, score: memory.Cosine(query, embedder.Embed(d.Name+" "+d.Description)) + operatingScore(d)}
 		switch {
 		case tools.IsBuiltin(d.Name), keep[d.Name], strings.Contains(req, strings.ToLower(d.Name)):
 			r.pinned = true
@@ -456,6 +476,11 @@ func requestText(in cognitive.ReasoningInput) string {
 	for _, m := range in.Conversation {
 		if m.Role == "user" {
 			parts = append(parts, m.Text)
+		}
+	}
+	for _, h := range in.Ledger {
+		if h.Status == "UNVERIFIED" {
+			parts = append(parts, h.Statement)
 		}
 	}
 	return strings.Join(parts, "\n")

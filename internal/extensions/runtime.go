@@ -231,7 +231,8 @@ func (r *Runtime) build(ctx context.Context, rec Record) *entry {
 			e.err = err.Error()
 			return e
 		}
-		e.skill = &cognitive.Skill{Name: rec.Name, Description: s.Description, Instructions: s.Instructions, Manual: s.Mode == "manual"}
+		skill := s.skill(rec)
+		e.skill = &skill
 	case KindModel:
 		var s ModelSpec
 		if err := json.Unmarshal(rec.Spec, &s); err != nil {

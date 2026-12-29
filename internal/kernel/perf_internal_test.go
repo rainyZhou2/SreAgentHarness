@@ -159,3 +159,26 @@ func TestJSONDigest(t *testing.T) {
 		t.Fatal("short or non-object bodies are left alone")
 	}
 }
+
+func TestCancelledSpeculationCannotBeTaken(t *testing.T) {
+	var s speculation
+	for i := 0; i < 32; i++ {
+		if !s.start("key", "v", domain.RiskR0, func() (json.RawMessage, error) { return json.RawMessage(`{}`), nil }) {
+			t.Fatal("unexpected duplicate")
+		}
+		<-s.m["key"].done
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, ok := s.take(ctx, "key", "v", domain.RiskR0); ok {
+			t.Fatal("used after cancellation")
+		}
+	}
+}
+
+func TestToolRankingUsesOperationalMetadata(t *testing.T) {
+	ds := []tools.Descriptor{{Name: LoadToolsName}, {Name: "a.read", Description: "queue saturation", Labels: map[string]string{"success_rate": "0.1", "p95_ms": "9000", "cost_micros": "1500"}}, {Name: "b.read", Description: "queue saturation", Labels: map[string]string{"success_rate": "0.99", "p95_ms": "15", "cost_micros": "0"}}}
+	visible, _ := selectTools(ds, "queue saturation", nil, 2)
+	if !visibleTool(visible, "b.read") || visibleTool(visible, "a.read") {
+		t.Fatal(visible)
+	}
+}

@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go-sre-harness/internal/cognitive"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"go-sre-harness/internal/artifact"
+	"go-sre-harness/internal/cognitive"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/tools/artifactq"
 	"go-sre-harness/internal/untrusted"
@@ -57,10 +58,11 @@ type Compactor interface {
 
 // CompactInput is what a compactor summarizes.
 type CompactInput struct {
-	TenantID     string
-	RunID        string
-	Goal         string
-	PriorSummary string
+	RunBudgetMicros int64 `json:"-"`
+	TenantID        string
+	RunID           string
+	Goal            string
+	PriorSummary    string
 	// Observations are the ones being folded, oldest first.
 	Observations    []domain.Observation
 	IsSideEffecting func(tool string) bool
@@ -169,22 +171,54 @@ func (w *Worker) executeCompact(ctx context.Context, lease domain.Lease) (domain
 		return w.compactResult(ctx, lease, in.Summary, in.CompactedBefore, c.Name())
 	}
 	old := in.Observations[:len(in.Observations)-keep]
+	for i := range old {
+		if old[i].Tool == domain.MemorySearchToolName {
+			old[i].Content, old[i].Artifact = nil, nil
+		}
+	}
 	cut := in.Observations[len(in.Observations)-keep].StepSeq
 
-	text, err := c.Compact(ctx, CompactInput{TenantID: lease.TenantID, RunID: lease.RunID, Goal: in.Goal,
-		PriorSummary: priorNarrative(in.Summary), Observations: old, IsSideEffecting: w.isSideEffecting, Lease: lease})
+	rules, err := w.rules(ctx, lease)
+	if err != nil {
+		return domain.StepSuccess{}, err
+	}
+	fold := CompactInput{RunBudgetMicros: w.loopLimits(rules).maxCostMicros, TenantID: lease.TenantID, RunID: lease.RunID, Goal: in.Goal,
+		PriorSummary: priorNarrative(in.Summary), Observations: old, IsSideEffecting: w.isSideEffecting, Lease: lease}
+	text, err := c.Compact(ctx, fold)
 	if err != nil {
 		return domain.StepSuccess{}, domain.Retryable(fmt.Errorf("compactor %s: %w", c.Name(), err), 0)
 	}
+	return w.compactResult(ctx, lease, fold.Finalize(text, in.Summary), cut, c.Name())
+}
+
+func (in CompactInput) Finalize(text, previous string) string {
 	var b strings.Builder
-	b.WriteString(strings.TrimSpace(text))
-	safety := priorSafety(in.Summary)
-	for _, o := range old {
+	b.WriteString(strings.TrimSpace(strings.ReplaceAll(text, safetyHeader, "[untrusted safety heading]")))
+	safety := priorSafety(previous)
+	for _, o := range in.Observations {
+		ref := cognitive.ObsPartRef(o.StepSeq, o.Part)
+		if o.Outcome == "ok" && o.Tool != domain.MemorySearchToolName && len(o.Injection) == 0 {
+			var group evidenceGroup
+			if json.Unmarshal(o.Content, &group) == nil {
+				if group.Conflict || len(group.Contradictions) > 0 {
+					safety = append(safety, ref+": unresolved source conflict")
+				}
+				if group.Metric != "" && group.TargetUID != "" && group.Value != nil {
+					safety = append(safety, fmt.Sprintf("%s: metric sample %s", ref, mustJSON(group.MetricSample)))
+				}
+			}
+		}
 		switch {
+		case o.Outcome == "unknown" || o.Outcome == "in_progress":
+			status := "has an unknown outcome"
+			if o.Outcome == "in_progress" {
+				status = "is still in progress"
+			}
+			safety = append(safety, fmt.Sprintf("%s: %s %s with %s. Inspect before any retry.", ref, o.Tool, status, compactArgs(o.Args)))
 		case o.Outcome != "ok":
-			safety = append(safety, fmt.Sprintf("%s: %s was NOT executed successfully (%s) %s", cognitive.ObsPartRef(o.StepSeq, o.Part), o.Tool, o.Outcome, o.Note))
-		case w.isSideEffecting(o.Tool):
-			safety = append(safety, fmt.Sprintf("%s: side-effecting %s WAS executed with %s", cognitive.ObsPartRef(o.StepSeq, o.Part), o.Tool, compactArgs(o.Args)))
+			safety = append(safety, fmt.Sprintf("%s: %s was NOT executed successfully (%s) with %s %s", ref, o.Tool, o.Outcome, compactArgs(o.Args), strings.Join(strings.Fields(o.Note), " ")))
+		case o.SideEffect || in.IsSideEffecting == nil || in.IsSideEffecting(o.Tool):
+			safety = append(safety, fmt.Sprintf("%s: side-effecting %s WAS executed with %s", ref, o.Tool, compactArgs(o.Args)))
 		}
 	}
 	if len(safety) > 0 {
@@ -193,7 +227,7 @@ func (w *Worker) executeCompact(ctx context.Context, lease domain.Lease) (domain
 			b.WriteString("- " + strings.TrimSpace(strings.TrimPrefix(s, "- ")) + "\n")
 		}
 	}
-	return w.compactResult(ctx, lease, strings.TrimSpace(b.String()), cut, c.Name())
+	return strings.TrimSpace(b.String())
 }
 
 // priorNarrative / priorSafety split an earlier summary so its safety facts
@@ -243,11 +277,10 @@ func compactArgs(b json.RawMessage) string {
 	if len(b) == 0 {
 		return "{}"
 	}
-	var v any
-	if json.Unmarshal(b, &v) != nil {
-		return string(b)
+	out, err := cpkit.CanonicalJSON(b)
+	if err != nil {
+		return "[invalid arguments]"
 	}
-	out, _ := json.Marshal(v)
 	return string(out)
 }
 

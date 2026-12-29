@@ -95,3 +95,18 @@ func TestLLMCompactorNoGatewayIsDeterministic(t *testing.T) {
 		t.Fatalf("%q %v", out, err)
 	}
 }
+
+func TestCompactorCacheIsTenantBound(t *testing.T) {
+	g := &fakeGen{resp: gw.Response{Text: "first"}}
+	c := &LLMCompactor{Gateway: g, Alias: "a"}
+	in := obsInput()
+	if _, err := c.Compact(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	in.TenantID = "other"
+	g.resp.Text = "second"
+	out, err := c.Compact(t.Context(), in)
+	if err != nil || g.calls != 2 || !strings.Contains(out, "second") {
+		t.Fatalf("cross-tenant hit: %d %q %v", g.calls, out, err)
+	}
+}

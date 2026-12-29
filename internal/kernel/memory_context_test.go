@@ -39,3 +39,14 @@ func TestMemorySearchContextFailsClosed(t *testing.T) {
 		t.Fatalf("live ledger error must stop rendering: %v", err)
 	}
 }
+
+func TestRevokedMemoryDoesNotSurviveCompaction(t *testing.T) {
+	in := cognitive.ReasoningInput{Summary: "old secret\n" + safetyHeader + "\n- step 1 denied", Observations: []domain.Observation{{Tool: domain.MemorySearchToolName, Outcome: "ok", Artifact: &domain.ObservationArtifact{Handle: "private"}, Content: json.RawMessage(`{"hits":[{"memory_id":"a","version":2,"content":"old secret"}]}`)}}}
+	w := &Worker{}
+	if err := w.revalidateMemorySearches(t.Context(), domain.Lease{}, &in); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(in.Summary, "secret") || !strings.Contains(in.Summary, "step 1 denied") || in.Observations[0].Artifact != nil {
+		t.Fatalf("unsafe context %+v", in)
+	}
+}

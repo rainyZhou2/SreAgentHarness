@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/cognitive"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 	gw "go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/policy"
@@ -97,6 +99,7 @@ func (w *Worker) loopLimits(rules profile.Rules) loopLimits {
 // ---------- budget ----------
 
 type budgetState struct {
+	measured  bool
 	usage     domain.RunUsage
 	ratio     float64 // the larger of cost and token use, as a share of the limit
 	exhausted bool
@@ -116,7 +119,7 @@ func (w *Worker) budget(ctx context.Context, lease domain.Lease, l loopLimits) b
 		w.log.Warn("run usage", "run_id", lease.RunID, "err", err)
 		return b
 	}
-	b.usage = u
+	b.usage, b.measured = u, true
 	if l.maxCostMicros > 0 {
 		if q := float64(u.CostMicros) / float64(l.maxCostMicros); q > b.ratio {
 			b.ratio, b.reason = q, fmt.Sprintf("model cost $%.4f of $%.4f", float64(u.CostMicros)/1e6, float64(l.maxCostMicros)/1e6)
@@ -159,24 +162,22 @@ func kernelConclusion(in cognitive.ReasoningInput, why string) domain.Decision {
 
 // callKey identifies a tool call by name and canonical arguments.
 func callKey(name string, args json.RawMessage) string {
-	var v any
-	if json.Unmarshal(args, &v) == nil {
-		if b, err := json.Marshal(v); err == nil {
-			return name + "\x00" + string(b)
-		}
+	if data, err := cpkit.CanonicalJSON(args); err == nil {
+		args = data
 	}
 	return name + "\x00" + string(args)
 }
 
 // loopState summarizes the run's earlier calls for the guard.
 type loopState struct {
+	lease   domain.Lease
 	runs    map[string][]int64 // call key → steps that ran it
 	blocked map[string]int64   // call key → step where it was denied, rejected or expired
 	stall   int                // trailing tool results that brought nothing new
 }
 
-func newLoopState(calls []cognitive.CallRecord) loopState {
-	s := loopState{runs: map[string][]int64{}, blocked: map[string]int64{}}
+func newLoopState(calls []cognitive.CallRecord, l domain.Lease) loopState {
+	s := loopState{lease: l, runs: map[string][]int64{}, blocked: map[string]int64{}}
 	seen := map[string]bool{}
 	for _, c := range calls {
 		switch c.Outcome {
@@ -198,12 +199,20 @@ func newLoopState(calls []cognitive.CallRecord) loopState {
 }
 
 // refuse returns why a call must not run again, or "".
-func (s loopState) refuse(call domain.ToolCall, maxRepeats int) string {
-	k := callKey(call.Name, call.Args)
+func (s loopState) refuse(call domain.ToolCall, desc *tools.Descriptor, maxRepeats int) string {
+	k := scopedCallKey(s.lease, call.Name, "", call.Args)
 	if step, ok := s.blocked[k]; ok {
 		return fmt.Sprintf("this exact call was already denied, rejected or expired at step %d; do not retry it, choose a different safe step or conclude", step)
 	}
-	if prev := s.runs[k]; maxRepeats >= 0 && len(prev) > maxRepeats {
+	prev := s.runs[k]
+	if desc != nil && desc.Version != "" {
+		versioned := scopedCallKey(s.lease, call.Name, desc.Version, call.Args)
+		if step, ok := s.blocked[versioned]; ok {
+			return fmt.Sprintf("this exact call was already blocked at step %d", step)
+		}
+		prev = append(slices.Clone(prev), s.runs[versioned]...)
+	}
+	if maxRepeats >= 0 && len(prev) > maxRepeats {
 		refs := make([]string, 0, len(prev))
 		for _, p := range prev {
 			refs = append(refs, cognitive.ObsRef(p))
@@ -306,8 +315,6 @@ func (w *Worker) planBatch(ctx context.Context, lease domain.Lease, rules profil
 			reason = "not visible to this agent"
 		case len(c.Args) == 0 || !json.Valid(c.Args):
 			reason = "arguments are not valid JSON"
-		case seen[callKey(c.Name, c.Args)]:
-			reason = "duplicate of another call in the same response"
 		}
 		if reason == "" {
 			raw := t.Descriptor()
@@ -315,13 +322,15 @@ func (w *Worker) planBatch(ctx context.Context, lease domain.Lease, rules profil
 			pd, eff := rules.DecideCall(ctx, w.policy, profile.Call{TenantID: lease.TenantID, RunID: lease.RunID,
 				Name: c.Name, Args: c.Args}, &raw)
 			switch {
+			case seen[callKey(c.Name, c.Args)]:
+				reason = "duplicate of another call in the same response"
 			case eff != nil && eff.Risk.HasSideEffects():
 				reason = "has side effects: request it on its own so it can be approved"
 			case eff == nil || pd.Verdict != policy.Allow:
 				reason = "not allowed without approval: request it on its own"
 			default:
 				desc = *eff
-				reason = ls.refuse(c, l.maxRepeats)
+				reason = ls.refuse(c, eff, l.maxRepeats)
 			}
 		}
 		if reason != "" {
@@ -358,10 +367,10 @@ func visibleTool(ds []tools.Descriptor, name string) bool {
 // re-checked against the registry; a call that changed, is no longer
 // allowed or fails becomes an error observation of its own, so one bad call
 // never fails the others.
-func (w *Worker) executeBatch(ctx context.Context, lease domain.Lease, rules profile.Rules, call domain.ToolCall,
+func (w *Worker) executeBatch(ctx context.Context, lease domain.Lease, rules profile.Rules, goal goalDoc, call domain.ToolCall,
 	plan []domain.PlannedStep) (domain.StepSuccess, error) {
 	var ba batchArgs
-	if err := json.Unmarshal(call.Args, &ba); err != nil || len(ba.Calls) == 0 {
+	if err := json.Unmarshal(call.Args, &ba); err != nil || len(ba.Calls) == 0 || len(ba.Calls) > MaxBatchParts {
 		return domain.StepSuccess{}, fmt.Errorf("batch step: %w", domain.ErrNotDispatched)
 	}
 	var off map[string]bool
@@ -375,7 +384,7 @@ func (w *Worker) executeBatch(ctx context.Context, lease domain.Lease, rules pro
 	obs := make([]domain.Observation, len(ba.Calls))
 	var wg sync.WaitGroup
 	for i, bc := range ba.Calls {
-		base := domain.Observation{StepSeq: lease.StepSeq, Part: i + 1, Tool: bc.Name, Args: bc.Args}
+		base := domain.Observation{StepSeq: lease.StepSeq, Part: i + 1, Tool: bc.Name, ToolVersion: bc.ToolVersion, Args: bc.Args}
 		t, ok := w.tools.LookupFor(lease.TenantID, bc.Name)
 		var desc tools.Descriptor
 		if ok {
@@ -385,7 +394,7 @@ func (w *Worker) executeBatch(ctx context.Context, lease domain.Lease, rules pro
 		switch {
 		case !ok:
 			problem = "tool is no longer registered"
-		case !rules.AllowsTool(bc.Name) || off[bc.Name]:
+		case !rules.AllowsTool(bc.Name) || !goal.allows(desc) || off[bc.Name]:
 			problem = "tool is no longer allowed"
 		case rules.RequiresToolReview(desc):
 			problem = "tool requires individual approval"
@@ -459,7 +468,7 @@ func (w *Worker) invokeReadOnly(ctx context.Context, lease domain.Lease, t tools
 	if base.Part > 0 {
 		key = fmt.Sprintf("%s#%d", key, base.Part)
 	}
-	out, specOK := w.takeSpeculative(ctx, lease, desc, name, args)
+	out, specOK := w.takeSpeculative(callCtx, lease, t, desc, name, args)
 	var err error
 	if !specOK {
 		out, err = t.Invoke(callCtx, key, args)

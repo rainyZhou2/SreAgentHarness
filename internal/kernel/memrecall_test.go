@@ -37,7 +37,11 @@ func TestRecalledMemoriesAndBatchEvidence(t *testing.T) {
 	if !ev[cognitive.ObsPartRef(2, 2)].OK || ev[cognitive.ObsPartRef(2, 1)].OK {
 		t.Fatal("batch parts keep their own outcome")
 	}
-	if whole := ev[cognitive.ObsRef(2)]; !whole.OK || whole.Text == "" {
-		t.Fatalf("whole batch step: %+v", whole)
+	if whole := ev[cognitive.ObsRef(2)]; whole.OK || whole.Text == "" {
+		t.Fatalf("mixed batch must retain text without certifying failed parts: %+v", whole)
+	}
+	in.Observations[1].Outcome = "ok"
+	if !conclusionEvidence(in)[cognitive.ObsRef(2)].OK {
+		t.Fatal("an entirely successful batch remains citable")
 	}
 }

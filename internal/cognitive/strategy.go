@@ -16,22 +16,29 @@ import (
 
 // FlowNode is the child-run view of one orchestration DSL node.
 type FlowNode struct {
-	ID         string         `json:"id"`
-	Type       string         `json:"type"` // agent | tool | subflow
-	Role       string         `json:"role,omitempty"`
-	Prompt     string         `json:"prompt,omitempty"`
-	Tools      []string       `json:"tools,omitempty"`
-	ModelAlias string         `json:"model_alias,omitempty"`
-	MaxSteps   int            `json:"max_steps,omitempty"`
-	Tool       string         `json:"tool,omitempty"`
-	Args       map[string]any `json:"args,omitempty"`
-	Input      map[string]any `json:"input,omitempty"`
+	MaxInputTokens int            `json:"max_input_tokens,omitempty"`
+	ID             string         `json:"id"`
+	Type           string         `json:"type"` // agent | tool | subflow
+	Role           string         `json:"role,omitempty"`
+	Prompt         string         `json:"prompt,omitempty"`
+	Tools          []string       `json:"tools,omitempty"`
+	ModelAlias     string         `json:"model_alias,omitempty"`
+	MaxSteps       int            `json:"max_steps,omitempty"`
+	Tool           string         `json:"tool,omitempty"`
+	Args           map[string]any `json:"args,omitempty"`
+	Input          map[string]any `json:"input,omitempty"`
 }
 
 type ReasoningInput struct {
-	Goal              string
-	StepSeq           int64
-	ContextSnapshotID string
+	observationLimit      int
+	Speculations          int                     `json:"-"`
+	PreviousProgress      domain.EvidenceProgress `json:"-"`
+	Progress              domain.EvidenceProgress `json:"-"`
+	ObservedSinceDecision bool                    `json:"-"`
+	PinSkills             bool                    `json:"-"`
+	Goal                  string
+	StepSeq               int64
+	ContextSnapshotID     string
 	// Instructions, when set, replaces the assembler's default role text for
 	// this run (flow agent nodes). Trust rules are still appended.
 	Instructions string

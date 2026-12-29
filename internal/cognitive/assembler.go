@@ -19,16 +19,19 @@ import (
 // CallScope identifies the leased step a model call is made for; the gateway
 // uses it for the fenced ledger insert.
 type CallScope struct {
-	TenantID    string
-	RunID       string
-	WorkID      string
-	Subject     string
-	Environment string
-	StepID      string
-	AttemptID   string
-	WorkerID    string
-	FenceToken  int64
-	Priority    int
+	RepairNo        int   `json:"-"`
+	SampleNo        int   `json:"-"`
+	RunBudgetMicros int64 `json:"-"`
+	TenantID        string
+	RunID           string
+	WorkID          string
+	Subject         string
+	Environment     string
+	StepID          string
+	AttemptID       string
+	WorkerID        string
+	FenceToken      int64
+	Priority        int
 }
 
 // ConversationMessage is a committed message from earlier turns on the branch.
@@ -93,6 +96,9 @@ type MemoryGovernanceRef struct {
 // PromptManifest records exactly how a model request was rendered (§33.2).
 // Together with the request artifact it makes a reason step reproducible.
 type PromptManifest struct {
+	Reductions          []string              `json:"reductions,omitempty"`
+	ContextWindow       int64                 `json:"context_window,omitempty"`
+	SectionTokens       map[string]int64      `json:"section_tokens,omitempty"`
 	ManifestVersion     int                   `json:"manifest_version"`
 	ProfileRef          string                `json:"profile_ref"`
 	ModelAlias          string                `json:"model_alias"`
@@ -134,8 +140,7 @@ type PromptManifest struct {
 type Assembler struct {
 	PromptPrefixVersion string
 	ProfileRef          string
-	// MaxContextTokens bounds sections C+D; older observation bodies are
-	// truncated deterministically beyond it (compaction handles the rest).
+	// MaxContextTokens bounds the rendered request across all sections.
 	MaxContextTokens    int64
 	MaxObservationBytes int
 	MaxOutputTokens     int64
@@ -207,17 +212,20 @@ func DefaultAssembler() Assembler {
 // structured conclusion (it is never executed).
 const ConclusionTool = "submit_conclusion"
 
+const metricClaimSchema = `{"type":"object","description":"For a numeric threshold assertion, bind the matching complete observation, using RFC3339 timestamps.","properties":{"cluster":{"type":"string"},"target_uid":{"type":"string"},"metric":{"type":"string"},"aggregation":{"type":"string"},"unit":{"type":"string"},"dimensions":{"type":"object","additionalProperties":{"type":"string"}},"start":{"type":"string"},"end":{"type":"string"},"operator":{"type":"string","enum":[">",">=","<","<=","=="]},"threshold":{"type":"number"}},"required":["cluster","target_uid","metric","aggregation","unit","dimensions","start","end","operator","threshold"]}`
+
 var conclusionSchema = json.RawMessage(`{"type":"object","properties":{
 "intent":{"type":"string","enum":["question","task","clarification"],"description":"question: the user wants an explanation or a status answer. task: the user wants a diagnosis, a remediation or any change. clarification: the request is ambiguous and acting could be harmful."},
 "answer":{"type":"string","description":"Final answer for the operator. For a question, answer it directly. For a task, state the probable cause, evidence, actions taken or recommended."},
 "reason_summary":{"type":"string","description":"One or two sentences explaining why this conclusion follows from the evidence."},
 "plan":{"type":"string","description":"What you set out to establish in this step and why."},
 "reflection":{"type":"string","description":"What changed in your understanding after the observations, and what remains uncertain."},
-"verification":{"type":"object","description":"The check that supports the conclusion.","properties":{"expected":{"type":"string"},"observed":{"type":"string"},"verdict":{"type":"string","enum":["VERIFIED","REFUTED","UNVERIFIED"]}},"required":["verdict"]},
+"verification":{"type":"object","description":"The check that supports the conclusion.","properties":{"expected":{"type":"string"},"observed":{"type":"string"},"metric_claim":` + metricClaimSchema + `,"verdict":{"type":"string","enum":["VERIFIED","REFUTED","UNVERIFIED"]}},"required":["verdict"]},
 "proposed_action":{"type":"object","description":"Only for tasks requesting a mitigation proposal. This does not execute the action.","properties":{"name":{"type":"string","minLength":1},"target":{"type":"string","minLength":1},"args":{"type":"object"}},"required":["name","target","args"],"additionalProperties":false},
 "hypotheses":{"type":"array","description":"Hypotheses considered. Omit for a question.","items":{"type":"object","properties":{
 "id":{"type":"string","description":"Short stable id (e.g. h1). Reuse the same id for the same hypothesis in every step, even if you reword it."},
 "statement":{"type":"string"},
+"metric_claim":` + metricClaimSchema + `,
 "category":{"type":"string","enum":["trigger","root_cause","contributing_factor","detection_gap","recovery_gap"]},
 "status":{"type":"string","enum":["VERIFIED","REFUTED","UNVERIFIED"]},
 "confidence_estimate":{"type":"number","minimum":0,"maximum":1,"description":"Probability that the hypothesis is true, given the evidence so far. Always give one."},
@@ -375,6 +383,12 @@ func (a Assembler) Build(in ReasoningInput, alias string) (gw.Request, PromptMan
 			body = strings.TrimSpace(body + "\nnote: " + o.Note)
 		}
 		limit := obsBudget[i]
+		if in.observationLimit > 0 {
+			limit = min(limit, in.observationLimit)
+		}
+		if o.Outcome != "ok" || o.Verification != nil || o.SideEffect || strings.Contains(body, `"conflict"`) || strings.Contains(body, `"contradictions"`) || strings.Contains(body, `"target_uid"`) {
+			limit = len(body)
+		}
 		truncated := ""
 		if len(body) > limit {
 			cut := limit
@@ -527,6 +541,8 @@ func (a Assembler) Build(in ReasoningInput, alias string) (gw.Request, PromptMan
 	canon, _ := json.Marshal(req)
 	man.RenderedRequestHash = artifact.Hash(canon)
 	man.TokenEstimate = gw.EstimateTokens(req)
+	aj, _ := json.Marshal(system)
+	man.SectionTokens = map[string]int64{"A": int64(len(aj)+2) / 3, "B": int64(len(bj)+2) / 3, "C": int64(len(cj)+2) / 3, "D": int64(len(dj)+2) / 3}
 	man.CachePartitionRef = artifact.Hash([]byte(in.TenantKey() + "|" + man.SectionHashes["A"] + "|" + man.SectionHashes["B"]))
 	return req, man
 }

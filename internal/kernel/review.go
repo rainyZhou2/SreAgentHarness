@@ -55,7 +55,7 @@ func conclusionClaims(d domain.Decision, refs *cognitive.RefSet) ([]verify.Claim
 		if id == "" {
 			id = fmt.Sprintf("h%d", i+1)
 		}
-		claims = append(claims, verify.Claim{ID: id, Kind: "hypothesis", Statement: h.Statement, Status: st,
+		claims = append(claims, verify.Claim{Required: true, Metric: h.Metric, ID: id, Kind: "hypothesis", Statement: h.Statement, Status: st,
 			Supports: resolve(h.Supports), Refutes: resolve(h.Refutes)})
 	}
 	verified := false
@@ -65,7 +65,7 @@ func conclusionClaims(d domain.Decision, refs *cognitive.RefSet) ([]verify.Claim
 		verified = st == "VERIFIED"
 		if st == "VERIFIED" || st == "REFUTED" {
 			stmt := strings.TrimSpace("expected: " + v.Expected + "; observed: " + v.Observed)
-			claims = append(claims, verify.Claim{ID: "verification", Kind: "verification", Statement: stmt, Status: st,
+			claims = append(claims, verify.Claim{Required: true, Metric: v.Metric, ID: "verification", Kind: "verification", Statement: stmt, Status: st,
 				Supports: resolve(d.EvidenceRefs)})
 		}
 	}
@@ -82,24 +82,18 @@ func conclusionEvidence(in cognitive.ReasoningInput) map[string]verify.Evidence 
 			text = strings.TrimSpace(text + "\nnote: " + o.Note)
 		}
 		r := cognitive.ObsPartRef(o.StepSeq, o.Part)
-		ev[r] = verify.Evidence{Ref: r, Kind: "observation", OK: o.Outcome == "ok", Text: o.Tool + " → " + text}
+		item := verify.ObservationEvidence(o, in.Time)
+		item.Ref, item.Text = r, o.Tool+" → "+text
+		ev[r] = item
 		if o.Part > 0 {
-			// A batch step cited as a whole: all of its calls, ok if any is.
+
 			whole := cognitive.ObsRef(o.StepSeq)
-			cur := ev[whole]
+			cur, exists := ev[whole]
 			cur.Ref, cur.Kind = whole, "observation"
-			cur.OK = cur.OK || o.Outcome == "ok"
+			cur.OK = (!exists || cur.OK) && item.OK
+			cur.Mismatch = cur.Mismatch || item.Mismatch
 			cur.Text = strings.TrimSpace(cur.Text + "\n[" + r + "] " + o.Tool + " → " + text)
 			ev[whole] = cur
-		}
-	}
-	for i := int64(1); i < in.CompactedBefore; i++ {
-		// Compacted steps (and their batch parts) are judged on the summary.
-		for k := 0; k <= MaxBatchParts; k++ {
-			r := cognitive.ObsPartRef(i, k)
-			if _, ok := ev[r]; !ok {
-				ev[r] = verify.Evidence{Ref: r, Kind: "observation", OK: true, Text: "(summarized) " + in.Summary}
-			}
 		}
 	}
 	for _, e := range in.Evidence {
@@ -139,11 +133,15 @@ func (w *Worker) reviewConclusion(ctx context.Context, lease domain.Lease, in co
 	}
 	vctx, cancel := context.WithTimeout(ctx, w.verifyTimeout())
 	defer cancel()
-	v := w.cfg.Verifier.Bind(gw.Scope{TenantID: lease.TenantID, RunID: lease.RunID, WorkID: lease.WorkID,
+	v := w.cfg.Verifier.Bind(gw.Scope{Purpose: "review", RunBudgetMicros: in.Call.RunBudgetMicros, TenantID: lease.TenantID, RunID: lease.RunID, WorkID: lease.WorkID,
 		Subject: lease.Subject, Environment: lease.Environment, StepID: lease.StepID,
 		StepAttemptID: lease.AttemptID, WorkerID: w.cfg.ID, FenceToken: lease.FenceToken,
 		ContextSnapshotID: lease.ContextSnapshotID})
 	rep := v.Verify(vctx, in.Goal, claims, conclusionEvidence(in), verified)
+	if len(in.Progress.OpenConflicts) > 0 && rep.Verdict == verify.Supported {
+		rep.Verdict = verify.Insufficient
+		rep.Claims = append(rep.Claims, verify.ClaimResult{ClaimID: "conflicts", Kind: "verification", Required: true, Checker: "source_conflict", Verdict: verify.Insufficient, CounterEvidence: in.Progress.OpenConflicts, Reason: "unresolved source conflict requires independent review"})
+	}
 	if c := d.Consistency; c != nil {
 		rep.Agreement, rep.Alternatives = c.Agreement, c.Alternatives
 		if c.Agreement > 0 && c.Agreement < w.minAgreement() && rep.Verdict == verify.Supported {
@@ -225,7 +223,7 @@ func verifierThought(rep verify.Report) *domain.Thought {
 	claims := make([]map[string]any, 0, len(rep.Claims))
 	for _, c := range rep.Claims {
 		claims = append(claims, map[string]any{"id": c.ClaimID, "kind": c.Kind, "status": c.Status,
-			"verdict": c.Verdict, "checker": c.Checker, "reason": truncate(c.Reason, 300)})
+			"verdict": c.Verdict, "required": c.Required, "evidence": c.Evidence, "counter_evidence": c.CounterEvidence, "rule_verdict": c.RuleVerdict, "checker": c.Checker, "reason": truncate(c.Reason, 300)})
 	}
 	attrs := map[string]any{reasoning.CheckerAttr: reasoning.IndependentChecker, "verdict": rep.Verdict,
 		"checker_layers": rep.Checker, "claims": claims}

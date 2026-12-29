@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,17 +32,22 @@ type LLM struct {
 func (l *LLM) Name() string { return "llm:" + l.Alias }
 
 func (l *LLM) Decide(ctx context.Context, in ReasoningInput) (domain.Decision, error) {
-	req, man := l.Assembler.Build(in, l.Alias)
+	in.Skills = slices.DeleteFunc(slices.Clone(in.Skills), func(s Skill) bool { return len(s.ModelCompat) > 0 && !slices.Contains(s.ModelCompat, l.Alias) })
 	dataClass := ""
 	if in.Time != nil {
 		dataClass = in.Time.DataClass
 	}
-	scope := gw.Scope{TenantID: in.Call.TenantID, RunID: in.Call.RunID, WorkID: in.Call.WorkID,
+	purpose, ordinal := "reason", in.Call.RepairNo
+	if in.Call.SampleNo > 0 {
+		purpose, ordinal = "sample", in.Call.SampleNo
+	}
+	scope := gw.Scope{Purpose: purpose, Ordinal: ordinal, RunBudgetMicros: in.Call.RunBudgetMicros, TenantID: in.Call.TenantID, RunID: in.Call.RunID, WorkID: in.Call.WorkID,
 		Subject: in.Call.Subject, Environment: in.Call.Environment, DataClass: dataClass, StepID: in.Call.StepID,
 		StepAttemptID: in.Call.AttemptID, WorkerID: in.Call.WorkerID, FenceToken: in.Call.FenceToken,
 		ContextSnapshotID: in.ContextSnapshotID, Priority: in.Call.Priority}
-	if ep, err := l.Gateway.Resolve(req, scope); err == nil {
-		man.ChatTemplateVersion = ep.ChatTemplateVersion
+	req, man, err := l.prepare(in, scope)
+	if err != nil {
+		return domain.Decision{}, err
 	}
 	mj, _ := json.Marshal(man)
 	manRef, _, err := l.Artifacts.Put(ctx, in.Call.TenantID, "prompt-manifest", mj)
@@ -154,8 +160,6 @@ type InvalidOutputError struct{ Err error }
 func (e *InvalidOutputError) Error() string { return "unusable response: " + e.Err.Error() }
 func (e *InvalidOutputError) Unwrap() error { return e.Err }
 
-// mapGatewayError turns gateway failures into kernel failure classes. A model
-// call has no external side effect, so anything retryable is a plain retry.
 func mapGatewayError(err error) error {
 	ge, ok := gw.AsError(err)
 	if !ok {

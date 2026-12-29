@@ -38,6 +38,7 @@ func SelfConsistency(ctx context.Context, s Strategy, in ReasoningInput, first d
 	samples := []domain.Decision{first}
 	var ids []string
 	for i := 1; i < n && ctx.Err() == nil; i++ {
+		in.Call.SampleNo = i
 		d, err := draw(ctx, in)
 		if err != nil || Validate(d) != nil || d.Kind != domain.DecisionFinal {
 			continue

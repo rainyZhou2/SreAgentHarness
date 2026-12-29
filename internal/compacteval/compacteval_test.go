@@ -50,3 +50,47 @@ func TestLLMInputCoversDeepFacts(t *testing.T) {
 		t.Errorf("citations must survive: %.2f", s.CitationsKept)
 	}
 }
+
+type shortSummary struct{}
+
+func (shortSummary) Generate(context.Context, gw.Scope, gw.Request, gw.Sink) (gw.Response, error) {
+	return gw.Response{Text: "inconclusive"}, nil
+}
+
+func TestRestoredEvidenceCannotRaiseOriginalRecall(t *testing.T) {
+	c := &kernel.LLMCompactor{Gateway: shortSummary{}, Alias: "x"}
+	rs := Run(t.Context(), c, DefaultCases())
+	s := Summarize(rs)
+	if s.FactRecall != 0 || s.CitationsKept != 0 {
+		t.Fatalf("repaired summary counted as raw: %+v", s)
+	}
+}
+
+func TestEarlyLeakAndFallbackAreNotHiddenByLastRound(t *testing.T) {
+	s := Summarize([]Result{{Leaked: []string{"leak"}}, {FactRecall: 1}})
+	if !s.Failed(true) || s.Leaks != 1 {
+		t.Fatal(s)
+	}
+	s = Summarize([]Result{{Fallback: "MODEL_FAILED", ModelCalled: true}, {FactRecall: 1, ModelCalled: true}})
+	if !s.Failed(true) || s.Measured != 1 || s.ModelCalls != 2 || s.Fallbacks != 1 {
+		t.Fatal(s)
+	}
+	s = Summarize([]Result{{Fallback: "NO_GATEWAY", HasCoverage: true, InputCoverage: 1}})
+	if s.Failed(false) || s.Measured != 0 || s.ModelCalls != 0 || !s.HasCoverage {
+		t.Fatal(s)
+	}
+}
+
+func TestFinalContextIncludesSafetyAfterModelOmission(t *testing.T) {
+	c := &kernel.LLMCompactor{Gateway: shortSummary{}, Alias: "x"}
+	for _, r := range Run(t.Context(), c, DefaultCases()) {
+		if r.Case != "action-uncertainty" {
+			continue
+		}
+		if r.Final == nil || r.Final.SafetyFacts != 4 || len(r.Final.MissingSafety) != 0 || r.Final.BeforeTokens <= 0 || r.Final.AfterTokens <= 0 || r.CitationsKept != 0 || r.Restored == nil || r.Restored.CitationsKept != 1 {
+			t.Fatalf("unexpected measurement %+v", r)
+		}
+		return
+	}
+	t.Fatal("no action-uncertainty case")
+}

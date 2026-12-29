@@ -24,7 +24,8 @@ func (w *Worker) revalidateMemorySearches(ctx context.Context, lease domain.Leas
 			Hits    []json.RawMessage `json:"hits"`
 			Note    string            `json:"note"`
 		}
-		if err := json.Unmarshal(o.Content, &result); err != nil {
+		invalid := json.Unmarshal(o.Content, &result) != nil || o.Artifact != nil
+		if invalid {
 			result.Hits = nil
 		}
 		kept := make([]json.RawMessage, 0, len(result.Hits))
@@ -45,6 +46,10 @@ func (w *Worker) revalidateMemorySearches(ctx context.Context, lease domain.Leas
 					kept = append(kept, raw)
 				}
 			}
+		}
+		if invalid || len(kept) != len(result.Hits) {
+			o.Artifact = nil
+			in.Summary = (CompactInput{}).Finalize("", in.Summary)
 		}
 		result.Hits = kept
 		result.Note = "Past experience, not current evidence. Only currently recallable versions are shown; verify before relying on them."

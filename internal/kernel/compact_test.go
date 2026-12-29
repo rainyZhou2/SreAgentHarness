@@ -53,3 +53,42 @@ func TestCompactKeepsHandleVerdictAndWithholdsInjection(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactionPreservesActionStatesAcrossRounds(t *testing.T) {
+	var summary string
+	for i, outcome := range []string{"blocked", "in_progress", "unknown", "ok"} {
+		in := CompactInput{IsSideEffecting: func(string) bool { return true }, Observations: []domain.Observation{{StepSeq: int64(i + 1), Tool: "apply", Outcome: outcome, Args: json.RawMessage(`{"uid":9007199254740993}`)}}}
+		summary = in.Finalize("shortened", summary)
+	}
+	for _, want := range []string{
+		`obs:step1: apply was NOT executed successfully (blocked) with {"uid":9007199254740993}`,
+		`obs:step2: apply is still in progress with {"uid":9007199254740993}`,
+		`obs:step3: apply has an unknown outcome with {"uid":9007199254740993}`,
+		`obs:step4: side-effecting apply WAS executed with {"uid":9007199254740993}`,
+	} {
+		if strings.Count(summary, want) != 1 {
+			t.Fatalf("lost or repeated %q in %s", want, summary)
+		}
+	}
+}
+
+func TestHistorySeparatesUnknownEffectsFromDenials(t *testing.T) {
+	for status, want := range map[domain.StepStatus]string{domain.StepUnknown: "unknown", domain.StepRunning: "in_progress", domain.StepSkipped: "blocked", domain.StepFailed: "failed"} {
+		if got := status.ObservationOutcome(); got != want {
+			t.Fatalf("%s: %s", status, got)
+		}
+	}
+}
+
+func TestCompactionPreservesStructuredMetricAcrossRounds(t *testing.T) {
+	sample := json.RawMessage(`{"target_uid":"pod-old","cluster":"west","metric":"queue","aggregation":"p95","unit":"ms","dimensions":{"service":"api"},"start":"2026-01-01T00:00:00Z","end":"2026-01-01T00:01:00Z","complete":true,"value":75,"conflict":true}`)
+	summary := CompactInput{Observations: []domain.Observation{{StepSeq: 1, Tool: "read", Outcome: "ok", Content: sample}}, IsSideEffecting: func(string) bool { return false }}.Finalize("excerpt", "")
+	for i := 0; i < 4; i++ {
+		summary = (CompactInput{}).Finalize("new", summary)
+	}
+	for _, want := range []string{"obs:step1", "pod-old", "p95", "west", "ms", "2026-01-01T00:01:00Z", "75", "conflict"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("lost %s in %s", want, summary)
+		}
+	}
+}

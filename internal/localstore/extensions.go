@@ -2,6 +2,8 @@ package localstore
 
 import (
 	"context"
+	"fmt"
+	"slices"
 
 	"go-sre-harness/internal/extensions"
 )
@@ -16,6 +18,13 @@ func (s *Store) ListExtensions(ctx context.Context, tenantID string) ([]extensio
 	var out []extensions.Record
 	for _, r := range s.extensions {
 		if tenantID == "" || r.TenantID == tenantID {
+			if tenantID == "" && r.Kind == extensions.KindSkill {
+				meta, err := extensions.SkillMetadata(r)
+				if err != nil {
+					return nil, err
+				}
+				r = meta
+			}
 			out = append(out, r)
 		}
 	}
@@ -84,3 +93,31 @@ func (s *Store) SetToolEnabled(ctx context.Context, tenantID, name string, enabl
 }
 
 var _ extensions.Store = (*Store)(nil)
+
+func (s *Store) SkillRecords(ctx context.Context, tenant string, names []string) ([]extensions.Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []extensions.Record
+	for _, r := range s.extensions {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.TenantID != tenant || r.Kind != extensions.KindSkill || !r.Enabled {
+			continue
+		}
+		if names == nil {
+			metadata, err := extensions.SkillMetadata(r)
+			if err != nil {
+				return nil, err
+			}
+			r = metadata
+		} else if !slices.Contains(names, r.Name) {
+			continue
+		}
+		if len(out) >= 1024 {
+			return nil, fmt.Errorf("skill directory exceeds 1024 records")
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}

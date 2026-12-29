@@ -75,9 +75,9 @@ func fillTimeArgs(desc *tools.Descriptor, args json.RawMessage, gc *domain.GoalC
 	if !ok {
 		return args
 	}
-	var m map[string]any
+	var m map[string]json.RawMessage
 	if len(args) == 0 {
-		m = map[string]any{}
+		m = map[string]json.RawMessage{}
 	} else if err := json.Unmarshal(args, &m); err != nil || m == nil {
 		return args
 	}
@@ -86,10 +86,10 @@ func fillTimeArgs(desc *tools.Descriptor, args json.RawMessage, gc *domain.GoalC
 		if name == "" {
 			return
 		}
-		if v, present := m[name]; present && v != nil && v != "" {
+		if v, present := m[name]; present && v != nil && string(v) != "null" && string(v) != `""` {
 			return
 		}
-		m[name] = formatTime(t, ta.Format)
+		m[name] = mustJSON(formatTime(t, ta.Format))
 		changed = true
 	}
 	set(ta.Start, start)

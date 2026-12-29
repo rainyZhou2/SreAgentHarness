@@ -760,15 +760,19 @@ func (s *Store) SnapshotKVVersions(ctx context.Context, tenantID, snapshotID str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := map[string]int64{}
-	runID := s.snapshots[snapshotID]
-	for k, v := range s.kv {
+	runID, ok := s.snapshots[snapshotID]
+	if !ok || tenantID == "" || s.runs[runID].TenantID != tenantID {
+		return nil, domain.ErrNotFound
+	}
+	at := now()
+	for _, v := range s.kv {
 		if v.Key.TenantID != tenantID || v.Key.Scope != "run" {
 			continue
 		}
-		if runID != "" && v.Key.OwnerID != runID {
+		if v.Key.OwnerID != runID || v.Deleted || v.ExpiresAt != nil && !at.Before(*v.ExpiresAt) {
 			continue
 		}
-		out[k] = v.Version
+		out[v.Key.Name] = v.Version
 	}
 	return out, nil
 }

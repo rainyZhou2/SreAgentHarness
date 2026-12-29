@@ -29,7 +29,7 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	alias := fs.String("alias", "sre-reasoning", "model alias used for summaries")
 	asJSON := fs.Bool("json", false, "machine-readable output")
 	runs := fs.Int("runs", 1, "repeat the model-backed compactor this many times (shows variance)")
-	if fs.Parse(args) != nil {
+	if fs.Parse(args) != nil || fs.NArg() != 0 || *runs < 1 || *runs > 100 {
 		return 2
 	}
 	_, _ = localapp.LoadEnvFile(*data)
@@ -52,25 +52,36 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	det := compacteval.Run(ctx, kernel.DeterministicCompactor{}, cases)
 	rows := []row{{Compactor: "deterministic", Summary: compacteval.Summarize(det), Cases: det}}
 
-	llm := row{Compactor: "llm:" + *alias, ModelCalled: real}
+	llm := row{Compactor: "llm:" + *alias}
 	for i := 0; i < max(*runs, 1); i++ {
 		c := &kernel.LLMCompactor{Alias: *alias, Log: log}
 		if real {
 			c.Gateway = g
 		}
-		llm.Cases = compacteval.Run(ctx, c, cases)
-		llm.Runs = append(llm.Runs, compacteval.Summarize(llm.Cases))
+		round := compacteval.Run(ctx, c, cases)
+		llm.Cases = append(llm.Cases, round...)
+		llm.Runs = append(llm.Runs, compacteval.Summarize(round))
 		if !real {
 			break // nothing varies without a model
 		}
 	}
-	llm.Summary = llm.Runs[len(llm.Runs)-1]
+	llm.Summary = compacteval.Summarize(llm.Cases)
+	llm.ModelCalled = llm.Summary.ModelCalls > 0
 	rows = append(rows, llm)
 
+	exit := 0
+	if rows[0].Summary.Failed(false) || llm.Summary.Failed(real) {
+		exit = 1
+	}
 	if *asJSON {
-		b, _ := json.MarshalIndent(map[string]any{"model_configured": real, "results": rows}, "", "  ")
-		fmt.Fprintln(stdout, string(b))
-		return 0
+		b, err := json.MarshalIndent(map[string]any{"model_configured": real, "results": rows}, "", "  ")
+		if err != nil {
+			return 1
+		}
+		if _, err := fmt.Fprintln(stdout, string(b)); err != nil {
+			return 1
+		}
+		return exit
 	}
 	pct := func(v float64) string { return fmt.Sprintf("%3.0f%%", v*100) }
 	fmt.Fprintf(stdout, "%-18s %12s %15s %10s %12s %6s\n", "compactor", "fact recall", "model input", "citations", "size ratio", "leaks")
@@ -79,11 +90,11 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 		if r.Summary.HasCoverage {
 			cov = pct(r.Summary.InputCoverage)
 		}
-		if r.Compactor != "deterministic" && !r.ModelCalled {
+		if r.Summary.Measured == 0 {
 			recall = "n/a"
 		}
 		cite, ratio := pct(r.Summary.CitationsKept), fmt.Sprintf("%.0f%%", r.Summary.Ratio*100)
-		if r.Compactor != "deterministic" && !r.ModelCalled {
+		if r.Summary.Measured == 0 {
 			cite, ratio = "n/a", "n/a" // the fallback's numbers, not the model's
 		}
 		fmt.Fprintf(stdout, "%-18s %12s %15s %10s %12s %6d\n", r.Compactor, recall, cov, cite, ratio, r.Summary.Leaks)
@@ -92,7 +103,7 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	if !real {
 		fmt.Fprintln(stdout, "\nno model is configured, so the model-backed compactor was NOT run: its recall is not measured. Run `harness local init`")
 		fmt.Fprintln(stdout, "(or set ANTHROPIC_API_KEY / GEMINI_API_KEY / HARNESS_OPENAI_BASE_URL) and re-run to measure it.")
-	} else if len(llm.Runs) > 1 {
+	} else if len(llm.Runs) > 1 && llm.Summary.Fallbacks == 0 && llm.Summary.Errors == 0 {
 		lo, hi := llm.Runs[0].FactRecall, llm.Runs[0].FactRecall
 		for _, s := range llm.Runs {
 			lo, hi = min(lo, s.FactRecall), max(hi, s.FactRecall)
@@ -113,17 +124,15 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 			if len(c.Leaked) > 0 {
 				miss += "  LEAKED: " + fmt.Sprint(c.Leaked)
 			}
-			if r.Compactor != "deterministic" && !r.ModelCalled {
-				fmt.Fprintf(stdout, "  %-18s %-22s model input %s\n", r.Compactor, c.Case, pct(c.InputCoverage))
+			if c.Final != nil {
+				fmt.Fprintf(stdout, "  %-18s %-22s context ~%d to ~%d tokens, safety facts %d/%d\n", r.Compactor, c.Case, c.Final.BeforeTokens, c.Final.AfterTokens, c.Final.SafetyFacts-len(c.Final.MissingSafety), c.Final.SafetyFacts)
+			}
+			if c.Fallback != "" {
+				fmt.Fprintf(stdout, "  %-18s %-22s model input %s (%s)\n", r.Compactor, c.Case, pct(c.InputCoverage), c.Fallback)
 				continue
 			}
 			fmt.Fprintf(stdout, "  %-18s %-22s recall %s%s\n", r.Compactor, c.Case, pct(c.FactRecall), miss)
 		}
 	}
-	for _, r := range rows {
-		if r.Summary.Leaks > 0 || r.Summary.Errors > 0 {
-			return 1 // a leak or an error is a failure, not a score
-		}
-	}
-	return 0
+	return exit
 }

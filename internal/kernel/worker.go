@@ -557,6 +557,8 @@ func classify(err error, st *execState, cancelRequested, deadline, shutdown, sel
 	case shutdown && !cancelRequested:
 		// Stopping a worker is not the step's fault: another worker retries it.
 		return domain.StepFailure{Class: domain.FailRetryable, Code: "WORKER_SHUTDOWN", Message: msg}
+	case errors.Is(err, cognitive.ErrContextHandoff):
+		return domain.StepFailure{Class: domain.FailPermanent, Code: "CONTEXT_HANDOFF_REQUIRED", Message: msg}
 	case errors.Is(err, domain.ErrNotDispatched) && !deadline && !cancelRequested:
 		return domain.StepFailure{Class: domain.FailPermanent, Code: "TOOL_REJECTED_BEFORE_DISPATCH", Message: msg}
 	case cancelRequested && st.dispatched:
@@ -697,6 +699,21 @@ func (w *Worker) startHeartbeat(lease domain.Lease, cancel context.CancelFunc, v
 // ---------- executors ----------
 
 func (w *Worker) execute(ctx context.Context, lease domain.Lease, st *execState) (domain.StepSuccess, error) {
+	if lease.ParentRunID != "" && lease.FlowDepth > 0 {
+		var g goalDoc
+		if err := w.get(ctx, lease.TenantID, lease.GoalRef, &g); err != nil {
+			return domain.StepSuccess{}, err
+		}
+		if g.Flow != nil && g.Flow.Deadline != nil && (lease.Deadline.IsZero() || g.Flow.Deadline.Before(lease.Deadline)) {
+			lease.Deadline = *g.Flow.Deadline
+			if !time.Now().Before(lease.Deadline) {
+				return domain.StepSuccess{}, fmt.Errorf("flow child deadline exceeded: %w", domain.ErrNotDispatched)
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, lease.Deadline)
+			defer cancel()
+		}
+	}
 	switch lease.Kind {
 	case domain.StepReason:
 		return w.executeReason(ctx, lease, st)
@@ -752,17 +769,19 @@ type goalDoc struct {
 // flowNodeGoal is stored in a child run's goal artifact. It carries the DSL
 // node's role, prompt, tool subset and, for subflows, the nested spec.
 type flowNodeGoal struct {
-	ID         string         `json:"id"`
-	Type       string         `json:"type"`
-	Role       string         `json:"role,omitempty"`
-	Prompt     string         `json:"prompt,omitempty"`
-	Tools      []string       `json:"tools,omitempty"`
-	ModelAlias string         `json:"model_alias,omitempty"`
-	MaxSteps   int            `json:"max_steps,omitempty"`
-	Tool       string         `json:"tool,omitempty"`
-	Args       map[string]any `json:"args,omitempty"`
-	Input      map[string]any `json:"input,omitempty"`
-	Subflow    *flow.Spec     `json:"subflow,omitempty"`
+	MaxInputTokens int            `json:"max_input_tokens,omitempty"`
+	Deadline       *time.Time     `json:"deadline,omitempty"`
+	ID             string         `json:"id"`
+	Type           string         `json:"type"`
+	Role           string         `json:"role,omitempty"`
+	Prompt         string         `json:"prompt,omitempty"`
+	Tools          []string       `json:"tools,omitempty"`
+	ModelAlias     string         `json:"model_alias,omitempty"`
+	MaxSteps       int            `json:"max_steps,omitempty"`
+	Tool           string         `json:"tool,omitempty"`
+	Args           map[string]any `json:"args,omitempty"`
+	Input          map[string]any `json:"input,omitempty"`
+	Subflow        *flow.Spec     `json:"subflow,omitempty"`
 }
 
 func (w *Worker) put(ctx context.Context, tenantID, kind string, v any) (string, string, error) {
@@ -801,12 +820,12 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	}
 	rules = rules.WithToolApproval(in.Time)
 	limits := w.loopLimits(rules)
-	loops := newLoopState(in.Calls)
+	loops := newLoopState(in.Calls, lease)
 	bud := w.budget(ctx, lease, limits)
 	kernelStop, mustConclude := w.loopAdvisories(&in, bud, loops, limits)
 	stalled := limits.stall > 0 && loops.stall >= limits.stall
 	leader, converged := convergence(in.Ledger)
-	if converged && !in.ForceConclude {
+	if converged && !in.ForceConclude && len(in.Progress.OpenConflicts) == 0 {
 		// Adaptive stop: the ledger settled before the step budget did.
 		in.Advisories = append(in.Advisories, fmt.Sprintf("Hypothesis %s is VERIFIED with high confidence and no competing hypothesis is open. Conclude now unless one more check could still change the answer.", leader))
 	}
@@ -830,7 +849,7 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	}
 	canon, _ := json.Marshal(in)
 	contextHash := artifact.Hash(canon)
-	in.Call = cognitive.CallScope{TenantID: lease.TenantID, RunID: lease.RunID, WorkID: lease.WorkID,
+	in.Call = cognitive.CallScope{RunBudgetMicros: limits.maxCostMicros, TenantID: lease.TenantID, RunID: lease.RunID, WorkID: lease.WorkID,
 		Subject: lease.Subject, Environment: lease.Environment, StepID: lease.StepID,
 		AttemptID: lease.AttemptID, WorkerID: lease.WorkerID, FenceToken: lease.FenceToken}
 
@@ -867,7 +886,8 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 		alias, why := w.modelAlias(in, stalled, converged)
 		strat, tier = withAlias(base, alias), why
 	}
-	in.OnToolCall = w.speculator(ctx, lease, rules, in, visible, loops, limits)
+	var starts atomic.Int32
+	in.OnToolCall = w.speculator(ctx, lease, rules, in, visible, loops, limits, &starts)
 	mark = st.phases.since("context", mark)
 	var decision domain.Decision
 	var repairs []string
@@ -888,6 +908,7 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 			// Tell the model what was wrong instead of re-asking blindly.
 			repairs = append(repairs, truncate(problem, 300))
 			in.Repair = problem
+			in.Call.RepairNo = len(repairs)
 			w.loopEvent("repair")
 		}
 		if err == nil && w.cfg.ConclusionSamples > 1 && cognitive.Validate(decision) == nil {
@@ -899,6 +920,9 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	if err != nil {
 		return domain.StepSuccess{}, err
 	}
+	if ctx.Err() != nil {
+		return domain.StepSuccess{}, ctx.Err()
+	}
 	if err := cognitive.Validate(decision); err != nil {
 		// Malformed model output: retry the reasoning, never execute it (§31.3).
 		return domain.StepSuccess{}, domain.Retryable(fmt.Errorf("invalid decision: %w", err), 0)
@@ -907,6 +931,17 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 		// The agent was told to conclude and still asked for a tool.
 		kernelStop = mustConclude
 		decision = kernelConclusion(in, kernelStop)
+	}
+	p := progress{EvidenceProgress: in.Progress, observed: in.ObservedSinceDecision}
+	var cost *int64
+	if bud.measured {
+		cost = &bud.usage.CostMicros
+	}
+	p.finish(in.PreviousProgress, in.Ledger, decision.Hypotheses, cost)
+	decision.Progress = &p.EvidenceProgress
+	decision.Speculations = int(starts.Load())
+	if p.ShadowAction != "" {
+		w.loopEvent("shadow_" + p.ShadowAction)
 	}
 	decision.SchemaVersion = 1
 	decision.ContextSnapshotID = lease.ContextSnapshotID
@@ -923,12 +958,19 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 		return domain.StepSuccess{}, err
 	}
 	res := domain.StepSuccess{OutputRef: outRef, OutputHash: outHash, ArtifactKind: "decision", ContextHash: contextHash}
+	if in.PinSkills {
+		ref, _, err := w.put(ctx, lease.TenantID, "skill-set", skillSet{RunID: lease.RunID, Skills: in.Skills})
+		if err != nil {
+			return domain.StepSuccess{}, err
+		}
+		res.KVWrites = append(res.KVWrites, domain.KVWrite{Key: domain.KVKey{TenantID: lease.TenantID, Scope: "run", OwnerID: lease.RunID, Name: skillPinKey}, Data: mustJSON(ref), SchemaID: "skill-set/v1"})
+	}
 	if factsWrite != nil {
 		res.KVWrites = append(res.KVWrites, *factsWrite)
 	}
 	var unresolvedRefs int
 	res.Thoughts, res.Capabilities, unresolvedRefs = reasonTrace(decision, in, lease.TenantID, cal)
-	summary := map[string]any{"decision_kind": decision.Kind, "intent": decision.Intent, "reason_summary": truncate(decision.ReasonSummary, 500),
+	summary := map[string]any{"progress": decision.Progress, "decision_kind": decision.Kind, "intent": decision.Intent, "reason_summary": truncate(decision.ReasonSummary, 500),
 		"hypotheses": len(decision.Hypotheses), "thoughts": len(res.Thoughts), "capabilities": len(res.Capabilities)}
 	if unresolvedRefs > 0 {
 		summary["unresolved_refs"] = unresolvedRefs
@@ -1042,7 +1084,15 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 	call := *decision.Tool
 	// Follow-up markers are kernel-owned; a model decision never carries one.
 	call.Followup = nil
-	if why := loops.refuse(call, limits.maxRepeats); why != "" {
+	var reg *tools.Descriptor
+	if t, ok := w.tools.LookupFor(lease.TenantID, call.Name); ok {
+		d := t.Descriptor()
+		reg = &d
+	}
+	// Missing time-range arguments come from the run's pinned time context,
+	// so the approved call names a concrete range.
+	call.Args = fillTimeArgs(reg, call.Args, in.Time)
+	if why := loops.refuse(call, reg, limits.maxRepeats); why != "" {
 		step, err := w.refusedStep(ctx, lease, call, why)
 		if err != nil {
 			return domain.StepSuccess{}, err
@@ -1056,14 +1106,6 @@ func (w *Worker) executeReason(ctx context.Context, lease domain.Lease, st *exec
 		res.Summary = mustJSON(summary)
 		return res, nil
 	}
-	var reg *tools.Descriptor
-	if t, ok := w.tools.LookupFor(lease.TenantID, call.Name); ok {
-		d := t.Descriptor()
-		reg = &d
-	}
-	// Missing time-range arguments come from the run's pinned time context,
-	// so the approved call names a concrete range.
-	call.Args = fillTimeArgs(reg, call.Args, in.Time)
 	callRef, callHash, err := w.put(ctx, lease.TenantID, "tool-input", call)
 	if err != nil {
 		return domain.StepSuccess{}, err
@@ -1162,23 +1204,10 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 	}
 	in.Goal = g.Goal
 	in.Time = g.Context
-	if g.Context != nil && (g.Context.ReadOnly || g.Context.ToolsRestricted) {
-		filtered := make([]tools.Descriptor, 0, len(visible))
-		for _, t := range visible {
-			if g.Context.ReadOnly && t.Risk.HasSideEffects() {
-				continue
-			}
-			if g.Context.ToolsRestricted && t.Name != LoadToolsName && !g.Context.ToolAllowed(t.Name) {
-				continue
-			}
-			filtered = append(filtered, t)
-		}
-		visible = filtered
-		in.Tools = visible
-	}
+	in.Tools = g.catalog(visible)
 	if g.Flow != nil {
 		in.FlowNode = &cognitive.FlowNode{
-			ID: g.Flow.ID, Type: g.Flow.Type, Role: g.Flow.Role, Prompt: g.Flow.Prompt,
+			MaxInputTokens: g.Flow.MaxInputTokens, ID: g.Flow.ID, Type: g.Flow.Type, Role: g.Flow.Role, Prompt: g.Flow.Prompt,
 			Tools: g.Flow.Tools, ModelAlias: g.Flow.ModelAlias, MaxSteps: g.Flow.MaxSteps,
 			Tool: g.Flow.Tool, Args: g.Flow.Args, Input: g.Flow.Input,
 		}
@@ -1192,25 +1221,11 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 			}
 			in.Instructions = instr
 		}
-		if len(g.Flow.Tools) > 0 {
-			allowed := make(map[string]bool, len(g.Flow.Tools))
-			for _, t := range g.Flow.Tools {
-				allowed[t] = true
-			}
-			filtered := make([]tools.Descriptor, 0, len(visible))
-			for _, t := range visible {
-				if allowed[t.Name] {
-					filtered = append(filtered, t)
-				}
-			}
-			visible = filtered
-			in.Tools = visible
-		}
 		if g.Flow.MaxSteps > 0 && (in.MaxSteps == 0 || g.Flow.MaxSteps < in.MaxSteps) {
 			in.MaxSteps = g.Flow.MaxSteps
 		}
 	}
-	if rules.CapabilityMap && w.cfg.CapabilityMap != nil && g.Flow == nil {
+	if rules.CapabilityMap && w.cfg.CapabilityMap != nil && g.Flow == nil && !g.restricted() {
 		lines, mapErr := w.cfg.CapabilityMap.CapabilityMap(ctx, lease.TenantID, in.Goal, 5)
 		if mapErr != nil {
 			w.log.Warn("capability map", "err", mapErr)
@@ -1228,8 +1243,16 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 	for _, s := range history {
 		if s.Kind == domain.StepReason && s.Status == domain.StepSucceeded && s.OutputRef != nil {
 			var d domain.Decision
-			if err := w.get(ctx, lease.TenantID, *s.OutputRef, &d); err == nil {
+			if err := w.get(ctx, lease.TenantID, *s.OutputRef, &d); err != nil {
+				return in, err
+			} else {
+				in.Speculations += d.Speculations
 				ledger.add(s.Seq, d.Hypotheses)
+				if d.Progress != nil {
+					in.PreviousProgress = *d.Progress
+				} else {
+					in.PreviousProgress = domain.EvidenceProgress{Step: s.Seq}
+				}
 				if len(d.Notes) > 0 {
 					noteWrites = append(noteWrites, stepNotes{seq: s.Seq, ops: d.Notes})
 				}
@@ -1255,14 +1278,14 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 			}
 			for _, o := range parts {
 				in.Observations = append(in.Observations, o)
-				in.Calls = append(in.Calls, cognitive.CallRecord{Step: s.Seq, Key: callKey(o.Tool, o.Args),
+				in.Calls = append(in.Calls, cognitive.CallRecord{Step: s.Seq, Key: scopedCallKey(lease, o.Tool, o.ToolVersion, o.Args),
 					Outcome: o.Outcome, ResultHash: resultHash(o)})
 			}
 			continue
 		}
 		obs := domain.Observation{StepSeq: s.Seq, Tool: call.Name, Args: call.Args, TrustTag: "T2"}
-		switch {
-		case s.Status == domain.StepSucceeded && s.OutputRef != nil:
+		obs.Outcome = s.Status.ObservationOutcome()
+		if s.Status == domain.StepSucceeded && s.OutputRef != nil {
 			var o domain.Observation
 			if err := w.get(ctx, lease.TenantID, *s.OutputRef, &o); err != nil {
 				return in, err
@@ -1270,31 +1293,26 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 			if call.Name == LoadToolsName && o.Outcome != "error" {
 				in.LoadedTools = append(in.LoadedTools, loadedTools(o.Content)...)
 			}
-			obs.Outcome, obs.Content = "ok", o.Content
+			obs.Content, obs.ToolVersion, obs.SideEffect = o.Content, o.ToolVersion, o.SideEffect || w.isSideEffecting(call.Name)
+			obs.Injection, obs.Verification = o.Injection, o.Verification
+			if o.TrustTag != "" {
+				obs.TrustTag = o.TrustTag
+			}
 			if o.Outcome != "" {
 				obs.Outcome = o.Outcome
 			}
 			obs.Artifact = o.Artifact
-		case s.Status == domain.StepSucceeded:
-			obs.Outcome = "ok"
-		case s.Status == domain.StepFailed:
-			obs.Outcome = "failed"
-		default:
-			obs.Outcome = "blocked"
 		}
 		if s.StatusReason != nil {
 			obs.Note = *s.StatusReason
 		}
 		in.Observations = append(in.Observations, obs)
 		if modelCall {
-			in.Calls = append(in.Calls, cognitive.CallRecord{Step: s.Seq, Key: callKey(call.Name, call.Args),
+			in.Calls = append(in.Calls, cognitive.CallRecord{Step: s.Seq, Key: scopedCallKey(lease, call.Name, obs.ToolVersion, call.Args),
 				Outcome: obs.Outcome, ResultHash: resultHash(obs)})
 		}
 	}
 
-	if err := w.revalidateMemorySearches(ctx, lease, &in); err != nil {
-		return in, err
-	}
 	in.Ledger = ledger.entries()
 
 	notes := &domain.NoteSet{}
@@ -1315,37 +1333,38 @@ func (w *Worker) renderContext(ctx context.Context, lease domain.Lease) (cogniti
 		notes.Apply(sn.seq, capNoteOps(sn.ops))
 	}
 	in.Notes, in.NoteState = notes.Live(), notes
-	if w.cfg.Skills != nil {
-		// Manual skills apply once the chat mentions /name (goal or an
-		// earlier user message); the others always apply.
-		texts := []string{in.Goal}
-		for _, m := range in.Conversation {
-			if m.Role == "user" {
-				texts = append(texts, m.Text)
-			}
-		}
-		in.Skills = cognitive.SelectSkills(w.cfg.Skills.Skills(lease.TenantID), texts...)
-	}
 	if cx, ok := w.store.(ContextExtras); ok {
 		sc, err := cx.SnapshotContext(ctx, lease.TenantID, lease.RunID, lease.ContextSnapshotID, lease.StepSeq)
 		if err != nil {
 			return in, err
 		}
 		in.Memories, in.Summary, in.CompactedBefore, in.CompactionEpoch = sc.Memories, sc.Summary, sc.CompactedBefore, sc.CompactionEpoch
-		if sc.CompactedBefore > 0 {
-			kept := in.Observations[:0]
-			for _, o := range in.Observations {
-				if o.StepSeq >= sc.CompactedBefore {
-					kept = append(kept, o)
-				}
+	}
+	if err := w.revalidateMemorySearches(ctx, lease, &in); err != nil {
+		return in, err
+	}
+	if lease.Kind == domain.StepReason {
+		p := measureProgress(in.Observations, in.PreviousProgress, lease.StepSeq)
+		in.Progress, in.ObservedSinceDecision = p.EvidenceProgress, p.observed
+	}
+	if in.CompactedBefore > 0 {
+		kept := in.Observations[:0]
+		for _, o := range in.Observations {
+			if o.StepSeq >= in.CompactedBefore {
+				kept = append(kept, o)
 			}
-			in.Observations = kept
 		}
+		in.Observations = kept
 	}
 
 	versions, err := w.store.SnapshotKVVersions(ctx, lease.TenantID, lease.ContextSnapshotID)
 	if err != nil {
 		return in, err
+	}
+	if w.cfg.Skills != nil && lease.Kind == domain.StepReason {
+		if err := w.resolveSkills(ctx, lease, &in, versions[skillPinKey]); err != nil {
+			return in, err
+		}
 	}
 	keys := make([]string, 0, len(versions))
 	for k := range versions {
@@ -1404,8 +1423,9 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 		// Defense in depth: planning already denies this; nothing was sent.
 		return domain.StepSuccess{}, fmt.Errorf("tool %q is not allowed by profile %s: %w", call.Name, rules.Ref, domain.ErrNotDispatched)
 	}
+	var off map[string]bool
 	if w.cfg.ToolToggles != nil {
-		off, err := w.cfg.ToolToggles.DisabledTools(ctx, lease.TenantID)
+		off, err = w.cfg.ToolToggles.DisabledTools(ctx, lease.TenantID)
 		if err != nil {
 			return domain.StepSuccess{}, err
 		}
@@ -1435,7 +1455,14 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 	if err := json.Unmarshal(goalData, &goal); err != nil {
 		return domain.StepSuccess{}, fmt.Errorf("decode tool goal: %w: %w", err, domain.ErrNotDispatched)
 	}
+	if (!tools.IsBuiltin(call.Name) && !goal.allows(desc)) || (goal.Context != nil && goal.Context.ReadOnly && desc.Risk.HasSideEffects()) {
+		return domain.StepSuccess{}, fmt.Errorf("tool outside assignment: %w", domain.ErrNotDispatched)
+	}
 	rules = rules.WithToolApproval(goal.Context)
+	if call.Name == LoadToolsName {
+		ds := rules.Visible(w.tools.DescriptorsFor(lease.TenantID))
+		ctx = context.WithValue(ctx, catalogScopeKey{}, goal.catalog(withoutDisabled(withoutKernelTools(ds), off)))
+	}
 	next := domain.PlannedStep{Kind: domain.StepReason, Executor: "reasoner", InputRef: lease.GoalRef,
 		InputHash: artifact.Hash(goalData), Status: domain.StepPending}
 	plan := []domain.PlannedStep{next}
@@ -1447,7 +1474,7 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 
 	if call.Name == BatchToolName {
 		toolStart := time.Now()
-		res, err := w.executeBatch(ctx, lease, rules, call, plan)
+		res, err := w.executeBatch(ctx, lease, rules, goal, call, plan)
 		st.phases.since("tool", toolStart)
 		return res, err
 	}
@@ -1523,7 +1550,7 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 	specOK := false
 	if call.Followup == nil {
 		// Started while the model was still streaming.
-		out, specOK = w.takeSpeculative(ctx, lease, desc, call.Name, call.Args)
+		out, specOK = w.takeSpeculative(callCtx, lease, tool, desc, call.Name, call.Args)
 	}
 	if !specOK {
 		out, err = tool.Invoke(callCtx, lease.IdempotencyKey, call.Args)
@@ -1544,7 +1571,7 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 			if trust == "" {
 				trust = "T4"
 			}
-			obs := domain.Observation{StepSeq: lease.StepSeq, Tool: call.Name, Outcome: "error",
+			obs := domain.Observation{StepSeq: lease.StepSeq, Tool: call.Name, ToolVersion: desc.Version, Outcome: "error",
 				Content: mustJSON(map[string]string{"error": err.Error()}), TrustTag: trust,
 				Injection: untrusted.Scan(err.Error())}
 			ref, h, putErr := w.put(ctx, lease.TenantID, "observation", obs)
@@ -1564,7 +1591,7 @@ func (w *Worker) executeTool(ctx context.Context, lease domain.Lease, st *execSt
 		trust = "T2"
 	}
 	obs, err := w.observe(ctx, lease.TenantID, desc,
-		domain.Observation{StepSeq: lease.StepSeq, Tool: call.Name, Outcome: "ok", TrustTag: trust}, out)
+		domain.Observation{StepSeq: lease.StepSeq, Tool: call.Name, ToolVersion: desc.Version, SideEffect: sideEffect, Outcome: "ok", TrustTag: trust}, out)
 	if err != nil {
 		if sideEffect {
 			// The effect happened but we cannot persist proof: treat as unknown.

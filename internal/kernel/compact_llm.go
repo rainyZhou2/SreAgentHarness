@@ -104,34 +104,68 @@ func (c *LLMCompactor) InputDigest(ctx context.Context, in CompactInput) (string
 	return d, err
 }
 
+type CompactionTrace struct {
+	ModelCalled bool
+	CacheHit    bool
+	Fallback    string
+	Raw         string
+	Summary     string
+}
+
 func (c *LLMCompactor) Compact(ctx context.Context, in CompactInput) (string, error) {
+	result, err := c.CompactWithTrace(ctx, in)
+	return result.Summary, err
+}
+
+func (c *LLMCompactor) CompactWithTrace(ctx context.Context, in CompactInput) (CompactionTrace, error) {
+	if err := ctx.Err(); err != nil {
+		return CompactionTrace{}, err
+	}
 	fallback, err := c.det().Compact(ctx, in)
 	if err != nil {
-		return "", err
+		return CompactionTrace{}, err
 	}
-	if c.Gateway == nil || strings.TrimSpace(fallback) == "" {
-		return fallback, nil
+	result := CompactionTrace{Summary: fallback}
+	if c.Gateway == nil {
+		result.Fallback = "NO_GATEWAY"
+		return result, nil
+	}
+	if strings.TrimSpace(fallback) == "" {
+		result.Fallback = "EMPTY_INPUT"
+		return result, nil
 	}
 	digest, err := c.InputDigest(ctx, in)
 	if err != nil {
-		return fallback, nil
+		return result, err
 	}
-	key := cacheKey(in.RunID, c.Alias, digest, in.Goal)
-	if s, ok := c.cached(key); ok {
-		return s, nil
+	if c.MaxInputBytes > 0 && len(digest) > c.MaxInputBytes || c.MaxInputBytes <= 0 && len(digest) > 24000 {
+		result.Fallback = "INPUT_LIMIT"
+		return result, nil
 	}
-	text, err := c.summarize(ctx, in, digest)
-	if err != nil {
-		if ge, ok := gw.AsError(err); ok && ge.Code == gw.ErrFenceLost {
-			return "", err // another worker owns the step: drop this result
+	key := cacheKey(in.TenantID, in.RunID, c.Alias, digest, in.Goal)
+	raw, hit := c.cached(key)
+	result.CacheHit = hit
+	if !hit {
+		result.ModelCalled = true
+		raw, err = c.summarize(ctx, in, digest)
+		if err != nil {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if ge, ok := gw.AsError(err); ok && (ge.Code == gw.ErrFenceLost || ge.Code == gw.ErrAccounting) {
+				return result, err
+			}
+			if c.Log != nil {
+				c.Log.Warn("model compaction failed; using deterministic summary", "run_id", in.RunID)
+			}
+			result.Fallback = "MODEL_FAILED"
+			return result, nil
 		}
-		if c.Log != nil {
-			c.Log.Warn("llm compaction failed; using the deterministic summary", "run_id", in.RunID, "err", err)
-		}
-		return fallback, nil
+		c.store(key, raw)
 	}
-	c.store(key, text)
-	return text, nil
+	result.Raw = raw
+	result.Summary = restoreRefs(raw, digest)
+	return result, nil
 }
 
 func (c *LLMCompactor) summarize(ctx context.Context, in CompactInput, digest string) (string, error) {
@@ -147,7 +181,7 @@ func (c *LLMCompactor) summarize(ctx context.Context, in CompactInput, digest st
 	user := "Investigation goal (data):\n" + untrusted.Wrap("source=goal", in.Goal).Text +
 		"\n\nHistory to compress:\n" + body.Text + "\n\nWrite the summary now."
 	l := in.Lease
-	sc := gw.Scope{TenantID: in.TenantID, RunID: in.RunID, WorkID: l.WorkID, Subject: l.Subject, Environment: l.Environment,
+	sc := gw.Scope{Purpose: "compact", RunBudgetMicros: in.RunBudgetMicros, TenantID: in.TenantID, RunID: in.RunID, WorkID: l.WorkID, Subject: l.Subject, Environment: l.Environment,
 		StepID: l.StepID, StepAttemptID: l.AttemptID, WorkerID: l.WorkerID, FenceToken: l.FenceToken, ContextSnapshotID: l.ContextSnapshotID}
 	resp, err := c.Gateway.Generate(ctx, sc, gw.Request{
 		ModelAlias:      c.Alias,
@@ -169,7 +203,7 @@ func (c *LLMCompactor) summarize(ctx context.Context, in CompactInput, digest st
 	if len(text) > maxSum {
 		return "", fmt.Errorf("compaction summary too long (%d bytes)", len(text))
 	}
-	return restoreRefs(text, digest), nil
+	return text, nil
 }
 
 // restoreRefs re-adds, from the digest, every citation the summary dropped.
@@ -193,9 +227,9 @@ func restoreRefs(summary, digest string) string {
 	return summary + "\nOmitted from the summary (kept verbatim so they stay citable):\n" + strings.Join(missing, "\n")
 }
 
-func cacheKey(runID, alias, digest, goal string) string {
+func cacheKey(tenantID, runID, alias, digest, goal string) string {
 	h := sha256.New()
-	for _, s := range []string{runID, alias, goal, digest} {
+	for _, s := range []string{tenantID, runID, alias, goal, digest} {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}

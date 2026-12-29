@@ -3,6 +3,7 @@ package pg
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -24,7 +25,7 @@ func scanExt(row pgx.Row) (extensions.Record, error) {
 // ListExtensions lists a tenant's records ("" = every tenant, for the
 // runtime sync of background processes).
 func (s *Store) ListExtensions(ctx context.Context, tenantID string) ([]extensions.Record, error) {
-	rows, err := s.pool.Query(ctx, `SELECT `+extCols+` FROM tenant_extensions
+	rows, err := s.pool.Query(ctx, `SELECT tenant_id,kind,name,CASE WHEN $1='' AND kind='skill' THEN spec-'instructions' ELSE spec END,enabled,version,updated_by,updated_at FROM tenant_extensions
 		WHERE $1 = '' OR tenant_id = $1 ORDER BY tenant_id, kind, name`, tenantID)
 	if err != nil {
 		return nil, err
@@ -79,4 +80,25 @@ func (s *Store) DeleteExtension(ctx context.Context, tenantID string, kind exten
 		return extensions.ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) SkillRecords(ctx context.Context, tenant string, names []string) ([]extensions.Record, error) {
+	rows, err := s.pool.Query(ctx, `SELECT tenant_id,kind,name,CASE WHEN $2::text[] IS NULL THEN spec-'instructions' ELSE spec END,enabled,version,updated_by,updated_at
+  FROM tenant_extensions WHERE tenant_id=$1 AND kind='skill' AND enabled AND ($2 IS NULL OR name=ANY($2)) ORDER BY name LIMIT 1025`, tenant, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []extensions.Record
+	for rows.Next() {
+		r, err := scanExt(rows)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) >= 1024 {
+			return nil, fmt.Errorf("skill directory exceeds 1024 records")
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

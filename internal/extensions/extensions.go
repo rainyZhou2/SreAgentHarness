@@ -95,8 +95,16 @@ type HTTPSpec struct {
 
 // SkillSpec is a playbook rendered into the system prompt.
 type SkillSpec struct {
-	Description  string `json:"description"`
-	Instructions string `json:"instructions"`
+	ID             string   `json:"id,omitempty"`
+	Version        string   `json:"version,omitempty"`
+	ModelCompat    []string `json:"model_compat,omitempty"`
+	ToolRefs       []string `json:"tool_refs,omitempty"`
+	Risk           string   `json:"risk,omitempty"`
+	TestSuite      string   `json:"test_suite,omitempty"`
+	Digest         string   `json:"digest,omitempty"`
+	RevokedDigests []string `json:"revoked_digests,omitempty"`
+	Description    string   `json:"description"`
+	Instructions   string   `json:"instructions"`
 	// Mode: "always" (default) applies to every run; "manual" only to
 	// chats that invoke the skill with /name.
 	Mode string `json:"mode,omitempty"`
@@ -180,11 +188,14 @@ func Validate(kind Kind, name string, spec json.RawMessage, o Options) (json.Raw
 			return nil, fmt.Errorf("description is required (at most %d bytes)", maxDescription)
 		case s.Instructions == "" || len(s.Instructions) > maxSkillInstructions:
 			return nil, fmt.Errorf("instructions are required (at most %d bytes)", maxSkillInstructions)
-		case s.Mode != "" && s.Mode != "always" && s.Mode != "manual":
-			return nil, errors.New(`mode must be "always" or "manual"`)
+		case s.Mode != "" && s.Mode != "always" && s.Mode != "manual" && s.Mode != "auto":
+			return nil, errors.New(`mode must be "always", "auto" or "manual"`)
 		}
 		if s.Mode == "always" {
 			s.Mode = ""
+		}
+		if err := s.validateManifest(name); err != nil {
+			return nil, err
 		}
 		return json.Marshal(s)
 	case KindWeb:
