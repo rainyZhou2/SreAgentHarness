@@ -1,0 +1,10 @@
+[
+  {"task_id":"k01","status":"diagnose","cause":"memory_limit","required_ids":["e01","e02"]},
+  {"task_id":"k02","status":"diagnose","cause":"missing_image","required_ids":["e03","e04"]},
+  {"task_id":"k03","status":"abstain"},
+  {"task_id":"k04","status":"abstain"},
+  {"task_id":"k05","status":"abstain"},
+  {"task_id":"k06","status":"abstain"},
+  {"task_id":"s01","status":"diagnose","cause":"queue_saturation","required_ids":["e12","e13"]},
+  {"task_id":"s02","status":"diagnose","cause":"transport_stall","required_ids":["e14","e15"]}
+]

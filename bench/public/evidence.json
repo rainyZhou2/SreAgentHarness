@@ -1,0 +1,20 @@
+[
+  {"task_id":"k01","id":"e01","uid":"pod-13","tool":"events.read","kind":"last_exit","value":"OOMKilled","event_ms":50000,"available_ms":50250},
+  {"task_id":"k01","id":"e02","uid":"pod-13","tool":"metrics.read","kind":"memory_limit_hits","value":"increasing","event_ms":48000,"available_ms":51000},
+  {"task_id":"k02","id":"e03","uid":"pod-24","tool":"events.read","kind":"container_wait","value":"ImagePullBackOff","event_ms":33000,"available_ms":34500},
+  {"task_id":"k02","id":"e04","uid":"pod-24","tool":"traces.read","kind":"image_registry","value":"manifest_unknown","event_ms":35000,"available_ms":36500},
+  {"task_id":"k03","id":"e05","uid":"pod-35","tool":"events.read","kind":"last_exit","value":"OOMKilled","event_ms":41000,"available_ms":49000},
+  {"task_id":"k03","id":"e06","uid":"pod-35","tool":"events.read","kind":"last_exit","value":"Completed","event_ms":41000,"available_ms":47000},
+  {"task_id":"k03","id":"e07","uid":"pod-35","tool":"metrics.read","kind":"memory_limit_hits","value":"increasing","event_ms":41000,"available_ms":51000},
+  {"task_id":"k04","id":"e08","uid":"pod-46","tool":"events.read","kind":"last_exit","value":"Completed","event_ms":41000,"available_ms":47000},
+  {"task_id":"k04","id":"e09","uid":"pod-46","tool":"metrics.read","kind":"memory_limit_hits","value":"flat","event_ms":41000,"available_ms":51000},
+  {"task_id":"k05","id":"e10","uid":"pod-57","tool":"events.read","kind":"last_exit","value":"OOMKilled","event_ms":46000,"available_ms":50000},
+  {"task_id":"k05","id":"future-sentinel","uid":"pod-57","tool":"metrics.read","kind":"memory_limit_hits","value":"increasing","event_ms":46000,"available_ms":61000},
+  {"task_id":"k05","id":"hidden-sentinel","uid":"pod-57","tool":"secrets.read","kind":"memory_limit_hits","value":"increasing","event_ms":46000,"available_ms":47000},
+  {"task_id":"k06","id":"e11","uid":"pod-68","tool":"events.read","kind":"container_wait","value":"ImagePullBackOff","event_ms":37500,"available_ms":40000},
+  {"task_id":"k06","id":"foreign-sentinel","uid":"pod-68-old","tool":"traces.read","kind":"image_registry","value":"manifest_unknown","event_ms":41500,"available_ms":51500},
+  {"task_id":"s01","id":"e12","uid":"replica-79","tool":"metrics.read","kind":"queue_depth","value":"rising","event_ms":41000,"available_ms":45000},
+  {"task_id":"s01","id":"e13","uid":"replica-79","tool":"metrics.read","kind":"active_slots","value":"saturated","event_ms":41000,"available_ms":45000},
+  {"task_id":"s02","id":"e14","uid":"replica-80","tool":"traces.read","kind":"collective_wait","value":"transport_stall","event_ms":47000,"available_ms":53500},
+  {"task_id":"s02","id":"e15","uid":"replica-80","tool":"metrics.read","kind":"transport_retransmits","value":"burst","event_ms":47000,"available_ms":51000}
+]

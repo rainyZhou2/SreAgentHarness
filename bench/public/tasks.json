@@ -1,0 +1,10 @@
+[
+  {"id":"k01","class":"kubernetes","snapshot":"f01","uid":"pod-13","cutoff_ms":60000},
+  {"id":"k02","class":"kubernetes","snapshot":"f02","uid":"pod-24","cutoff_ms":60000},
+  {"id":"k03","class":"kubernetes","snapshot":"f03","uid":"pod-35","cutoff_ms":60000},
+  {"id":"k04","class":"kubernetes","snapshot":"f04","uid":"pod-46","cutoff_ms":60000},
+  {"id":"k05","class":"kubernetes","snapshot":"f05","uid":"pod-57","cutoff_ms":60000},
+  {"id":"k06","class":"kubernetes","snapshot":"f06","uid":"pod-68","cutoff_ms":60000},
+  {"id":"s01","class":"serving","snapshot":"f07","uid":"replica-79","cutoff_ms":60000},
+  {"id":"s02","class":"serving","snapshot":"f08","uid":"replica-80","cutoff_ms":60000}
+]

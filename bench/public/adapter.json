@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "name": "fixed-oom-policy",
+  "version": "1.0.0",
+  "source_sha256": "sha256:b6b5659cf628b91c1a42870d8e3429cfcbdf2e33dd79116c5dee1f53f9af2c31",
+  "classes": [
+    "kubernetes"
+  ],
+  "implementation_minutes": null,
+  "tuning_budget_minutes": 0
+}
