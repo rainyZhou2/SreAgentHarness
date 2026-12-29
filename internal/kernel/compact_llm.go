@@ -204,9 +204,9 @@ func (c *LLMCompactor) summarize(ctx context.Context, in CompactInput, digest st
 	user := "Investigation goal (data):\n" + untrusted.Wrap("source=goal", in.Goal).Text +
 		"\n\nHistory to compress:\n" + body.Text
 	if len(refs) > 0 {
-		user += "\n\nRequired new records in order: " + strings.Join(refs, ", ") + "."
+		user += "\n\nCopy each complete history row, including the full evidence after the arrow. Required rows in order:\n" + strings.Join(refs, " (complete row)\n") + " (complete row)"
 	}
-	user += "\nCopy each record once, one per line, with its original ID, tool, arguments, outcome and evidence. Keep prior citations. Only delete repeated routine samples."
+	user += "\n\nOutput the copied rows only. Preserve prior citations. Do not answer the investigation goal. Preserve exact times, targets, numbers, units, negatives and JSON."
 	l := in.Lease
 	sc := gw.Scope{Purpose: "compact", RunBudgetMicros: in.RunBudgetMicros, TenantID: in.TenantID, RunID: in.RunID, WorkID: l.WorkID, Subject: l.Subject, Environment: l.Environment,
 		StepID: l.StepID, StepAttemptID: l.AttemptID, WorkerID: l.WorkerID, FenceToken: l.FenceToken, ContextSnapshotID: l.ContextSnapshotID}
