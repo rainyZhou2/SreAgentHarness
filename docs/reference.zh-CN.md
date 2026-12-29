@@ -53,7 +53,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_OIDC_ISSUER` / `_AUDIENCE` | OIDC issuer 与 access token audience |
 | `HARNESS_OIDC_CLIENT_ID` / `_SCOPES` | 桌面 SSO 的 public client 与 scope（空格或逗号分隔） |
 | `HARNESS_SSE_MODE` | `push`（默认）/ `poll` |
-| `HARNESS_MODEL_DAILY_BUDGET_USD` | 每租户日预算 |
+| `HARNESS_MODEL_DAILY_BUDGET_USD` | 按租户和 UTC 日期限制模型费用，默认 `0` 关闭上限。 |
 | `HARNESS_REQUIRE_DISTINCT_APPROVER` | 审批人不能是发起人 |
 | `HARNESS_AUTO_PROFILE` / `_VERSION` | 自动会话的运行 Profile，默认 `sre-diagnosis` / `10` |
 | `HARNESS_PLANNER_MODEL_ALIAS` / `_EFFORT` | Planner 使用的模型与 effort |
@@ -86,7 +86,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_TOOL_TOP_K` | 可见工具较多时，每个 Run 发送给模型的工具 schema 数（默认 30；负数全部发送）；其余只列名称，可用 `harness.load_tools` 加载 |
 | `HARNESS_COMPACT_TOKENS` | 未压缩的工具结果超过约这么多 token 时压缩历史（默认 16000；负数只按步数） |
 | `HARNESS_MODEL_ROUTINE_ALIAS` / `HARNESS_MODEL_ESCALATED_ALIAS` | 常规调查步使用的模型 alias，以及决定结果的步骤使用的 alias（默认沿用策略自身的 alias） |
-| `HARNESS_SPECULATIVE_TOOLS` | 模型仍在流式输出时提前执行允许的只读调用，工具步直接复用结果（默认 `false`） |
+| `HARNESS_SPECULATIVE_TOOLS` | 模型完整输出并记账后，提前执行允许的只读调用，工具步直接复用结果（默认 `false`） |
 | `HARNESS_LEASE_SAFETY_MARGIN` | worker 在心跳间隔之外，再从租约中扣除的时钟漂移余量；按这个保守估计租约耗尽后即停止执行，也绝不派发副作用（默认 `2s`） |
 | `HARNESS_COMMIT_RETRY_BUDGET` | 步骤提交失败后、在保持租约的同时重试的时长（默认 `30s`；负数只试一次）。结果不明的提交由带 Fence 的 attempt 行判定是否已落库 |
 | `HARNESS_DB_LOCK_TIMEOUT` / `HARNESS_DB_STATEMENT_TIMEOUT` | 同时覆盖 PostgreSQL 内核和 Work 控制面事务的锁等待及语句超时。留空或填 `0` 时，内核默认 `2s` / `10s`，Work 默认 `5s` / `15s`。负时长沿用数据库设置，正时长范围为 1 到 2147483647 毫秒。 |
@@ -95,6 +95,12 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_MAX_RUNNING_PER_TENANT` | 连接同一个 PostgreSQL 主库的 Worker 共享每租户的有效 Run 租约上限。各 Worker 应配置相同正整数，默认 `0` 表示不限。 |
 | `HARNESS_SHORT_TERM_MESSAGES` | 原样保留的历史对话消息数（默认 12；更早的消息压缩为摘要；负数全部保留） |
 | `HARNESS_EMBEDDING_BASE_URL` / `_MODEL` / `_DIMENSIONS` / `_API_KEY_ENV` | 桌面运行时：使用 OpenAI 兼容的 embeddings 接口替代哈希 embedder；密钥从 `_API_KEY_ENV` 指定的变量读取（默认 `HARNESS_EMBEDDING_API_KEY`）。服务端在 `HARNESS_CONFIG` 中配置 `embedder: {name: http, …}` |
+
+**模型费用上限**。共享 PostgreSQL 主库的 Worker 同时检查租户日预算和单个 Run 预算。SQLite 在单机上沿用相同规则。子 Run 分别计费。同一计费日或 Run 已登记的上限与新配置不一致时会拒绝准入。所有 Worker 应保持配置一致，排空在途 Run 后在 UTC 日界切换日上限。离线评估使用独立内存账本，固定到每个别名配置的首个端点。
+
+设置正数金额上限时，端点需要有版本的输入、输出单价和明确的 token 上限。网关按输入和缓存的最高单价预留整个输入窗口，再加上输出上限对应的费用，向上取整到微美元。即使提示词很短，也可能因余额不足被拒绝。`self-hosted`、`unknown` 等缺价端点仅在关闭金额上限时可用，费用未知不能视为免费。
+
+按 `tenant_id`、`next_check_at` 和 `reconcile_owner` 检查 `model_budget_hold` 中逾期的记录。只有明确未发送或供应商明确拒收且不计费，才允许自动切换端点。未决费用跨日保留。需从外部取得供应商账单并核对尝试身份，再用 `RecordModelOutcome` 提交 `RECONCILED` 修订。实际费用超过预留时，后续受限调用会被冻结。应保留账本并核查单价与 token 上限后再恢复。
 
 生成计划会发出 `plan.generated`、`plan.validation_failed`、`plan.repaired`、`plan.fallback`、`plan.approval_requested`、`plan.approved`、`plan.rejected`、`plan.executed`、`plan.injection_suspected`、`plan.replan_requested`、`plan.replanned` 事件。Planner 指标在 `/metrics`：`harness_plan_total`、`harness_plan_duration_seconds`、`harness_plan_repairs_total`、`harness_plan_validation_failures_total`、`harness_plan_fallback_total`。
 
@@ -148,7 +154,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 ### PostgreSQL 运行时回滚
 
-新团队库运行 `harness migrate`，直接安装 `0053_baseline`。后续在 [migrations](../migrations) 追加新编号的 SQL 文件，执行 `go test ./migrations -run AppendOnly -update-checksums` 登记 SHA-256。每个版本在事务级咨询锁保护下提交结构变更和校验值。所有副本统一版本和应用 schema，运行时设置 `HARNESS_AUTO_MIGRATE=false`，仅授予迁移账本读取权限。迁移账本与调度器退役开关仅允许所有者写入。
+新团队库运行 `harness migrate`，按编号依次安装 `0053_baseline` 至 `0060_work_active_leases`。按[容量与恢复核验](operations-acceptance.zh-CN.md)检查派发投影、角色和部署预算。升级前排空旧写入者，按[评测、升级与恢复](evaluation-release.zh-CN.md)核对预算和租约。后续在 [migrations](../migrations) 追加新编号的 SQL 文件，执行 `go test ./migrations -run AppendOnly -update-checksums` 登记 SHA-256。每个版本在事务级咨询锁保护下提交结构变更和校验值。所有副本统一版本和应用 schema，运行时设置 `HARNESS_AUTO_MIGRATE=false`，仅授予迁移账本读取权限。迁移账本与调度器退役开关仅允许所有者写入。
 
 完整的 0051 或 0052 旧库需要离线切换。自动启动与 Helm 迁移任务都会拒绝直接转换旧账本。
 
@@ -167,7 +173,7 @@ docker compose -f deploy/docker-compose.yml up --build
 旧双库先停写并验证备份，执行 `harness local merge -out NEW_DIR`，清除 `HARNESS_CONTROLPLANE_DB` 后从新目录启动。保留原目录和对应版本的二进制以便回退。
 
 - **部署门禁。** `HARNESS_DEPLOYMENT_TIER=local|staging|production`。`harness validate-config --tier production` 不连接任何外部系统，只按层级评估各开关，并推导出发布阶段（G0 拒绝部署、G2 只读、G3 演练、G4 受限生产、G5 范围内自动化）。生产部署缺少任一保护（自定义策略、审计汇、已知目标与不同审批人检查、动作白名单与范围、健康的必需数据源）时会被拒绝启动，或以*调查模式*运行（动作被保留）。`harness doctor` 检查运行中的部署；`harness release-gate` 对比两份证明；`GET /api/governance/attestation` 返回当前证明，其中的整包 `release_version` 与 `GET /api/service` 一致。
-- **集群级准入。** 模型 run 预算是事务化预约，多个副本不会超配；预约带 fence、按阶段幂等，并会被回收（run 仍在进行时续期而不是释放）。支持租户加权公平、优先级老化、为紧急止损保留容量、准入期限，以及对 batch 队列的过载拒绝。run 终态事件会立即唤醒所属 Work；轮询和 reconciler 仍是兜底。
+- **集群级准入。** 模型 Run 并发槽位采用事务化预约，多个副本不会超配；预约带 fence、按阶段幂等，并会被回收（run 仍在进行时续期而不是释放）。支持租户加权公平、优先级老化、为紧急止损保留容量、准入期限，以及对 batch 队列的过载拒绝。run 终态事件会立即唤醒所属 Work；轮询和 reconciler 仍是兜底。
 - **可观测查询代理（Query Broker）。** 按租户隔离的数据源目录（地址与凭据只是运维配置的引用）；Prometheus/VictoriaMetrics/Mimir、Loki、Tempo、Jaeger 与变更账本 provider；范围与预算检查、熔断、缓存、脱敏、提示注入标记、制品存储和审计。结果状态为 `ok|partial|empty|stale|unavailable|unauthorized|denied`，只有完整的证据包才能支撑“健康”的结论。语义工具：`sre.service_health`、`sre.latency_diagnose`、`sre.error_diagnose`、`sre.dependency_health`、`sre.gpu_health`、`sre.inference_health`、`sre.change_correlation`。
 - **动作安全。** 资源身份（别名共享同一把锁，重建的资源使旧审批失效）、descriptor 契约哈希、未知效果会阻断对同一目标的后续写入、演练 / 白名单 / 范围 / 严格预授权、带事件号并需第二人复核的 break-glass，以及用于执行器契约的 `actiontest.Certify`。
 - **生产升级。** 切换数据库基线前，先在提供方暂停所有旧副本的写权限，并暂停旧 Worker／Scheduler 的自动结案及 Work 变更入口。等待在途动作提交结果，保留无法确认的动作并交给新版本对账。迁移后用同一版本启动 API、Worker、Scheduler，保持只读，核对 schema、策略和隔离资源上的预生产验证，再为符合上线路径的新实例恢复写权限。回滚版本前重复相同的写入隔离。
@@ -242,7 +248,7 @@ Planner 把自己的输入也视为不可信：目标、会话历史、capabilit
 
 ### Agent 循环防护
 
-- **Run 预算**：每个推理步之前 kernel 读取本 Run 的模型用量。达到 `HARNESS_RUN_MAX_COST_USD` / `HARNESS_RUN_MAX_TOKENS`（或 profile 更严格的 `run_limits.max_cost_usd` / `max_tokens`）的 80% 时，模型会收到 `[kernel notice]` 和"立即结论"指令；用满时 kernel 自己写最终答复（结果中带 `stopped`：截至当时的假设和最近的工具结果，标记为 UNVERIFIED）并跳过复核，循环中的 Run 不会超支。
+- **Run 预算**：每个推理步之前 kernel 读取本 Run 的模型用量。达到 `HARNESS_RUN_MAX_COST_USD` / `HARNESS_RUN_MAX_TOKENS`（或 profile 更严格的 `run_limits.max_cost_usd` / `max_tokens`）的 80% 时，模型会收到 `[kernel notice]` 和"立即结论"指令；用满时 kernel 自己写最终答复（结果中带 `stopped`：截至当时的假设和最近的工具结果，标记为 UNVERIFIED）并跳过复核。下次调用的预留超过余额时，网关可能提前拒绝调用。
 - **只读调用并行**：一次响应请求多个工具时，若额外调用均已注册、对 agent 可见、无需审批、只读且不是重复调用，则与第一个调用一起放进 kernel 自有的 `harness.parallel` 步骤中并发执行（对模型隐藏，模型直接调用会被拒绝），上限 `max_parallel_tools`。每个调用各自成为一条观察（`obs:step<N>.<K>`），某个调用失败或在规划后发生变化只影响它自己。未执行的调用（有副作用、需审批、重复）记录在步骤摘要的 `deferred_not_run` 中；有副作用的调用始终单独走审批。
 - **工具错误即观察**：只读调用的永久性失败（参数错误、资源不存在、权限）变成 `outcome=error` 的观察交给 agent 调整，不再让 Run 失败；可重试的瞬时错误仍按步骤重试，有副作用的调用保持 unknown-effect 处理。
 - **修复反馈**：无法使用的响应（无法解析的工具调用、不符合 schema 的参数、无效决策、不存在的工具）以 `[correction]` 的形式把具体问题（及可用工具列表）回传给模型，每次尝试最多两次，之后才重试步骤；修复记录写入步骤摘要。
@@ -257,7 +263,7 @@ Planner 把自己的输入也视为不可信：目标、会话历史、capabilit
 - **模型路由**：配置 `HARNESS_MODEL_ROUTINE_ALIAS` / `HARNESS_MODEL_ESCALATED_ALIAS` 后，首次分析、可能或被要求的结论、停滞、结论被驳回后的那一步以及修复使用升级 alias，其余步骤使用常规 alias（步骤摘要中的 `model_tier`）。flow 节点自带的 alias 优先。
 - **自适应停止**：账本收敛时（有 VERIFIED 且置信度 ≥ 0.8 的假设，且没有其他开放假设），在步数上限或停滞防护介入之前提示 agent 给出结论。
 - **按 token 预算压缩**：除每 N 个工具步压缩一次外，未压缩结果超过 `HARNESS_COMPACT_TOKENS` 时也会压缩（此时只保留最新一个结果原文）。默认压缩器（`deterministic-v2`）每条结果一行、以可引用的 ref 开头，大的 JSON 对象按顶层字段呈现；被压缩的 ref（包括批量步骤的子调用）仍可引用。
-- **只读调用提前执行**（`HARNESS_SPECULATIVE_TOOLS`）：模型流中每个工具调用一完成，若它可见、只读、无需审批且不是重复调用，就立即开始执行；执行同一调用（版本、风险、参数都相同）的工具步直接取用结果。未被使用的结果两分钟后过期；有副作用的调用从不提前执行。
+- **只读调用提前执行**（`HARNESS_SPECULATIVE_TOOLS`）：完整模型流通过校验并记账后，若它可见、只读、无需审批且不是重复调用，就立即开始执行；执行同一调用（版本、风险、参数都相同）的工具步直接取用结果。未被使用的结果两分钟后过期；有副作用的调用从不提前执行。
 - **可观测性**：每个步骤摘要带 `timings_ms`（queue、context、model、review、tool），并与提交耗时一起导出为 `harness_step_phase_seconds{kind,phase}`；`harness_agent_loop_events_total{event}` 统计修复、循环防护、提示、批量、收敛、路由、压缩、提前执行和 artifact 缓存命中。Run 结果中带 `loop`（步数、模型请求数、token、花费）。
 
 ### 沙箱

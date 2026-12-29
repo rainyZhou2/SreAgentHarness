@@ -52,7 +52,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_OIDC_ISSUER` / `_AUDIENCE` | OIDC issuer and access-token audience |
 | `HARNESS_OIDC_CLIENT_ID` / `_SCOPES` | Desktop SSO public client and scopes (space or comma separated) |
 | `HARNESS_SSE_MODE` | `push` (default) / `poll` |
-| `HARNESS_MODEL_DAILY_BUDGET_USD` | per-tenant daily budget |
+| `HARNESS_MODEL_DAILY_BUDGET_USD` | Model charges per tenant and UTC day. Default `0` disables the cap. |
 | `HARNESS_REQUIRE_DISTINCT_APPROVER` | the approver cannot be the initiator |
 | `HARNESS_AUTO_PROFILE` / `_VERSION` | run profile for auto sessions; defaults to `sre-diagnosis` / `10` |
 | `HARNESS_PLANNER_MODEL_ALIAS` / `_EFFORT` | model and effort used by the planner |
@@ -85,7 +85,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_TOOL_TOP_K` | tool schemas the model sees per run when more tools are visible (default 30; negative: all); the rest are listed by name and loaded with `harness.load_tools` |
 | `HARNESS_COMPACT_TOKENS` | compact history when uncompacted tool results exceed about this many tokens (default 16000; negative: step count only) |
 | `HARNESS_MODEL_ROUTINE_ALIAS` / `HARNESS_MODEL_ESCALATED_ALIAS` | model alias for routine investigation steps and for the steps that decide the outcome (default: the strategy's alias) |
-| `HARNESS_SPECULATIVE_TOOLS` | start allowed read-only calls while the model is still streaming and reuse the result in the tool step (default `false`) |
+| `HARNESS_SPECULATIVE_TOOLS` | start eligible reads after complete model output and ledger commit, before the tool step (default `false`) |
 | `HARNESS_LEASE_SAFETY_MARGIN` | drift margin the worker subtracts (on top of one heartbeat interval) from its lease; it stops executing, and never dispatches a side effect, once that conservative lease runs out (default `2s`) |
 | `HARNESS_COMMIT_RETRY_BUDGET` | how long a failed step commit is retried while the lease is kept alive (default `30s`; negative: one try). A commit that failed ambiguously is settled from the fenced attempt row |
 | `HARNESS_DB_LOCK_TIMEOUT` / `HARNESS_DB_STATEMENT_TIMEOUT` | PostgreSQL transaction overrides for the kernel and Work control plane. Unset or zero keeps defaults of `2s` / `10s` for the kernel and `5s` / `15s` for Work. Negative durations inherit the server setting. Positive durations must be between 1 and 2147483647 ms. |
@@ -94,6 +94,12 @@ docker compose -f deploy/docker-compose.yml up --build
 | `HARNESS_MAX_RUNNING_PER_TENANT` | Live Run leases per tenant across workers on one PostgreSQL writer. Use the same positive limit on every worker or `0` for unlimited (default). |
 | `HARNESS_SHORT_TERM_MESSAGES` | earlier conversation messages rendered verbatim (default 12; older ones are condensed into a digest; negative: all) |
 | `HARNESS_EMBEDDING_BASE_URL` / `_MODEL` / `_DIMENSIONS` / `_API_KEY_ENV` | desktop runtime: use an OpenAI-compatible embeddings endpoint instead of the hashing embedder; the key is read from the variable named by `_API_KEY_ENV` (default `HARNESS_EMBEDDING_API_KEY`). The server configures `embedder: {name: http, …}` in `HARNESS_CONFIG` |
+
+**Model spending limits.** Workers sharing a PostgreSQL writer reserve funds against both the tenant day and the individual Run. SQLite uses the same rules on one host. Each child Run has its own Run counter. Set identical limits on all workers. Changing a limit conflicts with an existing day or Run bucket, so drain active Runs and change daily limits at a UTC day boundary. Offline evaluation uses a separate in-memory ledger and pins the first configured endpoint of each alias.
+
+A positive USD cap requires versioned input and output rates and bounded token counts. The gateway reserves the entire input window at the highest input or cache rate plus the output cap, rounded up to micro-USD. A small prompt can therefore exceed the remaining allowance. Unpriced endpoints such as `self-hosted` and `unknown` require disabled monetary limits. Unknown cost is not proof of a free call.
+
+Inspect overdue `model_budget_hold` rows by `tenant_id`, `next_check_at` and `reconcile_owner`. Only proof of non-delivery or rejection without charge permits automatic fallback. Unresolved calls retain their reservation across midnight. Match the provider receipt to the attempt before submitting a `RECONCILED` usage revision through `RecordModelOutcome`. Provider invoice collection is external. Charges above the reservation freeze further capped spending. Preserve the ledger and investigate price and token limits before resuming.
 
 Generated plans emit `plan.generated`, `plan.validation_failed`, `plan.repaired`, `plan.fallback`, `plan.approval_requested`, `plan.approved`, `plan.rejected`, `plan.executed`, `plan.injection_suspected`, `plan.replan_requested` and `plan.replanned` events. Planner metrics are exposed on `/metrics`: `harness_plan_total`, `harness_plan_duration_seconds`, `harness_plan_repairs_total`, `harness_plan_validation_failures_total` and `harness_plan_fallback_total`.
 
@@ -140,6 +146,8 @@ For measured studies supply `tuning_traffic_hashes` at the top level. List up to
 
 Preselect at least two representative strata covering workload mix, region, version and peak demand. Specify minimum pairs (at least two), requests, reviewed alerts and incidents for **each origin and stratum** before evaluating. The report includes pooled denominators and candidate minus baseline differences. A regression, incomplete evidence, insufficient coverage or no overall benefit returns `hold`. Exit 0 means `review`, allowing human assessment only. Invalid input returns 2. The command never writes to a controller.
 
+For independently reviewed recovery trials, run `harness work-bench judge manifest.json -probes probes.json -out report.json`. The [manifest](../schemas/eval/trial.v2.schema.json), [observations](../schemas/eval/probes.v2.schema.json) and [report](../schemas/eval/report.v2.schema.json) have separate contracts. Authenticate both inputs before running the command. The CLI checks identity, pairing and coverage. Only `PASS` exits 0. A scripted report alone remains inconclusive. Frozen legacy recordings must be recaptured to support the grounded replay gate.
+
 ## Production deployment baseline
 
 - **Process health.** Use `GET /healthz` for liveness and `GET /readyz` for readiness. In team mode readiness checks PostgreSQL with a two-second deadline and returns 503 on failure. Worker and scheduler expose these routes on the metrics listener. Local mode has no PostgreSQL check.
@@ -157,7 +165,7 @@ Preselect at least two representative strata covering workload mix, region, vers
 
 ### PostgreSQL runtime rollback
 
-A new team database needs only `harness migrate`. The PostgreSQL baseline is `0053_baseline`. Add future changes as numbered files in [migrations](../migrations) and record their SHA-256 checksums with `go test ./migrations -run AppendOnly -update-checksums`. Each migration commits its SQL and checksum together under a transaction-scoped advisory lock. All replicas must use the same application schema and release. Set `HARNESS_AUTO_MIGRATE=false` on runtime replicas. They need read access to `schema_migrations`. Reserve ledger and scheduler gate writes for the owner.
+A new team database needs only `harness migrate`. Apply the numbered migrations from `0053_baseline` through `0060_work_active_leases` in order. See [regional write isolation and capacity checks](operations-acceptance.zh-CN.md) for the dispatch projection, grants and deployment budget. Drain old writers before upgrading. Do not mix schedulers that disagree on lease epochs. See the [upgrade and recovery guide](evaluation-release.zh-CN.md) (Chinese). Add future changes as numbered files in [migrations](../migrations) and record their SHA-256 checksums with `go test ./migrations -run AppendOnly -update-checksums`. Each migration commits its SQL and checksum together under a transaction-scoped advisory lock. All replicas must use the same application schema and release. Set `HARNESS_AUTO_MIGRATE=false` on runtime replicas. They need read access to `schema_migrations`. Reserve ledger and scheduler gate writes for the owner.
 
 For a database with the complete 0051 or 0052 history, schedule an offline cutover. The Helm hook and automatic startup will refuse the old ledger.
 
@@ -194,7 +202,7 @@ For separate local databases, stop writes, verify backups and run `harness local
   running deployment; `harness release-gate` compares two attestations;
   `GET /api/governance/attestation` serves the current one, including the
   same whole-service `release_version` reported by `GET /api/service`.
-- **Cluster-wide admission.** Model-run budgets are transactional
+- **Cluster-wide admission.** Model-run concurrency slots use transactional
   reservations, so replicas cannot oversubscribe; reservations are fenced,
   idempotent per stage and reaped (renewed when the run is really in flight).
   Weighted tenant fairness, priority aging, reserved critical capacity,
@@ -336,7 +344,7 @@ How a single agent run stays bounded, fast and contained.
 
 ### Agent loop safeguards
 
-- **Run budget**: the kernel reads the run's model usage before each reasoning step. At 80% of `HARNESS_RUN_MAX_COST_USD` / `HARNESS_RUN_MAX_TOKENS` (or the profile's tighter `run_limits.max_cost_usd` / `max_tokens`) the model gets a `[kernel notice]` and a conclude-now instruction; at 100% the kernel writes the final answer itself (`stopped` in the result: the hypotheses and last tool results so far, marked UNVERIFIED) and skips the review, so a looping run cannot spend past its limit.
+- **Run budget**: the kernel reads the run's model usage before each reasoning step. At 80% of `HARNESS_RUN_MAX_COST_USD` / `HARNESS_RUN_MAX_TOKENS` (or the profile's tighter `run_limits.max_cost_usd` / `max_tokens`) the model gets a `[kernel notice]` and a conclude-now instruction; at 100% the kernel writes the final answer itself (`stopped` in the result: the hypotheses and last tool results so far, marked UNVERIFIED) and skips the review. The gateway can refuse the next reservation earlier.
 - **Parallel read-only calls**: when one response asks for several tools, the extra calls run together with the first in a kernel-owned `harness.parallel` step (hidden from the model, refused if it calls it) when each is registered, visible, allowed without approval, read-only and not a repeat; at most `max_parallel_tools`. Each call becomes its own observation (`obs:step<N>.<K>`), and a call that fails or changed since planning fails alone. Calls left out (side effects, approval needed, duplicates) are listed in the step summary as `deferred_not_run`; side-effecting calls always go one at a time through the approval gate.
 - **Tool errors as observations**: a read-only call that fails permanently (bad arguments, missing resource, permission) becomes an `outcome=error` observation the agent can adapt to instead of failing the run; transient (retryable) errors still retry the step, and side-effecting calls keep the unknown-effect handling.
 - **Repair feedback**: an unusable response (no parseable tool call, schema-invalid arguments, an invalid decision, an unknown tool) is sent back to the model as a `[correction]` naming the problem (and the available tools) up to twice per attempt before the step retries; repairs are recorded in the step summary.
@@ -351,7 +359,7 @@ How a single agent run stays bounded, fast and contained.
 - **Model routing**: with `HARNESS_MODEL_ROUTINE_ALIAS` / `HARNESS_MODEL_ESCALATED_ALIAS` the first analysis, likely or forced conclusions, stalls, the step after a rejected conclusion and repairs use the escalated alias, the other steps the routine one (`model_tier` in the step summary). A flow node's own alias takes precedence.
 - **Adaptive stop**: when the ledger settles (a VERIFIED hypothesis at ≥ 0.8 and no competing hypothesis open) the agent is advised to conclude, before the step budget or the stall guard would intervene.
 - **Token-budget compaction**: besides every N tool steps, history is compacted when the uncompacted results exceed `HARNESS_COMPACT_TOKENS` (then all but the newest result are folded). The default compactor (`deterministic-v2`) writes one line per result led by its citable ref and renders large JSON objects as their top-level fields; compacted refs, including batch parts, stay citable.
-- **Speculative read-only calls** (`HARNESS_SPECULATIVE_TOOLS`): as each tool call completes in the model's stream, a call that is visible, read-only, allowed without approval and not a repeat starts at once; the tool step that runs the same call (same version, risk and arguments) takes the result. Unused results expire after two minutes; side-effecting calls are never started early.
+- **Speculative read-only calls** (`HARNESS_SPECULATIVE_TOOLS`): after stream validation and accounting, a call that is visible, read-only, allowed without approval and not a repeat starts at once; the tool step that runs the same call (same version, risk and arguments) takes the result. Unused results expire after two minutes; side-effecting calls are never started early.
 - **Observability**: every step summary carries `timings_ms` (queue, context, model, review, tool), exported as `harness_step_phase_seconds{kind,phase}` together with commit time; `harness_agent_loop_events_total{event}` counts repairs, loop guards, notices, batches, convergence, routing, compaction, speculation and artifact-cache hits. The run result carries `loop` (steps, model requests, tokens, cost).
 
 ### Sandbox
