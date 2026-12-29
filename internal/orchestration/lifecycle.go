@@ -273,6 +273,33 @@ func (v *lifecycleVisit) experiment(ctx context.Context) error {
 	return nil
 }
 
+// An observer on another node may finish slightly ahead of this clock.
+// Wait outside the transaction and retain the original evidence timestamps.
+func (s *Service) awaitObservation(ctx context.Context, end time.Time) error {
+	const maxLead = 250 * time.Millisecond
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lead := end.Sub(s.Clock.Now())
+	if lead <= 0 {
+		return nil
+	}
+	if lead > maxLead {
+		return evidence.ErrInvalid
+	}
+	timer := time.NewTimer(lead)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		if s.Clock.Now().Before(end) {
+			return evidence.ErrInvalid
+		}
+		return ctx.Err()
+	}
+}
+
 func (v *lifecycleVisit) measure(ctx context.Context, t TrialRequest) (TrialMeasurement, error) {
 	p := &v.progress
 	i := 0
@@ -280,7 +307,7 @@ func (v *lifecycleVisit) measure(ctx context.Context, t TrialRequest) (TrialMeas
 		i = 1
 	}
 	if i < len(p.Trials) {
-		return p.Trials[i], nil
+		return p.Trials[i], v.service.awaitObservation(ctx, p.Trials[i].Trial.End)
 	}
 	r := v.request()
 	if t.ControlFirst {
@@ -294,6 +321,9 @@ func (v *lifecycleVisit) measure(ctx context.Context, t TrialRequest) (TrialMeas
 	data, err := json.Marshal(m)
 	if err != nil || len(data) > 8<<10 || m.Trial.ControlFirst != t.ControlFirst {
 		return TrialMeasurement{}, evidence.ErrInvalid
+	}
+	if err := v.service.awaitObservation(ctx, m.Trial.End); err != nil {
+		return TrialMeasurement{}, err
 	}
 	p.Trials = append(p.Trials, m)
 	return m, v.save(ctx, "running", false)
@@ -344,6 +374,9 @@ func (v *lifecycleVisit) failback(ctx context.Context) error {
 	}
 	if prior := p.Sample; prior != nil && (prior.Baseline != sample.Baseline || prior.Replay != sample.Replay || sample.Return.End.Before(prior.Return.End)) {
 		return evidence.ErrInvalid
+	}
+	if err := v.service.awaitObservation(ctx, sample.Return.End); err != nil {
+		return err
 	}
 	receipt, err := FailbackFact(w, v.a, sample, v.service.Clock.Now())
 	if err != nil {
