@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -16,12 +17,12 @@ func TestSQLiteFreshLedgerAndReopen(t *testing.T) {
 	}
 	defer store.Close()
 	var count int
-	if err := store.DB().QueryRow("SELECT count(*) FROM cp_schema_migrations").Scan(&count); err != nil || count != 1 {
-		t.Fatalf("fresh migration count = %d, want 1: %v", count, err)
+	if err := store.DB().QueryRow("SELECT count(*) FROM cp_schema_migrations").Scan(&count); err != nil || count != 4 {
+		t.Fatalf("fresh migration count = %d, want 4: %v", count, err)
 	}
 	var version, checksum string
 	var applied int64
-	if err := store.DB().QueryRow("SELECT version, checksum, applied_at FROM cp_schema_migrations").Scan(&version, &checksum, &applied); err != nil {
+	if err := store.DB().QueryRow("SELECT version, checksum, applied_at FROM cp_schema_migrations WHERE version='0053_baseline'").Scan(&version, &checksum, &applied); err != nil {
 		t.Fatal(err)
 	}
 	const pinned = "aeb611ffea1ba252e8bc4b3ecd895612dffedc37c9095c4587dc6f98b6e9f89b"
@@ -45,7 +46,7 @@ func TestSQLiteFreshLedgerAndReopen(t *testing.T) {
 	defer reopened.Close()
 	var ok bool
 	if err := reopened.DB().QueryRow(`SELECT applied_at=? AND checksum=? AND verified_at=42
- FROM cp_schema_migrations,shared_capacity WHERE device_key='kept'`, applied, checksum).Scan(&ok); err != nil || !ok {
+ FROM cp_schema_migrations,shared_capacity WHERE version='0053_baseline' AND device_key='kept'`, applied, checksum).Scan(&ok); err != nil || !ok {
 		t.Fatalf("ledger or data changed on reopen: %v", err)
 	}
 }
@@ -53,7 +54,8 @@ func TestSQLiteFreshLedgerAndReopen(t *testing.T) {
 func TestSQLiteRejectsDamagedSchema(t *testing.T) {
 	for name, damage := range map[string]string{
 		"bad checksum":    "UPDATE cp_schema_migrations SET checksum=lower(hex(zeroblob(32)))",
-		"deleted version": "UPDATE cp_schema_migrations SET version='0054_unknown'",
+		"deleted version": "UPDATE cp_schema_migrations SET version='0054_unknown' WHERE version='0053_baseline'",
+		"missing epoch":   "ALTER TABLE agent_works DROP COLUMN lease_epoch",
 		"wrong ledger":    "ALTER TABLE cp_schema_migrations DROP COLUMN checksum",
 		"missing index":   "DROP INDEX idx_work_actions_recovery",
 		"changed trigger": "DROP TRIGGER event_inbox_coverage_insert; CREATE TRIGGER event_inbox_coverage_insert AFTER INSERT ON event_inbox BEGIN SELECT 1; END",
@@ -109,9 +111,13 @@ func TestSQLiteFutureMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	next := sqliteVersion{version: "0054_history", body: `CREATE TABLE cp_history (id TEXT PRIMARY KEY);
+	next := sqliteVersion{version: "0058_history", body: `CREATE TABLE cp_history (id TEXT PRIMARY KEY);
 INSERT INTO shared_capacity VALUES ('target', 2);`}
-	plan, err := buildSQLitePlan(t.Context(), []sqliteVersion{{version: "0053_baseline", body: sqliteSchema}, next})
+	current, err := sqliteMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := buildSQLitePlan(t.Context(), append(slices.Clone(current), next))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +142,7 @@ INSERT INTO shared_capacity VALUES ('target', 2);`}
 		}
 	}
 	var ok bool
-	if err := store.DB().QueryRow("SELECT checksum=? AND (SELECT count(*) FROM cp_schema_migrations)=2 FROM cp_schema_migrations WHERE version=?", next.checksum(), next.version).Scan(&ok); err != nil || !ok {
+	if err := store.DB().QueryRow("SELECT checksum=? AND (SELECT count(*) FROM cp_schema_migrations)=? FROM cp_schema_migrations WHERE version=?", next.checksum(), len(plan), next.version).Scan(&ok); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	if err := store.migrateSQLite(t.Context()); err == nil {
@@ -176,7 +182,7 @@ func TestSQLiteImportPreservesUpgradedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	var applied int64
-	if err := src.DB().QueryRow("SELECT applied_at FROM cp_schema_migrations").Scan(&applied); err != nil {
+	if err := src.DB().QueryRow("SELECT applied_at FROM cp_schema_migrations WHERE version='0055_work_lease_epoch'").Scan(&applied); err != nil {
 		t.Fatal(err)
 	}
 	if err := src.Close(); err != nil {
@@ -189,7 +195,7 @@ func TestSQLiteImportPreservesUpgradedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ok bool
-	if err := dst.QueryRow(`SELECT applied_at=? AND verified_at=42 FROM cp_schema_migrations, shared_capacity WHERE device_key='target'`, applied).Scan(&ok); err != nil || !ok {
+	if err := dst.QueryRow(`SELECT applied_at=? AND verified_at=42 FROM cp_schema_migrations, shared_capacity WHERE version='0055_work_lease_epoch' AND device_key='target'`, applied).Scan(&ok); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 }

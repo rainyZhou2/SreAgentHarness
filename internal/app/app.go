@@ -276,6 +276,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	collectPoolMetrics(metrics.Reg, pool)
 	h := plugin.NewHost(mode, log)
 	control := db.control(pool)
+	h.Provide("inventory", control.Inventory())
 	h.OnClose(func(context.Context) error { return control.Close() })
 	defer func() {
 		if err != nil {

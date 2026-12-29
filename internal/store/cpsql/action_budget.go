@@ -79,35 +79,54 @@ func (s *Store) reserveActionUnits(ctx context.Context, tx *sql.Tx, rec action.R
 
 func (s *Store) releaseActionBudget(ctx context.Context, tx *sql.Tx, rec action.Record) error {
 	for _, n := range rec.Resources {
-		if n.Cluster != "" {
-			if err := s.releasePlacement(ctx, tx, rec, n); err != nil {
+		if n.InventoryEpoch > 0 {
+			bound, err := s.hasCapacityBinding(ctx, tx, capacityKeys(rec, n), n.Units)
+			if err != nil {
 				return err
 			}
+			if bound {
+				continue
+			}
+			if rec.State != action.StateFailed {
+				return quota.ErrFenced
+			}
 		}
-		now := s.now()
-		res, err := tx.ExecContext(ctx, s.q(`UPDATE admission_budgets SET reserved=reserved-?,version=version+1,
+		if err := s.releaseActionUnits(ctx, tx, rec, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) releaseActionUnits(ctx context.Context, tx *sql.Tx, rec action.Record, n quota.Demand) error {
+	if n.Cluster != "" {
+		if err := s.releasePlacement(ctx, tx, rec, n); err != nil {
+			return err
+		}
+	}
+	now := s.now()
+	res, err := tx.ExecContext(ctx, s.q(`UPDATE admission_budgets SET reserved=reserved-?,version=version+1,
 			updated_at=CASE WHEN ? AND updated_at<? THEN ? ELSE updated_at END
 			WHERE tenant_id=? AND queue=? AND resource=? AND reserved>=?`),
-			n.Units, rec.State != action.StateFailed, s.t(now), s.t(now), rec.TenantID, n.Scope, n.Resource, n.Units)
-		if err != nil {
-			return err
-		}
-		if count, err := res.RowsAffected(); err != nil {
-			return err
-		} else if count != 1 {
-			return quota.ErrFenced
-		}
-		res, err = tx.ExecContext(ctx, s.q(`UPDATE admission_reservations SET status='RELEASED',updated_at=?
+		n.Units, rec.State != action.StateFailed, s.t(now), s.t(now), rec.TenantID, n.Scope, n.Resource, n.Units)
+	if err != nil {
+		return err
+	}
+	if count, err := res.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return quota.ErrFenced
+	}
+	res, err = tx.ExecContext(ctx, s.q(`UPDATE admission_reservations SET status='RELEASED',updated_at=?
 			WHERE tenant_id=? AND idempotency_key=? AND owner=? AND resource=? AND queue=? AND units=? AND status='ACTIVE'`),
-			s.t(now), rec.TenantID, actionBudgetKey(rec.ID, n.Resource, n.Scope), rec.ID, n.Resource, n.Scope, n.Units)
-		if err != nil {
-			return err
-		}
-		if count, err := res.RowsAffected(); err != nil {
-			return err
-		} else if count != 1 {
-			return quota.ErrFenced
-		}
+		s.t(now), rec.TenantID, actionBudgetKey(rec.ID, n.Resource, n.Scope), rec.ID, n.Resource, n.Scope, n.Units)
+	if err != nil {
+		return err
+	}
+	if count, err := res.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return quota.ErrFenced
 	}
 	return nil
 }

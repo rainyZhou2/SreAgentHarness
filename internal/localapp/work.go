@@ -91,6 +91,7 @@ func buildLocalWork(ctx context.Context, cfg Config, local LocalFile, server *ap
 	activate := kernel.AuthorizedActivation(store.CheckSharedActivation)
 	host := plugin.NewHost("local", cfg.Log)
 	host.Security = control.security.Service
+	host.Provide("inventory", store.Inventory())
 	exts, err := plugin.BuildAll(ctx, plugin.WorkExt, host, local.WorkExtensions)
 	if err != nil {
 		return nil, err

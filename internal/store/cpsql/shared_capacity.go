@@ -85,6 +85,11 @@ func (s *Store) reservePlacement(ctx context.Context, tx *sql.Tx, r action.Recor
 	if err := tx.QueryRowContext(ctx, s.q("SELECT verified_at FROM shared_capacity WHERE device_key=?"+s.forUpdate()), k.device).Scan(&verified); err != nil {
 		return err
 	}
+	if q.InventoryEpoch > 0 {
+		if err := s.checkInventory(ctx, tx, q.Cluster, q.InventoryEpoch, q.InventoryAsOf); err != nil {
+			return err
+		}
+	}
 	now := s.now()
 	if !q.ObservedAt.After(verified.T) || now.Sub(q.ObservedAt) > quota.MaxObservationAge {
 		return fmt.Errorf("%w: refresh physical inventory", quota.ErrExhausted)
@@ -180,4 +185,55 @@ func (s *Store) releasePlacement(ctx context.Context, tx *sql.Tx, r action.Recor
 	}
 	_, err = tx.ExecContext(ctx, s.q("DELETE FROM capacity_claims WHERE device_key=? AND claim_key=?"), k.device, k.claim)
 	return err
+}
+
+func (s *Store) hasCapacityBinding(ctx context.Context, tx *sql.Tx, k placementKeys, units int64) (bool, error) {
+	var bound int64
+	if err := tx.QueryRowContext(ctx, s.q("SELECT COUNT(*) FROM capacity_bindings WHERE device_key=? AND claim_key=?"), k.device, k.claim).Scan(&bound); err != nil {
+		return false, err
+	}
+	if bound != 0 && bound != units {
+		return false, quota.ErrFenced
+	}
+	return bound == units, nil
+}
+
+func (s *Store) reflectCapacity(ctx context.Context, tx *sql.Tx, r action.Record) error {
+	if r.Inspect == nil || len(r.Inspect.Bindings) == 0 || (r.State != action.StateApplied && r.State != action.StateVerifying && r.State != action.StateVerified && r.State != action.StateDegraded) {
+		return nil
+	}
+	for _, n := range r.Resources {
+		if n.InventoryEpoch == 0 {
+			continue
+		}
+		k := capacityKeys(r, n)
+		bound, err := s.hasCapacityBinding(ctx, tx, k, n.Units)
+		if err != nil {
+			return err
+		}
+		if bound {
+			continue
+		}
+		if r.DispatchedAt == nil || r.Inspect.Applied == nil || !*r.Inspect.Applied {
+			return quota.ErrFenced
+		}
+		if err := n.ValidateBindings(r.TargetUID, r.TargetVersion, *r.DispatchedAt, s.now(), r.Inspect.Bindings); err != nil {
+			return err
+		}
+		if err := s.releaseActionUnits(ctx, tx, r, n); err != nil {
+			return err
+		}
+		if err := s.confirmOccupancy(ctx, tx, n, r.Inspect.Bindings); err != nil {
+			return err
+		}
+		key := func(value string) string { return cpkit.MustHash([]string{k.device, value}) }
+		for _, b := range r.Inspect.Bindings {
+			_, err := tx.ExecContext(ctx, s.q(`INSERT INTO capacity_bindings(device_key,claim_key,node_key,pod_key,instance_key,parent_key,layout_key,target_key,observed_at)
+   VALUES(?,?,?,?,?,?,?,?,?)`), k.device, k.claim, key(b.NodeUID), key(b.PodUID), key(b.Instance), key(b.Parent), key(b.Layout), cpkit.MustHash([]string{k.device, b.TargetUID, b.Generation}), s.t(b.ObservedAt))
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

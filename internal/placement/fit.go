@@ -2,6 +2,7 @@ package placement
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
@@ -15,13 +16,19 @@ import (
 	"go-sre-harness/internal/quota"
 )
 
+type DeviceUsage struct {
+	Allocatable    int64
+	RequestedByPod map[string]int64
+}
+
 type Capacity struct {
+	Usage     map[string]DeviceUsage
 	Device    string
 	Nodes     []quota.NodeCapacity
 	Available int64
 }
 
-func gpu(name v1.ResourceName) bool {
+func IsGPU(name v1.ResourceName) bool {
 	return name == "nvidia.com/gpu" || strings.HasPrefix(string(name), "nvidia.com/mig-")
 }
 
@@ -44,7 +51,83 @@ func requests(p *v1.Pod) v1.ResourceList {
 	return req
 }
 
+func PodRequests(p *v1.Pod) (string, v1.ResourceList) {
+	if p.Status.Phase == v1.PodFailed || p.Status.Phase == v1.PodSucceeded {
+		return "", nil
+	}
+	node := p.Spec.NodeName
+	if node == "" {
+		node = p.Status.NominatedNodeName
+	}
+	return node, requests(p.DeepCopy())
+}
+
+type Occupancy struct {
+	Resources v1.ResourceList
+	GPUs      map[v1.ResourceName]map[string]int64
+}
+
+func FitOccupied(spec v1.PodSpec, nodes []v1.Node, occupied map[string]Occupancy, perReplica, replicas int64) (Capacity, error) {
+	return fit(spec, nodes, perReplica, replicas, func(device v1.ResourceName, free map[string]v1.ResourceList, requested map[string]map[string]int64) error {
+		if q := occupied[""].Resources[device]; q.Sign() > 0 {
+			return fmt.Errorf("%w: unassigned GPU workload pending", quota.ErrExhausted)
+		}
+		for node, remaining := range free {
+			for key, q := range occupied[node].Resources {
+				v := remaining[key]
+				v.Sub(q)
+				remaining[key] = v
+			}
+			requested[node] = maps.Clone(occupied[node].GPUs[device])
+		}
+		return nil
+	})
+}
+
 func Fit(spec v1.PodSpec, nodes []v1.Node, pods []v1.Pod, perReplica, replicas int64) (Capacity, error) {
+	return fit(spec, nodes, perReplica, replicas, func(device v1.ResourceName, free map[string]v1.ResourceList, requested map[string]map[string]int64) error {
+		for j := range pods {
+			p := &pods[j]
+			node, used := PodRequests(p)
+			if used == nil {
+				continue
+			}
+			remaining, ok := free[node]
+			if !ok && node != "" {
+				continue
+			}
+
+			if node == "" {
+				if q := used[device]; q.Sign() > 0 {
+					return fmt.Errorf("%w: unassigned GPU workload pending", quota.ErrExhausted)
+				}
+				continue
+			}
+			if q := used[device]; q.Sign() > 0 {
+				units, exact := q.AsInt64()
+				if !exact {
+					return fmt.Errorf("invalid Pod GPU request")
+				}
+				if requested[node] == nil {
+					requested[node] = make(map[string]int64)
+				}
+				if _, seen := requested[node][string(p.UID)]; seen && p.UID != "" {
+					return fmt.Errorf("duplicate GPU workload in inventory")
+				}
+				requested[node][string(p.UID)] = units
+			}
+			for key, q := range used {
+				v := remaining[key]
+				v.Sub(q)
+				remaining[key] = v
+			}
+		}
+
+		return nil
+	})
+}
+
+func fit(spec v1.PodSpec, nodes []v1.Node, perReplica, replicas int64, load func(v1.ResourceName, map[string]v1.ResourceList, map[string]map[string]int64) error) (Capacity, error) {
 	var out Capacity
 	if perReplica < 1 || replicas < 1 || replicas > math.MaxInt64/perReplica {
 		return out, fmt.Errorf("invalid replica demand")
@@ -61,7 +144,7 @@ func Fit(spec v1.PodSpec, nodes []v1.Node, pods []v1.Pod, perReplica, replicas i
 	target := &v1.Pod{Spec: *spec.DeepCopy()}
 	demand := requests(target)
 	for n, q := range demand {
-		if !gpu(n) || q.IsZero() {
+		if !IsGPU(n) || q.IsZero() {
 			continue
 		}
 		if val, ok := q.AsInt64(); !ok || val != perReplica || out.Device != "" {
@@ -108,31 +191,9 @@ func Fit(spec v1.PodSpec, nodes []v1.Node, pods []v1.Pod, perReplica, replicas i
 			free[n.Name] = n.Status.Allocatable.DeepCopy()
 		}
 	}
-	for j := range pods {
-		p := &pods[j]
-		if p.Status.Phase == v1.PodFailed || p.Status.Phase == v1.PodSucceeded {
-			continue
-		}
-		node := p.Spec.NodeName
-		if node == "" {
-			node = p.Status.NominatedNodeName
-		}
-		remaining, ok := free[node]
-		if !ok && node != "" {
-			continue
-		}
-		used := requests(p.DeepCopy())
-		if node == "" {
-			if q := used[v1.ResourceName(out.Device)]; q.Sign() > 0 {
-				return out, fmt.Errorf("%w: unassigned GPU workload pending", quota.ErrExhausted)
-			}
-			continue
-		}
-		for key, q := range used {
-			v := remaining[key]
-			v.Sub(q)
-			remaining[key] = v
-		}
+	requested := make(map[string]map[string]int64)
+	if err := load(v1.ResourceName(out.Device), free, requested); err != nil {
+		return out, err
 	}
 	for j := range nodes {
 		n := &nodes[j]
@@ -170,6 +231,18 @@ func Fit(spec v1.PodSpec, nodes []v1.Node, pods []v1.Pod, perReplica, replicas i
 		if slots > (math.MaxInt64-out.Available)/perReplica {
 			return out, fmt.Errorf("invalid allocatable capacity")
 		}
+		total := n.Status.Allocatable[v1.ResourceName(out.Device)]
+		allocatable, exact := total.AsInt64()
+		if !exact {
+			return out, fmt.Errorf("invalid device quantities in inventory")
+		}
+		if out.Usage == nil {
+			out.Usage = make(map[string]DeviceUsage)
+		}
+		if _, duplicate := out.Usage[string(n.UID)]; duplicate {
+			return out, fmt.Errorf("duplicate node UID in inventory")
+		}
+		out.Usage[string(n.UID)] = DeviceUsage{Allocatable: allocatable, RequestedByPod: requested[n.Name]}
 		out.Nodes = append(out.Nodes, quota.NodeCapacity{UID: string(n.UID), Name: n.Name, Free: slots * perReplica})
 		out.Available += slots * perReplica
 	}

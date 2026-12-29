@@ -20,16 +20,31 @@ type NodeCapacity struct {
 	Free int64
 }
 
+type Binding struct {
+	Cluster    string    `json:"cluster"`
+	Device     string    `json:"device"`
+	TargetUID  string    `json:"target_uid"`
+	Generation string    `json:"generation"`
+	PodUID     string    `json:"pod_uid"`
+	NodeUID    string    `json:"node_uid"`
+	Instance   string    `json:"instance"`
+	Parent     string    `json:"parent"`
+	Layout     string    `json:"layout,omitempty"`
+	ObservedAt time.Time `json:"observed_at"`
+}
+
 type Demand struct {
-	Cluster    string `json:"cluster,omitempty"`
-	Device     string `json:"device,omitempty"`
-	PerReplica int64  `json:"per_replica,omitempty"`
-	Resource   string `json:"resource"`
-	Scope      string `json:"scope"`
-	Units      int64  `json:"units"`
+	InventoryEpoch int64  `json:"inventory_epoch,omitempty"`
+	Cluster        string `json:"cluster,omitempty"`
+	Device         string `json:"device,omitempty"`
+	PerReplica     int64  `json:"per_replica,omitempty"`
+	Resource       string `json:"resource"`
+	Scope          string `json:"scope"`
+	Units          int64  `json:"units"`
 }
 
 type Quote struct {
+	InventoryAsOf time.Time      `json:"-"`
 	PhysicalLimit int64          `json:"physical_limit,omitempty"`
 	Nodes         []NodeCapacity `json:"-"`
 	Demand
@@ -54,6 +69,11 @@ func Demands(quotes []Quote) ([]Demand, error) {
 	for _, q := range quotes {
 		if !ActionResource(q.Resource) || q.Scope == "" || q.Units <= 0 || q.Available < 0 || q.ObservedAt.IsZero() {
 			return nil, fmt.Errorf("%w: invalid action resource quote", ErrInvalid)
+		}
+		if q.InventoryEpoch != 0 || !q.InventoryAsOf.IsZero() {
+			if q.Resource != ResourceGPU || q.Cluster == "" || q.InventoryEpoch < 1 || q.InventoryAsOf.IsZero() || q.ObservedAt.After(q.InventoryAsOf) {
+				return nil, fmt.Errorf("%w: incomplete inventory fence", ErrInvalid)
+			}
 		}
 		if q.Resource == ResourceTraffic {
 			if q.Cluster == "" || q.Device != "" || q.PerReplica != 0 || len(q.Nodes) != 0 {

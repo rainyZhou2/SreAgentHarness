@@ -154,7 +154,8 @@ type PreflightResult struct {
 
 // InspectResult is a read-only reconciliation of an uncertain effect.
 type InspectResult struct {
-	ObservedVersion string `json:"observed_version,omitempty"`
+	Bindings        []quota.Binding `json:"capacity_bindings,omitempty"`
+	ObservedVersion string          `json:"observed_version,omitempty"`
 	// Applied is nil when the executor cannot tell.
 	Applied *bool `json:"applied,omitempty"`
 	// Ready is false if an applied mutation is waiting for provider convergence.

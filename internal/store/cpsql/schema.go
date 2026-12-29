@@ -18,6 +18,9 @@ import (
 //go:embed schema.sql
 var sqliteSchema string
 
+//go:embed events_schema.sql
+var sqliteInboxClaims string
+
 const createSQLiteLedger = `CREATE TABLE cp_schema_migrations (
  version TEXT NOT NULL PRIMARY KEY, applied_at INTEGER NOT NULL, checksum TEXT NOT NULL
 )`
@@ -42,6 +45,10 @@ var sqliteMigrations = sync.OnceValues(func() ([]sqliteVersion, error) {
 	defer cancel()
 	return buildSQLitePlan(ctx, []sqliteVersion{
 		{version: "0053_baseline", body: sqliteSchema},
+		{version: "0055_work_lease_epoch", body: `ALTER TABLE agent_works ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0
+ CHECK (typeof(lease_epoch) = 'integer' AND lease_epoch >= 0);`},
+		{version: "0056_inbox_claims", body: sqliteInboxClaims},
+		{version: "0057_inventory", body: sqliteInventorySchema},
 	})
 })
 

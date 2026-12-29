@@ -290,6 +290,9 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 				return err
 			}
 		}
+		if err := s.reflectCapacity(ctx, tx, r); err != nil {
+			return err
+		}
 		if len(stored.Resources) > 0 && stored.State != r.State && (r.State == action.StateVerified || r.State == action.StateFailed || r.State == action.StateDegraded) {
 			if err := s.releaseActionBudget(ctx, tx, r); err != nil {
 				return err
