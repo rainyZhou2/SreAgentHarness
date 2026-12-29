@@ -32,6 +32,7 @@ const workBenchUsage = `usage:
   harness work-bench reliability <study.json> [-out comparison.json]
   harness work-bench timeline -tenant <id> -work <id> -out timeline.json
   harness work-bench playback <timeline.json> -at 15m
+  harness work-bench fork <recording.json> -digest sha256:... -step N [-against other.json -other-digest sha256:...] [-html]
   harness work-bench record -tenant <id> -work <id> [-out case.json]     (needs HARNESS_DATABASE_URL)
   harness work-bench replay -tenant <id> -work <id> [-out result.json]   (needs HARNESS_DATABASE_URL)
   harness work-bench load [-store sqlite|postgres] [-works N] [-events N] [-snapshots N] [-concurrency N]
@@ -51,6 +52,9 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, workBenchUsage)
 		return 2
+	}
+	if args[0] == "fork" {
+		return workBenchFork(args[1:], stdout, stderr)
 	}
 	fs := flag.NewFlagSet("work-bench "+args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
