@@ -29,6 +29,7 @@ func run() error {
 	flag.StringVar(&c.Run, "run", "", "unique load test identifier")
 	flag.StringVar(&c.Tenant, "tenant", "", "expected authenticated test tenant")
 	flag.StringVar(&c.Work, "work", "", "read and verify the timeline of this Work instead of ingesting events")
+	flag.BoolVar(&c.Async, "async", false, "require acknowledged asynchronous event admission")
 	flag.StringVar(&c.Source, "source", "", "authorized event source ID")
 	flag.StringVar(&c.Type, "type", "", "event type")
 	flag.StringVar(&c.Subject, "subject", "", "test subject reference")

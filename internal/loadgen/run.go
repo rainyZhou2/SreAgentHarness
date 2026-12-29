@@ -14,6 +14,7 @@ import (
 )
 
 type Config struct {
+	Async          bool          `json:"async,omitempty"`
 	Target         string        `json:"target"`
 	Tenant         string        `json:"tenant"`
 	Run            string        `json:"run"`
@@ -41,7 +42,7 @@ func (c Config) validate() error {
 		return errors.New("invalid identity or load bounds")
 	}
 	if c.Work != "" {
-		if !key.MatchString(c.Work) || c.ReadDelay < 0 || c.ReadDelay > c.Timeout || c.ReconnectEvery < 0 || c.Source != "" || c.Subject != "" || c.Type != "" || c.Repeat > 1 {
+		if c.Async || !key.MatchString(c.Work) || c.ReadDelay < 0 || c.ReadDelay > c.Timeout || c.ReconnectEvery < 0 || c.Source != "" || c.Subject != "" || c.Type != "" || c.Repeat > 1 {
 			return errors.New("invalid stream workload")
 		}
 	} else if !key.MatchString(c.Source) || !key.MatchString(c.Type) || len(c.Subject) == 0 || len(c.Subject) > 512 || c.Repeat < 0 || c.Repeat > 10000 || c.ReadDelay != 0 || c.ReconnectEvery != 0 {

@@ -100,3 +100,36 @@ func TestRejectUnsafeOrUnboundedLoad(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+func TestAsyncReceiptNeedsServerConfirmation(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				if r.Header.Get("Prefer") != "respond-async" {
+					t.Error("missing preference")
+				}
+				if applied {
+					w.Header().Set("Preference-Applied", "respond-async")
+				}
+				w.WriteHeader(http.StatusAccepted)
+				fmt.Fprint(w, `{"state":"NEW","inbox_id":"i"}`)
+				return
+			}
+			if r.Header.Get("Prefer") != "" {
+				t.Error("preference on read")
+			}
+			fmt.Fprint(w, `{"inbox_id":"i","state":"IGNORED","decision":"ignored","envelope":{"tenant_id":"test","event_id":"trial-0","source":"probe"}}`)
+		}))
+		c := config(srv.URL)
+		c.Async = true
+		if c.validate() == nil {
+			t.Fatal("stream should reject async mode")
+		}
+		c.Work, c.Source, c.Type, c.Subject = "", "probe", "probe.observation", "service://lab/pool"
+		report, err := Run(t.Context(), c, "SECRET", nil)
+		srv.Close()
+		if err != nil || applied && (report.Verified != 1 || len(report.Failures) > 0) || !applied && (report.Verified != 0 || report.Failures["async_not_applied"] != 1) {
+			t.Fatalf("applied=%v report=%+v err=%v", applied, report, err)
+		}
+	}
+}

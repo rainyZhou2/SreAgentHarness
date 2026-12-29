@@ -25,6 +25,9 @@ func (c *client) request(ctx context.Context, path string, body []byte, after in
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+		if c.Async {
+			req.Header.Set("Prefer", "respond-async")
+		}
 		if c.sourceKey != "" {
 			signature := hmac.New(sha256.New, []byte(c.sourceKey))
 			signature.Write(body)
@@ -53,6 +56,9 @@ func (c *client) exchange(ctx context.Context, path string, body []byte, v any) 
 	if err != nil || len(raw) > limit || json.Unmarshal(raw, v) != nil {
 		return status, "invalid_response"
 	}
+	if body != nil && c.Async && resp.Header.Get("Preference-Applied") != "respond-async" {
+		return status, "async_not_applied"
+	}
 	return status, ""
 }
 
@@ -80,9 +86,10 @@ func (c *client) ingest(ctx context.Context, s *Sample) string {
 	var r receipt
 	var failure string
 	s.Status, failure = c.exchange(ctx, "/api/events", body, &r)
-	if failure != "" {
+	if failure != "" && failure != "async_not_applied" {
 		return failure
 	}
+	modeFailure := failure
 	if !key.MatchString(r.ID) || r.Duplicate != (s.Status == 200) {
 		return "invalid_receipt"
 	}
@@ -104,7 +111,7 @@ func (c *client) ingest(ctx context.Context, s *Sample) string {
 				return "missing_decision"
 			}
 			s.Work = check.Work
-			return ""
+			return modeFailure
 		case "NEW", "FAILED":
 			if !pause(ctx, delay) {
 				return "pending"
