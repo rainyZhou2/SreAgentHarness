@@ -84,10 +84,8 @@ def crash(release, initial, futures, cut):
     info = initial["worker"][pod]
     node = info["node"]
     match = re.fullmatch("containerd://([0-9a-f]{64})", info["container"])
-    require(match and node in (release.c.name + "-worker", release.c.name + "-worker2"),
-            "worker not on a disposable node")
-    release.c.run("docker", "exec", node, "ctr", "-n", "k8s.io", "tasks", "kill",
-                  "--signal", "SIGKILL", match[1], timeout=10)
+    require(match, "invalid worker container")
+    release.c.stop_worker(node, match[1])
     release.k("delete", "pod", pod, "--wait=false")
     print("killed in-flight worker", pod, victim["run"], flush=True)
     return victim

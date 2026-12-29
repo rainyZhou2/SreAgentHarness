@@ -91,7 +91,7 @@ class Release:
         self.token = secrets.token_hex(32)
 
     def k(self, *args, data=None):
-        return self.c.run("kubectl", "--context", "kind-" + self.c.name, "-n", NS,
+        return self.c.run("kubectl", "--context", self.c.context, "-n", NS,
                           "--request-timeout=40s", *args, data=data)
 
     def create(self, kind, name, **fields):
@@ -99,11 +99,15 @@ class Release:
                                                          metadata={"name": name}, **fields)))
 
     def adapter(self):
-        self.c.kube("create", "configmap", "adapter", "--from-file=" + str(HERE / "bridge.py"))
+        self.c.kube("create", "configmap", "adapter", "--from-file=" + str(HERE / "bridge.py"),
+                    "--from-file=" + str(HERE / "workload_server.py"))
         self.c.service("bridge", "bridge")
+        env = []
+        if self.c.model_relay:
+            env.append(dict(name="LAB_MODEL_RELAY", value=self.c.model_relay.start(self.c)))
         self.c.pod("bridge", "bridge", dict(src={"configMap": {"name": "adapter"}},
                                           tls={"secret": {"secretName": "tls"}},
-                                          auth={"secret": {"secretName": "auth"}}), [])
+                                          auth={"secret": {"secretName": "auth"}}), env)
         self.c.wait_ready()
 
     def setup(self):
@@ -175,7 +179,7 @@ class Release:
                       actions=dict(enabled=True, dryRun=False, allowlist=["config.transition"],
                                    scope=[target(lane) for lane in LANES]),
                       serviceAccountName="control", serviceAccountToken=True)
-        self.c.run("helm", "install", "live", str(CHART), "--namespace", NS, "--kube-context", "kind-" + self.c.name,
+        self.c.run("helm", "install", "live", str(CHART), "--namespace", NS, "--kube-context", self.c.context,
                    "-f", "-", "--timeout", "120s", data=json.dumps(values), timeout=160)
         for role in ("api", "scheduler", "worker"):
             self.k("rollout", "status", "deployment/live-" + role, "--timeout=36s")

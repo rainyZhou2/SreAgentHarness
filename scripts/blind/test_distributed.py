@@ -100,6 +100,7 @@ class CompatibilityTest(unittest.TestCase):
     def test_only_single_lane_component_exposes_order_history(self):
         import os
         import runpy
+        import threading
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         path = str(Path(__file__).with_name("checkout.py"))
@@ -107,7 +108,7 @@ class CompatibilityTest(unittest.TestCase):
             with patch.dict(os.environ, MODE="live", LANE=lane), patch("ssl.create_default_context"):
                 handler = runpy.run_path(path)["Checkout"]
                 req = Mock()
-                req.server = SimpleNamespace(history=[(100, 1), (101, 0)])
+                req.server = SimpleNamespace(lock=threading.Lock(), history=[(100, 1), (101, 0)])
                 req.path = "/samples"
                 handler.do_GET(req)
                 self.assertEqual(req.reply.call_args.args[0], status)

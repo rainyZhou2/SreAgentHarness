@@ -39,6 +39,7 @@ def install(cluster, image=IMAGE):
                      readinessProbe=dict(httpGet=dict(scheme="HTTPS", path="/-/ready", port=8443), periodSeconds=2),
                      volumeMounts=[dict(name=k, mountPath="/" + k, readOnly=k != "data") for k in ("config", "tls", "data")])
     cluster.apply("Pod", "prometheus", spec=dict(automountServiceAccountToken=False, containers=[container],
+        **cluster.network_options(""),
         securityContext=dict(runAsNonRoot=True, runAsUser=65532, fsGroup=65532, seccompProfile={"type": "RuntimeDefault"}),
         volumes=[dict(name="config", configMap={"name": "prometheus"}), dict(name="tls", secret={"secretName": "tls"}),
                  dict(name="data", emptyDir={"sizeLimit": "256Mi"})]))

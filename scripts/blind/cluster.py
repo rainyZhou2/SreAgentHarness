@@ -34,13 +34,15 @@ class Cluster:
         self.env = {k: os.environ[k] for k in ("HOME", "PATH")}
         self.env.update(KUBECONFIG=str(root / "config"), KIND_EXPERIMENTAL_PROVIDER="docker")
         self.stack = ExitStack()
+        self.context = "kind-" + self.name
+        self.model_relay = None
 
     def run(self, *args, data=None, timeout=50):
         return subprocess.run(args, input=data, env=self.env, cwd=self.root, check=True,
                               text=True, stdout=subprocess.PIPE, timeout=timeout).stdout.strip()
 
     def kube(self, *args, data=None):
-        return self.run("kubectl", "--context", "kind-" + self.name, "-n", "blind",
+        return self.run("kubectl", "--context", self.context, "-n", "blind",
                         "--request-timeout=45s", *args, data=data)
 
     def apply(self, kind, name, **fields):
@@ -75,22 +77,31 @@ class Cluster:
                      "--kubeconfig", self.env["KUBECONFIG"], "--wait", "150s", timeout=230)
             cfg = json.loads(self.kube("config", "view", "--minify", "--raw", "-o", "json"))
             api = cfg["clusters"][0]["cluster"]
-            if cfg["current-context"] != "kind-" + self.name or not api["server"].startswith("https://127.0.0.1:"):
+            if cfg["current-context"] != self.context or not api["server"].startswith("https://127.0.0.1:"):
                 raise RuntimeError("unexpected Kubernetes context")
             (self.root / "api.crt").write_bytes(base64.b64decode(api["certificate-authority-data"]))
             self.run("kind", "load", "image-archive", "--name", self.name, "images.tar", timeout=240)
-            self.kube("create", "namespace", "blind")
-            self.kube("label", "namespace", "blind", "pod-security.kubernetes.io/enforce=restricted")
-            for lane in self.lanes:
-                reader = lane + "reader"
-                self.kube("create", "serviceaccount", reader)
-                self.kube("create", "role", reader, "--resource=configmaps", "--resource-name=" + lane + "routes", "--verb=get")
-                self.kube("create", "rolebinding", reader, "--role=" + reader, "--serviceaccount=blind:" + reader)
-            if self.lanes == ("",):
-                self.kube("create", "serviceaccount", "writer")
-                self.bind_writer("blind:writer")
-                (self.root / "writer").write_text(self.kube("create", "token", "writer", "--duration=15m"))
+            self.prepare()
             yield api["server"]
+
+    def stop_worker(self, node, container):
+        if node not in (self.name + "-worker", self.name + "-worker2") or not re.fullmatch("[0-9a-f]{64}", container):
+            raise ValueError("worker not on a disposable node")
+        self.run("docker", "exec", node, "ctr", "-n", "k8s.io", "tasks", "kill",
+                 "--signal", "SIGKILL", container, timeout=10)
+
+    def prepare(self):
+        self.kube("create", "namespace", "blind")
+        self.kube("label", "namespace", "blind", "pod-security.kubernetes.io/enforce=restricted")
+        for lane in self.lanes:
+            reader = lane + "reader"
+            self.kube("create", "serviceaccount", reader)
+            self.kube("create", "role", reader, "--resource=configmaps", "--resource-name=" + lane + "routes", "--verb=get")
+            self.kube("create", "rolebinding", reader, "--role=" + reader, "--serviceaccount=blind:" + reader)
+        if self.lanes == ("",):
+            self.kube("create", "serviceaccount", "writer")
+            self.bind_writer("blind:writer")
+            (self.root / "writer").write_text(self.kube("create", "token", "writer", "--duration=15m"))
 
     def bind_writer(self, account):
         self.kube("create", "role", "writer", "--resource=configmaps", "--verb=get,patch",
@@ -125,8 +136,12 @@ class Cluster:
                     securityContext=dict(runAsUser=65532, runAsGroup=65532, runAsNonRoot=True,
                                          fsGroup=65532, seccompProfile={"type": "RuntimeDefault"}),
                     containers=[container], volumes=[dict(name=k, **v) for k, v in mounts.items()])
+        spec.update(self.network_options(lane))
         self.kube("create", "-f", "-", data=json.dumps(dict(apiVersion="v1", kind="Pod",
                   metadata=dict(name=name, labels=dict(app=name)), spec=spec)))
+
+    def network_options(self, lane):
+        return {}
 
     def deploy(self):
         names = [mode + str(i) for mode in MODES for i in range(2)]
@@ -135,6 +150,8 @@ class Cluster:
             hosts.extend(["corrupt", *("replay-" + k for k in KEYS)])
         services = [lane + name for lane in self.lanes for name in [*hosts, *("observer-" + k for k in KEYS)]]
         sans = "IP:127.0.0.1,DNS:bridge.blind,DNS:prometheus.blind," + ",".join("DNS:" + name for name in services)
+        if self.model_relay:
+            sans += ",IP:" + self.model_relay.gateway
         (self.root / "openssl.cnf").write_text(
             "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=" + sans + "\n")
         self.run("openssl", "req", "-config", "openssl.cnf", "-x509", "-newkey", "ec",
@@ -142,7 +159,8 @@ class Cluster:
                  "-keyout", "tls.key", "-out", "tls.crt", "-days", "1")
         self.kube("create", "secret", "tls", "tls", "--key=tls.key", "--cert=tls.crt")
         self.kube("create", "configmap", "trust", "--from-file=ca.crt=tls.crt")
-        self.kube("create", "configmap", "src", "--from-file=" + str(HERE / "checkout.py"))
+        self.kube("create", "configmap", "src", "--from-file=" + str(HERE / "checkout.py"),
+                    "--from-file=" + str(HERE / "workload_server.py"))
         (self.root / "token").write_text(secrets.token_hex(32))
         self.kube("create", "secret", "generic", "auth", "--from-file=token")
         for lane in self.lanes:
@@ -195,7 +213,7 @@ class Cluster:
     def forward(self, name, namespace="blind", port=8443, resource="pod", scheme="https"):
         log = self.root / (name + "-" + secrets.token_hex(4) + ".log")
         output = self.stack.enter_context(log.open("w"))
-        proc = subprocess.Popen(["kubectl", "--context", "kind-" + self.name, "-n", namespace,
+        proc = subprocess.Popen(["kubectl", "--context", self.context, "-n", namespace,
                                  "port-forward", "--address=127.0.0.1", resource + "/" + name, ":" + str(port)],
                                 env=self.env, stdout=output, text=True)
 

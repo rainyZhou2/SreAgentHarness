@@ -3,11 +3,14 @@
 import hmac
 import http.client
 import json
+import os
 import re
 import ssl
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+from workload_server import Workload
 
 LANES = ("east-", "west-")
 KEYS = ("inventory", "pricing")
@@ -46,9 +49,14 @@ def infer(model, prompt, tools=None):
     body = dict(model=model, temperature=0, max_tokens=180, messages=[dict(role="user", content=prompt)])
     if tools:
         body["tools"] = tools
-    conn = http.client.HTTPConnection("model-runner.docker.internal", 80, timeout=32)
-    status, raw = request(conn, "POST", "/engines/v1/chat/completions", json.dumps(body),
-                          {"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if relay := os.environ.get("LAB_MODEL_RELAY"):
+        ctx = ssl.create_default_context(cafile="/tls/tls.crt")
+        conn = http.client.HTTPSConnection(relay, timeout=32, context=ctx)
+        headers["Authorization"] = "Bearer " + Path("/auth/token").read_text().strip()
+    else:
+        conn = http.client.HTTPConnection("model-runner.docker.internal", 80, timeout=32)
+    status, raw = request(conn, "POST", "/engines/v1/chat/completions", json.dumps(body), headers)
     if status != 200:
         raise ValueError("model response status " + str(status))
     completion = json.loads(raw)
@@ -235,33 +243,21 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.reply(404)
         except (OSError, ValueError, TypeError, KeyError, IndexError, http.client.HTTPException) as exc:
-            print("request failed", self.path, type(exc).__name__, exc.__traceback__.tb_lineno, flush=True)
+            failure = exc.__traceback__
+            while failure.tb_next:
+                failure = failure.tb_next
+            print("request failed", self.path, type(exc).__name__, failure.tb_frame.f_code.co_name, failure.tb_lineno, flush=True)
             self.reply(502)
 
 
-class Adapter(ThreadingHTTPServer):
+class Adapter(Workload):
     def __init__(self):
-        self.slots = threading.BoundedSemaphore(12)
         self.restored = {lane: threading.Event() for lane in LANES}
         self.auth = "Bearer " + Path("/auth/token").read_text().strip()
         self.trust = ssl.create_default_context(cafile="/tls/tls.crt")
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
-        super().__init__(("0.0.0.0", 8443), Handler)
-
-    def process_request(self, request, address):
-        if not self.slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        super().process_request(request, address)
-
-    def process_request_thread(self, request, address):
-        try:
-            request.settimeout(8)
-            with self.tls.wrap_socket(request, server_side=True) as conn:
-                super().process_request_thread(conn, address)
-        finally:
-            self.slots.release()
+        super().__init__(("0.0.0.0", 8443), Handler, self.tls)
 
 
 if __name__ == "__main__":

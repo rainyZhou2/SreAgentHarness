@@ -264,13 +264,13 @@ def concurrent(release, client, endpoints, prom, report):
         collect(futures)
 
 
-def measure_round(cluster, report):
+def measure_round(cluster, report, release=None):
     endpoints = cluster.deploy()
     telemetry.install(cluster, report["prometheus_image"])
     prom = telemetry.Prometheus(cluster)
     report["prometheus"] = prom.get("status/buildinfo")
     report["targets"] = until("Prometheus scrapes", prom.ready, 20)
-    release = Release(cluster)
+    release = release or Release(cluster)
     release.adapter()
     release.setup()
     release.install()

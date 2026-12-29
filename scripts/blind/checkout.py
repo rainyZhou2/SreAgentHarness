@@ -6,9 +6,12 @@ import json
 import os
 import ssl
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+from workload_server import Workload
 
 LANE = os.environ["LANE"]
 KEYS = ("inventory", "pricing")
@@ -88,7 +91,9 @@ class Checkout(BaseHTTPRequestHandler):
         if key == "ready":
             return self.reply(200)
         if live and key == "metrics":
-            return self.reply(200, metrics(self.server.totals, routes()["data"]))
+            with self.server.lock:
+                totals = self.server.totals.copy()
+            return self.reply(200, metrics(totals, routes()["data"]))
         if os.environ["MODE"] == "corrupt":
             return self.reply(200, CORRUPT) if key == "record" else self.reply(404)
         if os.environ["MODE"] == "backend":
@@ -96,13 +101,16 @@ class Checkout(BaseHTTPRequestHandler):
         if live and key == "dependencies":
             return self.reply(200, json.dumps({k: available(k) for k in (*KEYS, "reserve")}).encode())
         if live and not LANE and key == "samples":
-            return self.reply(200, json.dumps(list(self.server.history)).encode())
+            with self.server.lock:
+                samples = list(self.server.history)
+            return self.reply(200, json.dumps(samples).encode())
         if live and not LANE and key == "api/v1/query":
             q = parse_qs(url.query)
             ts = q.get("time", [""])[0]
             if not ts.isdigit() or len(ts) > 11 or q.get("query") != ["checkout_errors"]:
                 return self.reply(400)
-            points = [err for at, err in self.server.history if int(ts)-2 < at <= int(ts)]
+            with self.server.lock:
+                points = [err for at, err in self.server.history if int(ts)-2 < at <= int(ts)]
             if len(points) < 3:
                 return self.reply(503)
             value = [int(ts), str(sum(points) / len(points))]
@@ -135,9 +143,10 @@ class Checkout(BaseHTTPRequestHandler):
                 break
             fallback = True
         if key == "order":
-            self.server.totals[200 if ok else 503] += 1
-            if not LANE:
-                self.server.history.append((time.time(), int(not ok)))
+            with self.server.lock:
+                self.server.totals[200 if ok else 503] += 1
+                if not LANE:
+                    self.server.history.append((time.time(), int(not ok)))
         self.reply(200 if ok else 503, ORDER if ok else b"", **headers,
                    Value=data.get(key, ""), Exposed=str(int(fallback)),
                    Route="fallback" if fallback else "primary")
@@ -146,8 +155,8 @@ class Checkout(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
-    with HTTPServer(("0.0.0.0", 8443), Checkout) as server:
+    with Workload(("0.0.0.0", 8443), Checkout, context) as server:
+        server.lock = threading.Lock()
         server.totals = collections.Counter()
         server.history = collections.deque(maxlen=4096)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
         server.serve_forever()
