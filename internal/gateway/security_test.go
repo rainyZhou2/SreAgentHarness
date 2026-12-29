@@ -36,7 +36,7 @@ func (p *fallbackProviderProbe) ID() string { return "provider" }
 func (p *fallbackProviderProbe) Stream(_ context.Context, _ Endpoint, _ Request, emit Sink) error {
 	p.calls++
 	if p.calls == 1 {
-		return &Error{Code: ErrProviderUnavailable, Sent: false}
+		return &Error{Code: ErrProviderUnavailable, Delivery: NotSent, Sent: false}
 	}
 	emit(Event{Type: EvStarted})
 	usage := Usage{}

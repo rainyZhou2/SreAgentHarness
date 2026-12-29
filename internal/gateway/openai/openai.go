@@ -16,6 +16,7 @@ import (
 	"time"
 
 	gw "go-sre-harness/internal/gateway"
+	"go-sre-harness/internal/gateway/internal/providerhttp"
 )
 
 type Config struct {
@@ -32,9 +33,7 @@ type Config struct {
 type Provider struct{ cfg Config }
 
 func New(cfg Config) *Provider {
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Minute}
-	}
+	cfg.HTTPClient = providerhttp.SingleAttempt(cfg.HTTPClient)
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	return &Provider{cfg: cfg}
 }
@@ -177,7 +176,7 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 	}
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return &gw.Error{Code: gw.ErrCapabilityMismatch, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrCapabilityMismatch, Delivery: gw.NotSent, Msg: err.Error()}
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	hreq.Header.Set("Accept", "text/event-stream")
@@ -189,12 +188,12 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &gw.Error{Code: gw.ErrProviderUnavailable, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrProviderUnavailable, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "provider transport failure"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		e := &gw.Error{Status: resp.StatusCode, Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(msg))}
+		e := &gw.Error{Status: resp.StatusCode, Sent: true, Delivery: gw.DeliveryUnknown, Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(msg))}
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
 			e.Code = gw.ErrRateLimited
@@ -230,10 +229,10 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		}
 		var c chunk
 		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: "bad chunk: " + err.Error()}
+			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "bad chunk: " + err.Error()}
 		}
 		if c.Error != nil {
-			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: c.Error.Message}
+			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: c.Error.Message}
 		}
 		if !started {
 			started = true
@@ -280,10 +279,10 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: err.Error()}
 	}
-	if !completed && finish == "" {
-		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: "stream closed before [DONE]"}
+	if !completed || finish == "" {
+		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "stream missing finish reason or [DONE]"}
 	}
 	// OpenAI tool calls have no per-call end marker: they are complete when
 	// the choice finishes.
@@ -292,7 +291,7 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		idx = append(idx, i)
 	}
 	sort.Ints(idx)
-	if finish == "tool_calls" || finish == "stop" || finish == "" {
+	if finish == "tool_calls" || finish == "stop" {
 		for _, i := range idx {
 			pc := calls[i]
 			emit(gw.Event{Type: gw.EvToolCallComplete, Index: i, ToolCallID: pc.id, ToolName: pc.name,

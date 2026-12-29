@@ -14,6 +14,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/v2/option"
 
 	gw "go-sre-harness/internal/gateway"
+	"go-sre-harness/internal/gateway/internal/providerhttp"
 )
 
 type Config struct {
@@ -45,9 +46,7 @@ func New(cfg Config) *Provider {
 	if cfg.Timeout > 0 {
 		opts = append(opts, option.WithRequestTimeout(cfg.Timeout))
 	}
-	if cfg.HTTPClient != nil {
-		opts = append(opts, option.WithHTTPClient(cfg.HTTPClient))
-	}
+	opts = append(opts, option.WithHTTPClient(providerhttp.SingleAttempt(cfg.HTTPClient)))
 	return &Provider{client: sdk.NewClient(opts...), cfg: cfg}
 }
 
@@ -130,7 +129,7 @@ func (p *Provider) params(ep gw.Endpoint, req gw.Request) (sdk.MessageNewParams,
 		}
 	}
 	if len(params.Messages) == 0 {
-		return params, &gw.Error{Code: gw.ErrCapabilityMismatch, Msg: "request has no messages"}
+		return params, &gw.Error{Code: gw.ErrCapabilityMismatch, Delivery: gw.NotSent, Msg: "request has no messages"}
 	}
 	return params, nil
 }
@@ -221,7 +220,7 @@ func classify(ctx context.Context, err error, received bool) error {
 	}
 	var apiErr *sdk.Error
 	if errors.As(err, &apiErr) {
-		e := &gw.Error{Status: apiErr.StatusCode, Msg: apiErr.Error(), Sent: received}
+		e := &gw.Error{Status: apiErr.StatusCode, Msg: apiErr.Error(), Sent: true, Delivery: gw.DeliveryUnknown}
 		switch {
 		case apiErr.StatusCode == http.StatusTooManyRequests:
 			e.Code = gw.ErrRateLimited
@@ -248,7 +247,7 @@ func classify(ctx context.Context, err error, received bool) error {
 		return e
 	}
 	if received {
-		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: err.Error()}
 	}
-	return &gw.Error{Code: gw.ErrProviderUnavailable, Sent: false, Msg: err.Error()}
+	return &gw.Error{Code: gw.ErrProviderUnavailable, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "provider transport failure"}
 }

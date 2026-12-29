@@ -14,6 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"go-sre-harness/internal/gateway"
 	"go-sre-harness/internal/governance"
 	"go-sre-harness/internal/plugin"
 	"go-sre-harness/internal/profile"
@@ -357,6 +358,9 @@ func loadConfig(e Env, path string) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
+	if !gateway.ValidBudgetUSD(cfg.Models.DailyBudgetUSD) {
+		return File{}, fmt.Errorf("invalid models.daily_budget_usd")
+	}
 	if err := validateLifecycle(cfg.Lifecycle, workengine.FlagsFromEnv(e)); err != nil {
 		return File{}, err
 	}
@@ -388,7 +392,13 @@ func envDefaults(e Env) (File, error) {
 	f := File{Plugins: map[string]plugin.Specs{}}
 	f.Settings = plugin.Settings{ModelAlias: e.str("HARNESS_MODEL_ALIAS", "sre-reasoning"), ModelEffort: e("HARNESS_MODEL_EFFORT"),
 		DefaultTenant: e.str("HARNESS_DEFAULT_TENANT", "tenant-a"), DefaultProfile: profile.DefaultID, DefaultProfileVersion: profile.DefaultVersion}
-	budget, _ := strconv.ParseFloat(e.str("HARNESS_MODEL_DAILY_BUDGET_USD", "0"), 64)
+	budget, err := gateway.ParseBudgetUSD(e("HARNESS_MODEL_DAILY_BUDGET_USD"))
+	if err != nil {
+		return File{}, fmt.Errorf("HARNESS_MODEL_DAILY_BUDGET_USD: %w", err)
+	}
+	if _, err = gateway.ParseBudgetUSD(e("HARNESS_RUN_MAX_COST_USD")); err != nil {
+		return File{}, fmt.Errorf("HARNESS_RUN_MAX_COST_USD: %w", err)
+	}
 	f.Models = ModelSettings{DailyBudgetUSD: budget, MaxInflightPerTenant: e.int("HARNESS_MODEL_MAX_INFLIGHT_PER_TENANT", 32)}
 	if v := e.str("HARNESS_STRATEGY", "llm"); v != "llm" {
 		return File{}, fmt.Errorf("unsupported HARNESS_STRATEGY %q: configure strategy plugins in HARNESS_CONFIG", v)

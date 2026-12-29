@@ -21,8 +21,12 @@ type MemLedger struct {
 }
 
 type MemRequest struct {
-	Record RequestRecord
-	Result *RequestResult
+	scope        Scope
+	holds        map[string]BudgetHold
+	reservations map[string]Reservation
+	day          string
+	Record       RequestRecord
+	Result       *RequestResult
 }
 
 func NewMemLedger() *MemLedger { return &MemLedger{Requests: map[string]*MemRequest{}} }
@@ -57,7 +61,7 @@ func (m *MemLedger) CreateModelRequest(_ context.Context, sc Scope, rec RequestR
 		}
 		m.order = appendRecord(m.order, rec.ID, true)
 	}
-	m.Requests[rec.ID] = &MemRequest{Record: rec}
+	m.Requests[rec.ID] = &MemRequest{Record: rec, scope: sc, holds: map[string]BudgetHold{}, reservations: map[string]Reservation{}, day: time.Now().UTC().Format(time.DateOnly)}
 	return nil
 }
 
@@ -144,4 +148,98 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b)
+}
+
+func (m *MemLedger) ReserveModelAttempt(ctx context.Context, sc Scope, r Reservation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	if m.recent && (r.DailyLimit > 0 || r.RunLimit > 0) {
+		return errors.ErrUnsupported
+	}
+	req := m.Requests[r.Attempt.ModelRequestID]
+	if req == nil || req.scope != sc {
+		return errors.New("model request missing")
+	}
+	day, run := Balance{Limit: r.DailyLimit}, Balance{Limit: r.RunLimit}
+	for _, prev := range m.Requests {
+		if prev.scope.TenantID != sc.TenantID {
+			continue
+		}
+		for id, h := range prev.holds {
+			old := prev.reservations[id]
+			if old.LogicalKey == r.LogicalKey && (h.State != Released || old.Attempt.ID == r.Attempt.ID) {
+				if old.Attempt.ID == r.Attempt.ID && old.RequestDigest == r.RequestDigest {
+					return nil
+				}
+				return errf(ErrDuplicateAttempt, true, "model attempt already recorded")
+			}
+			for _, b := range []*Balance{&day, &run} {
+				if b == &run && sc.RunID != prev.scope.RunID {
+					continue
+				}
+				if h.State == Settled {
+					if b == &day && prev.day != req.day {
+						continue
+					}
+					b.Spent += h.Actual
+					b.Frozen = b.Frozen || b.Limit > 0 && h.Actual > h.Upper
+				} else if h.State != Released {
+					b.Held += h.Upper
+				}
+			}
+		}
+	}
+	for _, b := range []*Balance{&day, &run} {
+		if err := b.Reserve(b.Limit, r.Estimate.CostMicros, 0); err != nil {
+			return err
+		}
+	}
+	req.reservations[r.Attempt.ID] = r
+	req.holds[r.Attempt.ID] = BudgetHold{State: Held, Upper: r.Estimate.CostMicros, Revision: 1}
+	m.Attempts = appendRecord(m.Attempts, r.Attempt, m.recent)
+	m.Usage = appendRecord(m.Usage, r.Estimate, m.recent)
+	return nil
+}
+
+func (m *MemLedger) ClaimModelSend(ctx context.Context, sc Scope, a AttemptRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req := m.Requests[a.ModelRequestID]
+	if req == nil || req.scope != sc || req.holds[a.ID].State != Held || m.FenceOK != nil && !m.FenceOK(sc) {
+		return errf(ErrFenceLost, false, "send claim unavailable")
+	}
+	h := req.holds[a.ID]
+	h.State = Sending
+	req.holds[a.ID] = h
+	return nil
+}
+
+func (m *MemLedger) RecordModelOutcome(ctx context.Context, sc Scope, o ModelOutcome) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req := m.Requests[o.Result.ModelRequestID]
+	if req == nil || req.scope != sc {
+		return errors.New("model request missing")
+	}
+	h := req.holds[o.Result.ID]
+	next, err := h.Next(o)
+	if err != nil || next == h {
+		return err
+	}
+	req.holds[o.Result.ID] = next
+	m.Usage = appendRecord(m.Usage, o.Usage, m.recent)
+	m.Results = appendRecord(m.Results, o.Result, m.recent)
+	return nil
 }

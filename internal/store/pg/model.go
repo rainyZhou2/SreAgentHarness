@@ -27,7 +27,7 @@ func leaseOf(sc gw.Scope) domain.Lease {
 // (creation) and still recording the ledger row without an event (finish).
 func (s *Store) withModelEvent(ctx context.Context, sc gw.Scope, requireFence bool, typ string, payload any,
 	fn func(tx pgx.Tx) error) error {
-	return s.inTx(ctx, func(tx pgx.Tx) error {
+	return s.inKernelTx(ctx, func(tx pgx.Tx) error {
 		r, err := s.lockLeased(ctx, tx, leaseOf(sc))
 		if errors.Is(err, domain.ErrLeaseLost) || errors.Is(err, domain.ErrNotFound) {
 			if requireFence {
@@ -74,52 +74,6 @@ func (s *Store) CreateModelRequest(ctx context.Context, sc gw.Scope, rec gw.Requ
 		}
 		return nil
 	})
-}
-
-func (s *Store) StartModelAttempt(ctx context.Context, sc gw.Scope, rec gw.AttemptRecord) error {
-	return s.withModelEvent(ctx, sc, true, "model.attempt_started", map[string]any{
-		"model_request_id": rec.ModelRequestID, "attempt_id": rec.ID, "attempt_no": rec.AttemptNo,
-		"endpoint": rec.EndpointID, "model": rec.ModelID,
-	}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `INSERT INTO model_request_attempts (id, tenant_id, model_request_id, attempt_no,
-			provider_id, endpoint_id, resolved_model_id, resolved_model_version, route_reason, status)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'SENT')`, rec.ID, sc.TenantID, rec.ModelRequestID, rec.AttemptNo,
-			rec.ProviderID, rec.EndpointID, rec.ModelID, rec.ModelVersion, []byte(nonEmptyJSON(rec.RouteReason))); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE model_requests SET status='INFLIGHT' WHERE id=$1 AND status='QUEUED'`, rec.ModelRequestID)
-		return err
-	})
-}
-
-func nonEmptyJSON(b []byte) []byte {
-	if len(b) == 0 {
-		return []byte(`{}`)
-	}
-	return b
-}
-
-// AppendUsage appends a usage revision; revisions are never updated in place.
-func (s *Store) AppendUsage(ctx context.Context, tenantID string, rec gw.UsageRecord) error {
-	var in, out, cached, write *int64
-	if rec.Usage != nil {
-		in, out, cached, write = &rec.Usage.InputTokens, &rec.Usage.OutputTokens, &rec.Usage.CachedInputTokens, &rec.Usage.CacheWriteTokens
-	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO model_usage_ledger (id, tenant_id, model_attempt_id, usage_state, revision,
-		supersedes_id, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, pricing_version,
-		estimated_cost_micros) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		ON CONFLICT (model_attempt_id, revision) DO NOTHING`,
-		rec.ID, tenantID, rec.AttemptID, rec.State, rec.Revision, nullable(rec.SupersedesID), in, out, cached, write,
-		rec.PricingVersion, rec.CostMicros)
-	return err
-}
-
-func (s *Store) FinishModelAttempt(ctx context.Context, sc gw.Scope, rec gw.AttemptResult) error {
-	_, err := s.pool.Exec(ctx, `UPDATE model_request_attempts SET status=$2, provider_request_id=$3, response_ref=$4,
-		finish_reason=$5, error_code=$6, ttft_ms=$7, ended_at=now() WHERE id=$1 AND tenant_id=$8`,
-		rec.ID, rec.Status, nullable(rec.ProviderRequestID), nullable(rec.ResponseRef), nullable(rec.FinishReason),
-		nullable(rec.ErrorCode), rec.TTFT.Milliseconds(), sc.TenantID)
-	return err
 }
 
 func (s *Store) FinishModelRequest(ctx context.Context, sc gw.Scope, rec gw.RequestResult) error {

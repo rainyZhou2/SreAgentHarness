@@ -83,6 +83,10 @@ type Request struct {
 // Scope identifies who is calling. The fence fields make ledger creation
 // conditional on still owning the step lease (§30.4).
 type Scope struct {
+	RunBudgetMicros   int64 `json:"-"`
+	Purpose           string
+	Ordinal           int
+	Generation        int64
 	TenantID          string
 	RunID             string
 	WorkID            string
@@ -175,6 +179,8 @@ func (r Response) ResponseRef() string { return r.respRef }
 type ErrorCode string
 
 const (
+	ErrAccounting            ErrorCode = "MODEL_ACCOUNTING_UNRESOLVED"
+	ErrDuplicateAttempt      ErrorCode = "MODEL_ATTEMPT_ALREADY_RECORDED"
 	ErrRejectedByPolicy      ErrorCode = "REJECTED_BY_POLICY"
 	ErrDataClassDenied       ErrorCode = "DATA_CLASS_DENIED"
 	ErrCapabilityMismatch    ErrorCode = "CAPABILITY_MISMATCH"
@@ -193,12 +199,24 @@ const (
 	ErrFenceLost             ErrorCode = "FENCE_LOST"
 )
 
+type Delivery string
+
+const (
+	NotSent          Delivery = "NOT_SENT"
+	RejectedNoCharge Delivery = "REJECTED_NO_CHARGE"
+	Accepted         Delivery = "ACCEPTED"
+	DeliveryUnknown  Delivery = "UNKNOWN"
+)
+
+func (d Delivery) noCharge() bool { return d == NotSent || d == RejectedNoCharge }
+
 // Error is a classified gateway error. Sent reports whether the request may
 // have reached the provider (it then has a cost even if it failed).
 type Error struct {
 	Code       ErrorCode
 	Msg        string
 	Sent       bool
+	Delivery   Delivery
 	RetryAfter time.Duration
 	Status     int
 }
@@ -213,26 +231,20 @@ func (e *Error) RequiresHumanHandoff() bool {
 	return e != nil && e.Code == ErrDataClassDenied
 }
 
-// Retryable reports whether the same request may be sent again (possibly to
-// another endpoint). Model calls have no external side effects, so a failure
-// after send is retryable too — it just costs tokens.
-func (e *Error) Retryable() bool {
-	switch e.Code {
-	case ErrRateLimited, ErrProviderUnavailable, ErrTimeoutBeforeSend, ErrTimeoutOutcomeUnknown,
-		ErrStreamInterrupted, ErrInvalidToolCall, ErrOutputTruncated:
-		return true
-	}
-	return false
-}
+func (e *Error) Retryable() bool { return e.Fallbackable() }
 
 // Fallbackable reports whether the router may try another endpoint within the
 // same model request. Only pre-send failures fall back silently (§31.4).
 func (e *Error) Fallbackable() bool {
-	return !e.Sent && (e.Code == ErrRateLimited || e.Code == ErrProviderUnavailable || e.Code == ErrTimeoutBeforeSend)
+	return e != nil && e.Delivery.noCharge() && !e.Sent && (e.Code == ErrRateLimited || e.Code == ErrProviderUnavailable || e.Code == ErrTimeoutBeforeSend)
 }
 
 func errf(code ErrorCode, sent bool, format string, a ...any) *Error {
-	return &Error{Code: code, Sent: sent, Msg: fmt.Sprintf(format, a...)}
+	delivery := NotSent
+	if sent {
+		delivery = DeliveryUnknown
+	}
+	return &Error{Code: code, Sent: sent, Delivery: delivery, Msg: fmt.Sprintf(format, a...)}
 }
 
 // AsError extracts a gateway error.

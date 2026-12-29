@@ -35,5 +35,5 @@ func NewEvalGateway(ctx context.Context, log *slog.Logger) (*gateway.Gateway, bo
 	if err != nil {
 		return nil, false, nil, err
 	}
-	return gateway.New(route, gateway.NewMemLedger(), gateway.NewMemArtifacts(), gateway.Admission{}, log, providers...), len(route.Endpoints) > 0, cleanup, nil
+	return gateway.New(route.Pinned(), gateway.NewMemLedger(), gateway.NewMemArtifacts(), gateway.Admission{}, log, providers...), len(route.Endpoints) > 0, cleanup, nil
 }

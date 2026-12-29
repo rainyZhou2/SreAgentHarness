@@ -18,7 +18,7 @@ func (p *endpointRoutedProvider) ID() string { return "routed" }
 func (p *endpointRoutedProvider) Stream(_ context.Context, ep Endpoint, _ Request, emit Sink) error {
 	p.called = append(p.called, ep.ID)
 	if p.failEndpoints[ep.ID] {
-		return &Error{Code: ErrProviderUnavailable, Sent: false, Msg: ep.ID + " down"}
+		return &Error{Code: ErrProviderUnavailable, Delivery: NotSent, Sent: false, Msg: ep.ID + " down"}
 	}
 	emit(Event{Type: EvStarted})
 	emit(Event{Type: EvTextDelta, Text: "ok from " + ep.ID})
@@ -40,6 +40,7 @@ func TestFallbackUnauthorizedForDataClassRefusesEgressAndRequiresHumanHandoff(t 
 			{
 				ID:            "private-t1",
 				ProviderID:    "routed",
+				Pricing:       Pricing{Version: "v1", InputPerMTok: 1, OutputPerMTok: 2},
 				ModelID:       "vllm-sre-70b",
 				Tenants:       []string{"tenant-a"},
 				MaxDataClass:  "confidential",
@@ -50,6 +51,7 @@ func TestFallbackUnauthorizedForDataClassRefusesEgressAndRequiresHumanHandoff(t 
 			{
 				ID:            "private-t2",
 				ProviderID:    "routed",
+				Pricing:       Pricing{Version: "v1", InputPerMTok: 1, OutputPerMTok: 2},
 				ModelID:       "vllm-sre-70b",
 				Tenants:       []string{"tenant-b"},
 				MaxDataClass:  "confidential",
@@ -60,6 +62,7 @@ func TestFallbackUnauthorizedForDataClassRefusesEgressAndRequiresHumanHandoff(t 
 			{
 				ID:            "public-cloud-fallback",
 				ProviderID:    "routed",
+				Pricing:       Pricing{Version: "v1", InputPerMTok: 1, OutputPerMTok: 2},
 				ModelID:       "cloud-backup",
 				MaxDataClass:  "internal",
 				Priority:      2,

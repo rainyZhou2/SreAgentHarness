@@ -466,6 +466,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 		log.Warn("default model alias has no endpoints", "alias", h.Settings.ModelAlias)
 	}
 	h.Gateway = gw.New(route, store, h.Artifacts, gw.Admission{DailyBudgetMicros: int64(cfgFile.Models.DailyBudgetUSD * 1e6),
+		RunBudgetMicros:      int64(e.float("HARNESS_RUN_MAX_COST_USD", 0) * 1e6),
 		MaxInflightPerTenant: cfgFile.Models.MaxInflightPerTenant}, log, providers...)
 	h.Gateway.SetBreakers(breakers)
 	// Calls that belong to no run (playbook induction) use the same routes
@@ -563,7 +564,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	}
 	h.Eval = &eval.Service{Store: store, Artifacts: h.Artifacts, ReplayArtifacts: artifact.NewMemory(), Registry: h.Tools, Grader: grader, Log: log,
 		Factory: func(spec profile.Spec) (cognitive.Strategy, error) {
-			g := gw.New(route, gw.NewMemLedger(), h.Artifacts, gw.Admission{}, log, providers...)
+			g := gw.New(route.Pinned(), gw.NewMemLedger(), h.Artifacts, gw.Admission{}, log, providers...)
 			g.SetSecurity(h.Security)
 			rt := plugin.StrategyRuntime{Gateway: g, Artifacts: h.Artifacts, Settings: h.Settings}
 			return sel.build(rt, spec)

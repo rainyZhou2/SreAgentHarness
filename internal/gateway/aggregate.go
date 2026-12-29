@@ -13,7 +13,7 @@ import (
 // Provider is a model adapter. Stream sends one request to one endpoint and
 // emits normalized events; it must emit EvToolCallComplete only once a tool
 // call's content block has ended (§35.3), and must classify every error as a
-// *gateway.Error (Sent=false only when nothing reached the provider).
+// *gateway.Error (explicit delivery proof for fallback).
 type Provider interface {
 	ID() string
 	Stream(ctx context.Context, ep Endpoint, req Request, emit Sink) error
@@ -30,6 +30,7 @@ type Aggregator struct {
 	resp      Response
 	tools     map[string]ToolSchema
 	finished  bool
+	reported  bool
 }
 
 type partialCall struct {
@@ -95,6 +96,7 @@ func (a *Aggregator) Add(ev Event) {
 		}
 	case EvCompleted:
 		a.finished = true
+		a.reported = ev.Usage != nil
 		a.resp.FinishReason = ev.FinishReason
 		if ev.Usage != nil {
 			a.resp.Usage = *ev.Usage

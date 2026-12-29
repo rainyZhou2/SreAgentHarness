@@ -18,6 +18,7 @@ import (
 	"time"
 
 	gw "go-sre-harness/internal/gateway"
+	"go-sre-harness/internal/gateway/internal/providerhttp"
 )
 
 // DefaultBaseURL is the public Gemini API.
@@ -38,9 +39,7 @@ func New(cfg Config) *Provider {
 		cfg.BaseURL = DefaultBaseURL
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 10 * time.Minute}
-	}
+	cfg.HTTPClient = providerhttp.SingleAttempt(cfg.HTTPClient)
 	return &Provider{cfg: cfg}
 }
 
@@ -223,12 +222,12 @@ type chunk struct {
 func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, emit gw.Sink) error {
 	body, err := p.body(ep, req)
 	if err != nil {
-		return &gw.Error{Code: gw.ErrCapabilityMismatch, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrCapabilityMismatch, Delivery: gw.NotSent, Msg: err.Error()}
 	}
 	u := p.cfg.BaseURL + "/models/" + url.PathEscape(ep.ModelID) + ":streamGenerateContent?alt=sse"
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
-		return &gw.Error{Code: gw.ErrCapabilityMismatch, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrCapabilityMismatch, Delivery: gw.NotSent, Msg: err.Error()}
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	hreq.Header.Set("Accept", "text/event-stream")
@@ -238,7 +237,7 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &gw.Error{Code: gw.ErrProviderUnavailable, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrProviderUnavailable, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "provider transport failure"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -263,10 +262,10 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		}
 		var c chunk
 		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: "bad chunk: " + err.Error()}
+			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "bad chunk: " + err.Error()}
 		}
 		if c.Error != nil {
-			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: c.Error.Status + ": " + c.Error.Message}
+			return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: c.Error.Status + ": " + c.Error.Message}
 		}
 		if !started {
 			started = true
@@ -313,10 +312,10 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: err.Error()}
+		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: err.Error()}
 	}
 	if finish == "" {
-		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Msg: "stream closed before a finish reason"}
+		return &gw.Error{Code: gw.ErrStreamInterrupted, Sent: true, Delivery: gw.DeliveryUnknown, Msg: "stream closed before a finish reason"}
 	}
 	switch finish {
 	case "STOP":
@@ -337,10 +336,8 @@ func (p *Provider) Stream(ctx context.Context, ep gw.Endpoint, req gw.Request, e
 	return nil
 }
 
-// statusError classifies a non-200 response. Nothing was generated, so
-// none of these were "sent" in the billing sense.
 func statusError(resp *http.Response, msg []byte) error {
-	e := &gw.Error{Status: resp.StatusCode, Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)}
+	e := &gw.Error{Status: resp.StatusCode, Sent: true, Delivery: gw.DeliveryUnknown, Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)}
 	lower := bytes.ToLower(msg)
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:

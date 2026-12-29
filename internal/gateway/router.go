@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -21,13 +22,11 @@ type Pricing struct {
 
 // CostMicros returns the cost in micro-USD.
 func (p Pricing) CostMicros(u Usage) int64 {
-	uncached := u.InputTokens
-	if uncached < 0 {
-		uncached = 0
+	cost, err := p.checkedCost(u)
+	if err != nil {
+		return math.MaxInt64
 	}
-	usd := float64(uncached)*p.InputPerMTok + float64(u.OutputTokens)*p.OutputPerMTok +
-		float64(u.CachedInputTokens)*p.CachedInputPerMTok + float64(u.CacheWriteTokens)*p.CacheWritePerMTok
-	return int64(usd) // (tokens × USD/MTok) = micro-USD
+	return cost
 }
 
 type Capabilities struct {
@@ -68,6 +67,18 @@ type RoutePolicy struct {
 	MaxAttempts int `json:"max_attempts"`
 }
 
+// Pinned fixes each evaluation alias to its first configured endpoint.
+func (p RoutePolicy) Pinned() RoutePolicy {
+	aliases := make(map[string][]string, len(p.Aliases))
+	for alias, ids := range p.Aliases {
+		if len(ids) > 0 {
+			aliases[alias] = []string{ids[0]}
+		}
+	}
+	p.Aliases, p.MaxAttempts = aliases, 1
+	return p
+}
+
 func (p RoutePolicy) Hash() string {
 	b, _ := json.Marshal(p)
 	s := sha256.Sum256(b)
@@ -104,6 +115,12 @@ func (p RoutePolicy) Route(req Request, sc Scope, tokenEstimate int64, br *Break
 	return cands, err
 }
 
+func (e Endpoint) inputBudget(output int64) int64 {
+	protocol := min(int64(1024), e.ContextWindow/32)
+	margin := min(int64(2048), e.ContextWindow/16)
+	return e.ContextWindow - protocol - margin - output
+}
+
 func (p RoutePolicy) route(req Request, sc Scope, tokenEstimate int64, br *Breakers, scorer Scorer, now time.Time) ([]Candidate, []string, error) {
 	if scorer == nil {
 		scorer = PriorityScorer{}
@@ -134,7 +151,7 @@ func (p RoutePolicy) route(req Request, sc Scope, tokenEstimate int64, br *Break
 			rejected[id] = "no tool support"
 		case req.NeedStreaming && !e.Capabilities.Streaming:
 			rejected[id] = "no streaming support"
-		case e.ContextWindow > 0 && tokenEstimate+req.MaxOutputTokens > e.ContextWindow:
+		case tokenEstimate < 0 || req.MaxOutputTokens < 0 || e.ContextWindow > 0 && tokenEstimate > e.inputBudget(req.MaxOutputTokens):
 			rejected[id] = "context window too small"
 		case br != nil && !br.Allow(e.ID, now):
 			rejected[id] = "circuit open"
@@ -146,7 +163,7 @@ func (p RoutePolicy) route(req Request, sc Scope, tokenEstimate int64, br *Break
 			score := scorer.Score(in)
 			out = append(out, Candidate{Endpoint: e, Score: score, Reason: map[string]any{
 				"alias": req.ModelAlias, "rank": rank, "priority": e.Priority, "score": score,
-				"scorer": scorer.Name(), "policy": fmt.Sprintf("%s@%d", p.ID, p.Version)}})
+				"input_budget": e.inputBudget(req.MaxOutputTokens), "estimated_cost_micros": e.Pricing.CostMicros(Usage{InputTokens: tokenEstimate, OutputTokens: req.MaxOutputTokens}), "scorer": scorer.Name(), "policy": fmt.Sprintf("%s@%d", p.ID, p.Version)}})
 		}
 	}
 	if len(out) == 0 {
@@ -157,11 +174,17 @@ func (p RoutePolicy) route(req Request, sc Scope, tokenEstimate int64, br *Break
 		}
 		code := ErrCapabilityMismatch
 		for _, r := range rejected {
-			if r == "circuit open" {
-				code = ErrProviderUnavailable
-			}
-			if r == "tenant not entitled" || r == "region mismatch" {
-				code = ErrRejectedByPolicy
+			switch r {
+			case "context window too small":
+				code = ErrContextWindowExceeded
+			case "circuit open":
+				if code != ErrContextWindowExceeded {
+					code = ErrProviderUnavailable
+				}
+			case "tenant not entitled", "region mismatch":
+				if code == ErrCapabilityMismatch {
+					code = ErrRejectedByPolicy
+				}
 			}
 		}
 		return nil, nil, errf(code, false, "no endpoint for alias %q: %v", req.ModelAlias, rejected)
@@ -297,8 +320,7 @@ func OpenAICompatibleEndpoint(model string, contextWindow, maxOutput int64) Endp
 		MaxOutput: maxOutput, Pricing: Pricing{Version: "self-hosted"}, Priority: 2, ChatTemplateVersion: "openai-chat-v1"}
 }
 
-// GeminiEndpoint is a Gemini model. Pricing is not tracked ("unknown"), so
-// its calls count as zero against tenant budgets.
+// GeminiEndpoint requires an explicit price to participate in capped routing.
 func GeminiEndpoint(model string, contextWindow, maxOutput int64) Endpoint {
 	if contextWindow <= 0 {
 		contextWindow = 1_048_576

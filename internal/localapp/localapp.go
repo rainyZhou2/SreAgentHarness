@@ -97,6 +97,14 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.MaxRuns = 8
 	}
 
+	dailyLimit, err := gateway.ParseBudgetUSD(os.Getenv("HARNESS_MODEL_DAILY_BUDGET_USD"))
+	if err != nil {
+		return fmt.Errorf("HARNESS_MODEL_DAILY_BUDGET_USD: %w", err)
+	}
+	runLimit, err := gateway.ParseBudgetUSD(os.Getenv("HARNESS_RUN_MAX_COST_USD"))
+	if err != nil {
+		return fmt.Errorf("HARNESS_RUN_MAX_COST_USD: %w", err)
+	}
 	local, err := runtimeFile(cfg.DataDir, cfg.ConfigFile)
 	if err != nil {
 		return err
@@ -172,7 +180,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer closeModels()
-	modelGW := gateway.New(route, store, arts, gateway.Admission{}, cfg.Log, modelProviders...)
+	admission := gateway.Admission{DailyBudgetMicros: int64(dailyLimit * 1e6), RunBudgetMicros: int64(runLimit * 1e6)}
+	modelGW := gateway.New(route, store, arts, admission, cfg.Log, modelProviders...)
 	modelGW.SetSecurity(service)
 	reg := tools.NewRegistry()
 	reg.SetSecurity(service, environment)
@@ -239,7 +248,7 @@ func Run(ctx context.Context, cfg Config) error {
 			reg.Register(sandboxexec.Tool{Backend: sandbox.WithSecurity(sbx, service, environment)})
 		}
 	}
-	offlineGW := gateway.New(route, gateway.NewMemLedger(), arts, gateway.Admission{}, cfg.Log, modelProviders...)
+	offlineGW := gateway.New(route.Pinned(), gateway.NewMemLedger(), arts, gateway.Admission{}, cfg.Log, modelProviders...)
 	offlineGW.SetSecurity(service)
 	evalSvc := &eval.Service{Store: store, Artifacts: arts, Registry: reg, Log: cfg.Log.With("component", "eval"),
 		// Offline replay uses its own ledger: evaluation calls belong to no
@@ -277,7 +286,7 @@ func Run(ctx context.Context, cfg Config) error {
 			Cache: planner.NewMemoryCache(10*time.Minute, 256)}}
 
 	worker := kernel.NewWorker(kernel.Config{ID: "local-worker", Compactor: localCompactor(modelGW, cfg.Log, len(route.Aliases["sre-reasoning"]) > 0), LeaseTTL: 30 * time.Second,
-		StepTimeout: 2 * time.Minute, Checkpoints: true, Rules: rules, Planner: plannerSvc,
+		RunMaxCostUSD: runLimit, StepTimeout: 2 * time.Minute, Checkpoints: true, Rules: rules, Planner: plannerSvc,
 		Memory: retriever, PlanMemory: retriever, CapabilityMap: graphSvc,
 		Skills: extRT, ToolToggles: store, PlanApprovers: 1, PlanApprovalMode: "auto", Observer: metrics,
 		Context: envGatherer, OutputOffloadBytes: offload, Strategies: strategies,
