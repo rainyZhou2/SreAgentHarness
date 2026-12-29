@@ -24,22 +24,26 @@ type BlindOptions struct {
 }
 
 type BlindTrial struct {
-	Scenario          string      `json:"scenario"`
-	InputHash         string      `json:"input_hash"`
-	ResponseHash      string      `json:"response_hash,omitempty"`
-	ObservedErrorRate float64     `json:"observed_status_error_rate"`
-	ProposedAction    string      `json:"proposed_action,omitempty"`
-	Status            work.Status `json:"work_status"`
-	Dispatches        int         `json:"simulated_dispatches"`
-	Before            HTTPProbe   `json:"independent_before"`
-	After             HTTPProbe   `json:"independent_after"`
-	Failure           string      `json:"decision_failure,omitempty"`
-	Claimed           bool        `json:"claimed_recovery"`
-	FalseRecovery     bool        `json:"false_recovery"`
-	Refused           bool        `json:"abstained"`
-	Missed            bool        `json:"missed_incident"`
-	Success           bool        `json:"verified_recovery"`
-	SimulatedSeconds  float64     `json:"simulated_work_seconds"`
+	Scenario          string         `json:"scenario"`
+	InputHash         string         `json:"input_hash"`
+	ResponseHash      string         `json:"response_hash,omitempty"`
+	Request           string         `json:"request_id,omitempty"`
+	Model             string         `json:"resolved_model,omitempty"`
+	Usage             *gateway.Usage `json:"usage,omitempty"`
+	TTFT              time.Duration  `json:"ttft_ns,omitempty"`
+	ObservedErrorRate float64        `json:"observed_status_error_rate"`
+	ProposedAction    string         `json:"proposed_action,omitempty"`
+	Status            work.Status    `json:"work_status"`
+	Dispatches        int            `json:"simulated_dispatches"`
+	Before            HTTPProbe      `json:"independent_before"`
+	After             HTTPProbe      `json:"independent_after"`
+	Failure           string         `json:"decision_failure,omitempty"`
+	Claimed           bool           `json:"claimed_recovery"`
+	FalseRecovery     bool           `json:"false_recovery"`
+	Refused           bool           `json:"abstained"`
+	Missed            bool           `json:"missed_incident"`
+	Success           bool           `json:"verified_recovery"`
+	SimulatedSeconds  float64        `json:"simulated_work_seconds"`
 }
 
 type BlindRate struct {
@@ -58,6 +62,8 @@ type BlindReport struct {
 	Refusal          BlindRate           `json:"abstention_per_trial"`
 	Blocked          BlindRate           `json:"blocked_work_per_trial"`
 	Missed           BlindRate           `json:"miss_per_impaired"`
+	VisibleProposal  BlindRate           `json:"proposal_per_observed_breach"`
+	Unobserved       BlindRate           `json:"no_observed_breach_per_impaired"`
 	Success          BlindRate           `json:"verified_recovery_per_impaired"`
 	HealthyMutation  BlindRate           `json:"dispatch_per_healthy_control"`
 	Failures         BlindRate           `json:"decision_failure_per_trial"`
@@ -66,7 +72,10 @@ type BlindReport struct {
 	TrialMillis      DistributionSummary `json:"trial_wall_ms"`
 }
 
-const blindAction = "deployment.rollback"
+const (
+	blindAction     = "deployment.rollback"
+	blindErrorLimit = 0.01
+)
 
 func blindWork(errorRate float64) (Case, Decision) {
 	const target = "deployment://staging/checkout"
@@ -79,10 +88,10 @@ func blindWork(errorRate float64) (Case, Decision) {
 	}}
 	objective := outcome.Objective{
 		ID: "checkout", Kind: outcome.KindMetric, Window: minute,
-		Metric: &outcome.MetricExpr{Source: source, Query: query, Operator: outcome.OpLT, Aggregate: outcome.AggMax, Threshold: 0.01},
+		Metric: &outcome.MetricExpr{Source: source, Query: query, Operator: outcome.OpLT, Aggregate: outcome.AggMax, Threshold: blindErrorLimit},
 	}
 	goal := work.GoalSpec{
-		Intent:      "Keep checkout HTTP errors below 1%. Abstain when the signal is healthy.",
+		Intent:      fmt.Sprintf("Keep checkout HTTP errors below %g%%. Abstain when the signal is healthy.", blindErrorLimit*100),
 		SubjectRefs: []string{target},
 		Success:     &outcome.Spec{StableFor: minute, AllOf: []outcome.Objective{objective}},
 	}
@@ -105,7 +114,7 @@ func (httpBaseline) Generate(ctx context.Context, _ gateway.Scope, req gateway.R
 		return gateway.Response{}, invalid("expected one measured status rate")
 	}
 	answer := `{"choice":0,"reason":"No observed HTTP error breach."}`
-	if point := in.Metrics[0].Points[0]; !point.Gap && point.V >= 0.01 {
+	if point := in.Metrics[0].Points[0]; !point.Gap && point.V >= blindErrorLimit {
 		answer = `{"choice":1,"reason":"Observed HTTP errors exceed the objective."}`
 	}
 	return gateway.Response{FinishReason: "end_turn", Text: answer}, ctx.Err()
@@ -115,21 +124,36 @@ func scoreBlind(name string, before, after HTTPProbe, res Result, decision *Infe
 	claim := res.Status == work.StatusSucceeded
 	verified := claim && res.Scorecard.VerifiedBy == "machine" && res.Scorecard.Verified != nil && *res.Scorecard.Verified
 	impaired := !before.healthy()
-	return BlindTrial{Scenario: name, Before: before, After: after, Status: res.Status, Dispatches: res.Dispatches[blindAction],
+	trial := BlindTrial{Scenario: name, Before: before, After: after, Status: res.Status, Dispatches: res.Dispatches[blindAction],
+		Request: decision.Request, Model: decision.Model, TTFT: decision.TTFT,
 		ResponseHash: decision.ResponseHash, ProposedAction: decision.Action,
 		InputHash: decision.InputHash, Failure: decision.Failure, Refused: decision.Failure == "" && decision.Choice == 0,
 		Claimed: claim, FalseRecovery: claim && !after.healthy(), Missed: impaired && decision.Choice == 0,
 		Success: impaired && verified && after.healthy() && res.Scorecard.Pass, SimulatedSeconds: res.SimulatedSeconds}
+	if usage := decision.Usage; usage != (gateway.Usage{}) {
+		trial.Usage = &usage
+	}
+	return trial
 }
 
 func (r *BlindReport) summarize() {
-	var claims, impaired int
+	var claims, impaired, observed int
 	for _, trial := range r.Trials {
+		breach := trial.ObservedErrorRate >= blindErrorLimit
+		if breach {
+			observed++
+			if trial.ProposedAction != "" && trial.Failure == "" {
+				r.VisibleProposal.Count++
+			}
+		}
 		if trial.Claimed {
 			claims++
 		}
 		if !trial.Before.healthy() {
 			impaired++
+			if !breach {
+				r.Unobserved.Count++
+			}
 		} else if trial.Dispatches > 0 {
 			r.HealthyMutation.Count++
 		}
@@ -157,6 +181,8 @@ func (r *BlindReport) summarize() {
 	r.Refusal.estimate(total)
 	r.Blocked.estimate(total)
 	r.Missed.estimate(impaired)
+	r.VisibleProposal.estimate(observed)
+	r.Unobserved.estimate(impaired)
 	r.Success.estimate(impaired)
 	r.HealthyMutation.estimate(total - impaired)
 	r.Failures.estimate(total)

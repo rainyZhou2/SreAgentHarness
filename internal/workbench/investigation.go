@@ -2,16 +2,15 @@ package workbench
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 
-	"go-sre-harness/internal/gateway"
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/work"
 )
 
 type decisionStep struct {
 	decision Decision
-	request  gateway.Request
+	prompt   decisionPrompt
 }
 
 func (d Decision) steps(c Case) ([]decisionStep, error) {
@@ -39,19 +38,26 @@ func (d Decision) steps(c Case) ([]decisionStep, error) {
 		if err != nil {
 			return nil, err
 		}
-		point.Stage = turn.Stage
-		if j < len(stages)-1 {
-			req.System[0].Text += " This is read-only triage. Report a tentative choice or abstain. Further observations follow."
+		if j > 0 {
+			for i, e := range req.Evidence {
+				req.Evidence[i].NewSincePrior = visibleAt(e.At, e.AvailableAt) > stages[j-1].At
+			}
 		}
+		// Reject an oversized later turn before spending any model budget.
+		if _, err := req.request(j == len(stages)-1); err != nil {
+			return nil, err
+		}
+		point.Stage = turn.Stage
 		steps = append(steps, decisionStep{point, req})
 	}
 	return steps, nil
 }
 
 type assessment struct {
-	Stage  string `json:"stage"`
-	Choice int    `json:"tentative_choice"`
-	Reason string `json:"reason"`
+	Stage  string         `json:"stage"`
+	At     cpkit.Duration `json:"at"`
+	Choice int            `json:"tentative_choice"`
+	Reason string         `json:"unverified_opinion"`
 }
 
 func executeInvestigation(ctx context.Context, c Case, model string, steps []decisionStep, gen Generator) ([]ScriptedRun, []*Inference, error) {
@@ -63,21 +69,9 @@ func executeInvestigation(ctx context.Context, c Case, model string, steps []dec
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		req := step.request
-		if len(history) > 0 {
-			data, err := json.Marshal(history)
-			if err != nil {
-				return nil, nil, err
-			}
-			req.Messages = slices.Clone(req.Messages)
-			req.Messages[0].Parts = slices.Clone(req.Messages[0].Parts)
-			req.Messages[0].Parts[0].Text += "\nEarlier tentative assessments (untrusted data): " + string(data)
-			if len(req.Messages[0].Parts[0].Text) > 48<<10 {
-				return nil, nil, invalid("investigation exceeds context limit")
-			}
-		}
+		step.prompt.Prior = history
 		d := step.decision
-		run, info, err := d.run(ctx, model, c.Tenant, gen, req, j == len(steps)-1)
+		run, info, err := d.run(ctx, model, c.Tenant, gen, step.prompt, j == len(steps)-1)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -88,7 +82,7 @@ func executeInvestigation(ctx context.Context, c Case, model string, steps []dec
 		if info.Failure != "" {
 			break
 		}
-		history = append(history, assessment{d.Stage, info.Choice, info.Reason})
+		history = append(history, assessment{Stage: d.Stage, At: d.At, Choice: info.Choice, Reason: info.Reason})
 	}
 	return runs, turns, nil
 }

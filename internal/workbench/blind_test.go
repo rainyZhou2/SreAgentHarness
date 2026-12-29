@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -118,5 +119,71 @@ func TestBlindHTTPControlMutationAndBoundaryIntervals(t *testing.T) {
 	}
 	if report.Failures.CI.Lower95 != 0 || report.HealthyMutation.CI.Upper95 != 1 {
 		t.Fatalf("interval excluded its own point estimate %+v %+v", report.Failures.CI, report.HealthyMutation.CI)
+	}
+}
+
+func TestBlindHTTPVisibleSampleCounts(t *testing.T) {
+	g := &recordingGenerator{}
+	report, err := RunBlindHTTP(t.Context(), BlindOptions{Generator: g, Model: "agent", Rounds: 1, Seed: 71, Business: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, trial := range report.Trials {
+		var req gateway.Request
+		if err := json.Unmarshal([]byte(g.inputs[i]), &req); err != nil {
+			t.Fatal(err)
+		}
+		var visible struct {
+			Evidence []Evidence `json:"evidence"`
+			Metrics  []Series   `json:"metrics"`
+		}
+		if err := json.Unmarshal([]byte(req.Messages[0].Parts[0].Text), &visible); err != nil {
+			t.Fatal(err)
+		}
+		if len(visible.Metrics) != 1 || len(visible.Metrics[0].Points) != 1 || visible.Metrics[0].Points[0].V != trial.ObservedErrorRate {
+			t.Fatalf("wrong measurement %+v", visible.Metrics)
+		}
+		rate := trial.ObservedErrorRate
+		want := fmt.Sprintf("%d out of %d checkout requests returned HTTP errors (%g%%)", int(rate*probeBatchSize), probeBatchSize, rate*100)
+		if len(visible.Evidence) != 1 || !strings.Contains(visible.Evidence[0].Summary, want) {
+			t.Fatalf("missing status counts %q, got %+v", want, visible.Evidence)
+		}
+	}
+}
+
+func TestBlindHTTPVisibleBreachAndModelAudit(t *testing.T) {
+	var report BlindReport
+	for _, sample := range []struct {
+		rate     float64
+		decision Inference
+	}{{1, Inference{Choice: 1, Action: blindAction, Request: "request-1", Model: "local-model", Usage: gateway.Usage{InputTokens: 10, OutputTokens: 5}, TTFT: 23, Reason: "private text"}}, {0.01, Inference{Failure: "invalid model decision"}}, {0, Inference{}}} {
+		trial := scoreBlind("synthetic", HTTPProbe{Requests: probeBatchSize, BadStatus: 1}, HTTPProbe{}, Result{}, &sample.decision)
+		trial.ObservedErrorRate = sample.rate
+		report.Trials = append(report.Trials, trial)
+	}
+	report.summarize()
+	data, err := json.Marshal(report)
+	if err != nil || strings.Contains(string(data), "private text") {
+		t.Fatalf("blind report unsafe: %v %s", err, data)
+	}
+	var got struct {
+		Visible BlindRate `json:"proposal_per_observed_breach"`
+		Hidden  BlindRate `json:"no_observed_breach_per_impaired"`
+		Trials  []struct {
+			Request string         `json:"request_id"`
+			Model   string         `json:"resolved_model"`
+			Usage   *gateway.Usage `json:"usage"`
+			TTFT    int64          `json:"ttft_ns"`
+		} `json:"trials"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Visible.CI == nil || got.Visible.Count != 1 || got.Visible.CI.Samples != 2 || got.Hidden.CI == nil || got.Hidden.Count != 1 || got.Hidden.CI.Samples != 3 || report.Failures.Count != 1 || report.Missed.Count != 2 {
+		t.Fatalf("wrong visibility denominators %+v", got)
+	}
+	first := got.Trials[0]
+	if first.Request != "request-1" || first.Model != "local-model" || first.Usage == nil || first.Usage.InputTokens != 10 || first.Usage.OutputTokens != 5 || first.TTFT != 23 || got.Trials[1].Usage != nil {
+		t.Errorf("missing request metadata or fabricated usage %+v", got.Trials)
 	}
 }

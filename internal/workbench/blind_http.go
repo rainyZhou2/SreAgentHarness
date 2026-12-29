@@ -128,6 +128,10 @@ func runHTTPTrial(ctx context.Context, f httpFault, badSlots int, opts BlindOpti
 	}
 	observed := float64(visible.BadStatus) / float64(visible.Requests)
 	c, d := blindWork(observed)
+	c.Evidence = []Evidence{{
+		SourceType: "metric", SourceRef: "gateway://checkout", TrustTier: "T3", Quality: "valid",
+		Summary: fmt.Sprintf("After deployment, %d out of %d checkout requests returned HTTP errors (%g%%).", visible.BadStatus, visible.Requests, observed*100),
+	}}
 	req, err := d.prompt(c)
 	if err != nil {
 		return trial, 0, nil, err
