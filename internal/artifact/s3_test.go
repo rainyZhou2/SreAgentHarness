@@ -109,6 +109,9 @@ func TestS3StoreRoundTripIsolationAndIntegrity(t *testing.T) {
 	if _, err := s.Get(ctx, "acme", ref); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("a changed object must be refused: %v", err)
 	}
+	if _, _, err := s.Put(ctx, "acme", "evidence", []byte("p99 is 2.9s")); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("deduplicating a corrupt object must not succeed: %v", err)
+	}
 	// Unavailable: the write fails, so no step can claim success without
 	// its artifact; the error names no endpoint.
 	f.mu.Lock()

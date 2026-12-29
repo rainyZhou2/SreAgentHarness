@@ -229,13 +229,21 @@ func (s *S3) Put(ctx context.Context, tenantID, kind string, data []byte) (strin
 	if err != nil {
 		return "", "", err
 	}
-	// Same content, same key: an object that is already there is the
-	// object we would write.
-	if resp, err := s.do(ctx, http.MethodHead, key, nil, nil); err == nil {
-		drain(resp)
-		if resp.StatusCode == http.StatusOK {
-			return "s3://" + key, h, nil
-		}
+	if len(data) > MaxObjectBytes {
+		return "", "", fmt.Errorf("artifact s3: object exceeds %d bytes", MaxObjectBytes)
+	}
+	head, err := s.do(ctx, http.MethodHead, key, nil, nil)
+	if err != nil {
+		return "", "", err
+	}
+	drain(head)
+	switch head.StatusCode {
+	case http.StatusOK:
+		return s.verifiedRef(ctx, tenantID, key, h)
+	case http.StatusNotFound, http.StatusForbidden:
+		// Without s3:ListBucket, S3 returns 403 for a missing object.
+	default:
+		return "", "", fmt.Errorf("artifact s3: head failed with HTTP %d", head.StatusCode)
 	}
 	hdr := map[string]string{"Content-Type": "application/octet-stream",
 		"x-amz-meta-sha256": strings.TrimPrefix(h, "sha256:"), "x-amz-meta-tenant": tenantID}
@@ -256,16 +264,17 @@ func (s *S3) Put(ctx context.Context, tenantID, kind string, data []byte) (strin
 	if resp.StatusCode/100 != 2 {
 		return "", "", fmt.Errorf("artifact s3: put failed with HTTP %d", resp.StatusCode)
 	}
+	return s.verifiedRef(ctx, tenantID, key, h)
+}
+
+func (s *S3) verifiedRef(ctx context.Context, tenantID, key, hash string) (string, string, error) {
+	ref := "s3://" + key
 	if s.cfg.VerifyWrites == nil || *s.cfg.VerifyWrites {
-		got, err := s.Get(ctx, tenantID, "s3://"+key)
-		if err != nil {
+		if _, err := s.Get(ctx, tenantID, ref); err != nil {
 			return "", "", fmt.Errorf("artifact s3: the object could not be read back: %w", err)
 		}
-		if Hash(got) != h {
-			return "", "", errors.New("artifact s3: the object read back differs from the one written")
-		}
 	}
-	return "s3://" + key, h, nil
+	return ref, hash, nil
 }
 
 // Get returns the bytes of a ref of the tenant, verified against the hash
