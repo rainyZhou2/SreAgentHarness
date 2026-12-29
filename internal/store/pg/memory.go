@@ -659,7 +659,7 @@ func tsQuery(text string) string {
 
 // MemoryCandidates is the SQL hard-filter stage of retrieval (§9.2).
 func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) ([]memory.Candidate, error) {
-	if q.Limit <= 0 {
+	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 500
 	}
 	allowed := []string{"public", "internal"}
@@ -674,7 +674,7 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 	if model == "" {
 		model = q.EmbeddingModel
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+prefixCols("m.", memoryCols)+`,
+	sql := `SELECT ` + prefixCols("m.", memoryCols) + `,
 		CASE WHEN $4 = '' THEN 0 ELSE ts_rank(m.search_tsv, to_tsquery('simple', $4)) END AS rank, e.embedding,
 		COALESCE((SELECT MAX(ms.weight) FROM memory_shards ms
 			WHERE ms.tenant_id = m.tenant_id AND ms.memory_id = m.id AND ms.shard_key = ANY($8)), 0) AS shard_weight,
@@ -683,12 +683,45 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 		LEFT JOIN memory_embeddings e ON e.tenant_id=m.tenant_id AND e.memory_id = m.id AND e.memory_version = m.current_version
 		AND e.embedding_model = $5 AND ($10='' OR e.embedding_version=$10) AND ($11=0 OR e.dims=$11)
 		WHERE m.tenant_id=$1 AND m.status IN ('VERIFIED','APPROVED') AND m.sensitivity = ANY($6)
-		AND (m.expires_at IS NULL OR m.expires_at > now()) AND (m.valid_until IS NULL OR m.valid_until > now())
+		AND m.superseded_by IS NULL AND (m.memory_type<>'procedural' OR m.status='APPROVED') AND (m.expires_at IS NULL OR m.expires_at > now()) AND (m.valid_until IS NULL OR m.valid_until > now())
 		AND (m.scope='organization' OR (m.scope='service' AND m.scope_id = ANY($2))
-		     OR (m.scope='incident' AND m.scope_id = $3) OR m.scope='agent')`+memoryACLPredicate(9)+`
-		ORDER BY rank DESC, m.updated_at DESC LIMIT $7`,
-		q.TenantID, q.Services, q.IncidentID, tq, model, allowed, q.Limit, q.Shards, memorySubjects(ctx, q.TenantID),
-		descriptor.Version, descriptor.Dimensions)
+		     OR (m.scope='incident' AND m.scope_id = $3) OR m.scope='agent')` + memoryACLPredicate(9)
+	args := []any{q.TenantID, q.Services, q.IncidentID, tq, model, allowed, q.Limit, q.Shards, memorySubjects(ctx, q.TenantID), descriptor.Version, descriptor.Dimensions}
+	order := "rank DESC"
+	scanLimit := q.Limit
+	if q.Channel != "" {
+		sql += ` AND (m.environment IS NULL OR m.environment='' OR lower(m.environment)=lower($12))
+			AND m.trust IN ('T0','T1','T2','T3')`
+		args = append(args, q.Env.Environment)
+		scanLimit = min(2048, q.Limit*10+1)
+		args[6] = scanLimit
+		switch q.Channel {
+		case memory.FullText:
+			if tq == "" {
+				return nil, nil
+			}
+			sql += ` AND m.search_tsv @@ to_tsquery('simple',$4)`
+		case memory.Vector:
+			if !descriptor.Matches(q.QueryEmbedding) {
+				return nil, nil
+			}
+			sql += ` AND e.embedding IS NOT NULL AND cardinality(e.embedding)=$11`
+			args = append(args, q.QueryEmbedding)
+			order = `(SELECT SUM(x::float8*y)/NULLIF(SQRT(SUM(x::float8*x)*SUM(y::float8*y)),0)
+				FROM unnest(e.embedding,$13::real[]) AS u(x,y)) DESC NULLS LAST`
+		case memory.Dependency:
+			sql += ` AND m.scope='service'`
+			order = "m.updated_at DESC"
+		case memory.Reviewed:
+			sql += ` AND m.verified_success_count>0 AND m.decision_ref<>'' AND m.outcome_ref<>''`
+			order = `(m.verified_success_count+1.0)/(m.verified_success_count+m.verified_failure_count+2.0) DESC`
+		default:
+			return nil, fmt.Errorf("unknown memory channel %q", q.Channel)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rows, err := s.pool.Query(ctx, sql+" ORDER BY "+order+", m.updated_at DESC,m.id LIMIT $7", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -708,8 +741,20 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 		if len(emb) > 0 && version != nil && dimensions != nil {
 			m.EmbeddingDescriptor = memory.EmbeddingDescriptor{Model: model, Version: *version, Dimensions: *dimensions}
 		}
+		if q.Coverage != nil {
+			q.Coverage.Scanned++
+			if q.Coverage.Scanned >= scanLimit {
+				q.Coverage.Truncated = true
+			}
+		}
+		if !q.Eligible(ctx, m, time.Now().UTC()) {
+			continue
+		}
 		c.Memory, c.FTSRank, c.Embedding, c.ShardWeight = m, float64(rank), emb, shardW
 		out = append(out, c)
+		if len(out) >= q.Limit {
+			break
+		}
 	}
 	return out, rows.Err()
 }

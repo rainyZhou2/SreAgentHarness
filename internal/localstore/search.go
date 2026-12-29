@@ -188,8 +188,25 @@ func (s *Store) recall(ctx context.Context, q memory.CandidateQuery, eligible fu
 		return rank
 	}
 	var words, vectors recallHeap
-	if len(terms) > 0 {
+	scanned := 0
+	visit := func() bool {
+		if scanned >= 10000 {
+			if q.Coverage != nil {
+				q.Coverage.Truncated = true
+			}
+			return false
+		}
+		scanned++
+		if q.Coverage != nil {
+			q.Coverage.Scanned++
+		}
+		return true
+	}
+	if len(terms) > 0 && (q.Channel == "" || q.Channel == memory.FullText) {
 		err := s.visitMemories(ctx, memoryMatches, func(rec memoryRec) bool {
+			if !visit() {
+				return false
+			}
 			if eligible(rec) {
 				if score := lexical(rec.Mem); score > 0 {
 					words.offer(rec.Mem, score, q.Limit)
@@ -201,8 +218,11 @@ func (s *Store) recall(ctx context.Context, q memory.CandidateQuery, eligible fu
 			return nil, err
 		}
 	}
-	if q.EmbeddingDescriptor.Matches(q.QueryEmbedding) {
+	if (q.Channel == "" || q.Channel == memory.Vector) && q.EmbeddingDescriptor.Matches(q.QueryEmbedding) {
 		err := s.visitMemories(ctx, "SELECT id FROM memory_keys WHERE tenant=? AND embedded=1", func(rec memoryRec) bool {
+			if !visit() {
+				return false
+			}
 			if eligible(rec) {
 				c := candidate(rec)
 				if c.EmbeddingDescriptor.Comparable(q.EmbeddingDescriptor) && c.EmbeddingDescriptor.Matches(c.Embedding) {
@@ -237,8 +257,11 @@ func (s *Store) recall(ctx context.Context, q memory.CandidateQuery, eligible fu
 			add(s.memories[vectors[i].id])
 		}
 	}
-	if len(out) < q.Limit {
+	if len(out) < q.Limit && q.Channel != memory.FullText && q.Channel != memory.Vector {
 		err := s.visitMemories(ctx, "SELECT id FROM memory_keys WHERE tenant=? ORDER BY updated DESC,id DESC", func(rec memoryRec) bool {
+			if !visit() {
+				return false
+			}
 			if eligible(rec) {
 				add(rec)
 			}

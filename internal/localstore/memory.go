@@ -326,7 +326,7 @@ func (s *Store) MemoryCandidates(ctx context.Context, q memory.CandidateQuery) (
 	eligible := func(rec memoryRec) bool {
 		m := rec.Mem
 		if m.TenantID != q.TenantID || !memory.RecallStatus(m.Status, m.Type) || !allowed[m.Sensitivity] ||
-			!s.memoryReadableLocked(ctx, rec) {
+			!s.memoryReadableLocked(ctx, rec) || !q.Eligible(ctx, m, at) {
 			return false
 		}
 		if m.ExpiresAt != nil && !m.ExpiresAt.After(at) {

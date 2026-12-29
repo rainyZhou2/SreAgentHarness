@@ -16,6 +16,9 @@ import (
 // VERIFIED/APPROVED, scope (organization, the services in play, the incident), not
 // expired, sensitivity allowed. Only filtered rows reach ranking.
 type CandidateQuery struct {
+	Channel             CandidateChannel
+	Env                 Env
+	Coverage            *Coverage
 	TenantID            string
 	Services            []string
 	IncidentID          string
@@ -86,6 +89,7 @@ type hitView struct {
 // SearchResult is one retrieval: the kept memories in rank order, their
 // fused scores and the branches that found them.
 type SearchResult struct {
+	Coverage   map[CandidateChannel]Coverage
 	Query      string
 	Service    string
 	Deps       []string
@@ -133,7 +137,7 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 		if err != nil {
 			return SearchResult{}, domain.Retryable(err, 0)
 		}
-		deps = d
+		deps = uniqueStrings(d, 50)
 		services = append(services, deps...)
 	}
 	services = uniqueStrings(services, 50)
@@ -162,22 +166,22 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 			queryEmbedding = nil
 		}
 	}
-	cands, err := r.Store.MemoryCandidates(ctx, CandidateQuery{TenantID: tenantID, Services: services,
+	env, at := r.environment(ctx, tenantID, runID, services), r.now()
+	cands, coverage, err := r.candidates(ctx, CandidateQuery{Env: env, TenantID: tenantID, Services: services,
 		IncidentID: incident, Text: query, QueryEmbedding: queryEmbedding, EmbeddingModel: descriptor.Model, EmbeddingDescriptor: descriptor, MaxSensitivity: "internal",
-		Shards: shards, Limit: 500})
+		Shards: shards}, deps)
 	if err != nil {
 		return SearchResult{}, domain.Retryable(err, 0)
 	}
 
 	byID := map[string]Memory{}
 	shardW := map[string]float64{}
-	var fts, vec, graph []string
+	var fts, vec, graph, reviewed []string
 	type scored struct {
 		id string
 		s  float64
 	}
 	var ftsS, vecS []scored
-	env, at := r.environment(ctx, tenantID, runID, services), r.now()
 	inapplicable := map[string]string{}
 	q := queryEmbedding
 	depSet := map[string]bool{}
@@ -189,7 +193,7 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 			inapplicable[c.ID] = why
 			continue
 		}
-		if c.Scope == "user" || (c.Sensitivity != "public" && c.Sensitivity != "internal") {
+		if domain.MemoryExcluded(ctx, c.ID) || c.Scope == "user" || (c.Sensitivity != "public" && c.Sensitivity != "internal") {
 			continue
 		}
 		byID[c.ID] = c.Memory
@@ -201,6 +205,9 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 			if s := Cosine(q, c.Embedding); s > 0.05 {
 				vecS = append(vecS, scored{c.ID, s})
 			}
+		}
+		if c.Verification.SuccessCount > 0 && c.DecisionRef != "" && c.OutcomeRef != "" {
+			reviewed = append(reviewed, c.ID)
 		}
 		if c.Scope == "service" && depSet[c.ScopeID] {
 			graph = append(graph, c.ID)
@@ -214,18 +221,30 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 	for _, s := range vecS {
 		vec = append(vec, s.id)
 	}
-	fused := RRF(fts, vec, graph)
-	for id, score := range fused {
+	sort.SliceStable(reviewed, func(i, j int) bool {
+		return OutcomeBoost(byID[reviewed[i]].Verification) > OutcomeBoost(byID[reviewed[j]].Verification)
+	})
+	fts, vec, graph, reviewed = fts[:min(len(fts), 100)], vec[:min(len(vec), 100)], graph[:min(len(graph), 50)], reviewed[:min(len(reviewed), 50)]
+	if len(vec) == 0 && coverage[Vector].Degraded == "" {
+		c := coverage[Vector]
+		c.Degraded = "no_matching_vectors"
+		coverage[Vector] = c
+	}
+	fused := RRF(fts, vec, graph, reviewed)
+	ids := make([]string, 0, len(fused))
+	for id := range fused {
+		ids = append(ids, id)
+	}
+	sortByScore(ids, fused)
+	ids = ids[:min(len(ids), 40)]
+	for _, id := range ids {
+		score := fused[id]
 		affinity := shardW[id]
 		if affinity > 1 {
 			affinity = 1
 		}
 		fused[id] = score * (1 + 0.25*affinity) * ReinforcementBoost(byID[id].Reinforcements) *
 			OutcomeBoost(byID[id].Verification)
-	}
-	ids := make([]string, 0, len(fused))
-	for id := range fused {
-		ids = append(ids, id)
 	}
 	sortByScore(ids, fused)
 
@@ -247,12 +266,12 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 	if k <= 0 {
 		k = 5
 	}
-	k = domain.MemoryTopK(ctx, k) // the run profile's memory_top_k wins
+	k = min(domain.MemoryTopK(ctx, k), 8)
 	if len(kept) > k {
 		kept = kept[:k]
 	}
 	branches := map[string][]string{}
-	for name, l := range map[string][]string{"fts": fts, "vector": vec, "graph": graph} {
+	for name, l := range map[string][]string{"fts": fts, "vector": vec, "graph": graph, "reviewed": reviewed} {
 		for _, id := range l {
 			branches[id] = append(branches[id], name)
 		}
@@ -260,7 +279,7 @@ func (r *Retriever) Search(ctx context.Context, tenantID, runID, query string, e
 	for id := range branches {
 		sort.Strings(branches[id])
 	}
-	return SearchResult{Query: query, Service: service, Deps: deps, Shards: shards, Candidates: len(cands),
+	return SearchResult{Coverage: coverage, Query: query, Service: service, Deps: deps, Shards: shards, Candidates: len(cands),
 		Kept: kept, Scores: fused, Branches: branches, Conflicts: conflicts, Inapplicable: inapplicable}, nil
 }
 
@@ -324,7 +343,7 @@ func (r *Retriever) Retrieve(ctx context.Context, lease domain.Lease, goal strin
 		descriptor = r.Embedder.Descriptor()
 	}
 	out := map[string]any{"query": goal, "service": res.Service, "dependencies": res.Deps, "shards": res.Shards,
-		"candidates": res.Candidates, "embedding_descriptor": descriptor, "hits": views, "conflicts": res.Conflicts,
+		"candidates": res.Candidates, "coverage": res.Coverage, "embedding_descriptor": descriptor, "hits": views, "conflicts": res.Conflicts,
 		"personal": personal}
 	data, _ := json.Marshal(out)
 	ref, h, err := r.Artifacts.Put(ctx, lease.TenantID, "memory-retrieval", data)
