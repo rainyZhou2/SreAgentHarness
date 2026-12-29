@@ -39,9 +39,18 @@ class Node:
         run("pg_ctl", "-D", self.data, "-l", self.socket / "server.log", "-w", "-t", "30",
             "-o", f"-k {self.socket} -p {PORT} -c listen_addresses='' -c shared_buffers=32MB", "start")
 
-    def stop(self):
+    def stop(self, crash=False):
         if (self.data / "postmaster.pid").exists():
-            run("pg_ctl", "-D", self.data, "-m", "fast", "-w", "-t", "30", "stop")
+            run("pg_ctl", "-D", self.data, "-m", "immediate" if crash else "fast", "-w", "-t", "30", "stop")
+
+    def promote_after(self, old, *, crash, checkpoint=None):
+        old.stop(crash=crash)
+        if (old.data / "postmaster.pid").exists():
+            raise RuntimeError("old writer still running")
+        if not checkpoint or self.sql(f"SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn()>='{checkpoint}'::pg_lsn") != "t":
+            raise RuntimeError("unconfirmed standby checkpoint")
+        run("pg_ctl", "-D", self.data, "-t", "30", "-w", "promote")
+        wait_for(lambda: self.sql("SELECT NOT pg_is_in_recovery()") == "t")
 
     def sql(self, query):
         return run("psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", self.dsn, "-c", query,
@@ -64,7 +73,7 @@ class Node:
             raise RuntimeError("synchronous commit is required")
 
 
-def drill(harness, root):
+def drill(harness, root, *, crash=False, failback=False):
     primary, secondary, replacement = [Node(root, name) for name in ("original", "replica", "rebuilt")]
     with ExitStack() as cleanup:
         for node in (primary, secondary, replacement):
@@ -95,11 +104,7 @@ def drill(harness, root):
         lsn = primary.sql("SELECT pg_current_wal_flush_lsn()")
         wait_for(lambda: secondary.sql(f"SELECT pg_last_wal_replay_lsn()>='{lsn}'::pg_lsn") == "t")
         started = time.monotonic()
-        primary.stop()
-        if (primary.data / "postmaster.pid").exists():
-            raise RuntimeError("old writer still running")
-        run("pg_ctl", "-D", secondary.data, "-t", "30", "-w", "promote")
-        wait_for(lambda: secondary.sql("SELECT NOT pg_is_in_recovery()") == "t")
+        secondary.promote_after(primary, crash=crash, checkpoint=lsn)
         if secondary.sql(receipt) != expected:
             raise RuntimeError("work, wake or dispatch barrier changed")
         read_ms = round((time.monotonic() - started) * 1000)
@@ -110,15 +115,34 @@ def drill(harness, root):
         if updated != expected.removesuffix("|2|t") + "|3|t":
             raise RuntimeError("lost barrier after promotion")
         wait_for(lambda: replacement.sql(receipt) == updated)
-        return {"scope": "single_host_planned_switchover", "primary_stopped": True, "wal": lsn,
-                "receipt_matched": True, "frozen": True, "read_ms": read_ms,
-                "resynchronized_ms": round((time.monotonic() - started) * 1000)}
+        scope = "single_host_immediate_stop" if crash else "single_host_planned_switchover"
+        result = {"scope": scope, "primary_stopped": True, "wal": lsn,
+                  "receipt_matched": True, "frozen": True, "read_ms": read_ms,
+                  "resynchronized_ms": round((time.monotonic() - started) * 1000)}
+        if failback:
+            next_lsn = secondary.sql("SELECT pg_current_wal_flush_lsn()")
+            wait_for(lambda: replacement.sql(f"SELECT pg_last_wal_replay_lsn()>='{next_lsn}'::pg_lsn") == "t")
+            started = time.monotonic()
+            replacement.promote_after(secondary, crash=False, checkpoint=next_lsn)
+            if replacement.sql(receipt) != updated:
+                raise RuntimeError("new primary lacks second checkpoint")
+            # The replacement inherited the former primary's synchronous peer list.
+            replacement.sql("ALTER SYSTEM RESET synchronous_standby_names")
+            replacement.sql("SELECT pg_reload_conf()")
+            wait_for(lambda: not replacement.sql("SHOW synchronous_standby_names"))
+            replacement.sql("UPDATE dispatch_epochs SET epoch=4 WHERE frozen AND epoch=3")
+            restored = updated.removesuffix("|3|t") + "|4|t"
+            if replacement.sql(receipt) != restored:
+                raise RuntimeError("lost receipt after failback")
+            result.update(failback_wal=next_lsn, failback_matched=True,
+                          failback_ms=round((time.monotonic() - started) * 1000))
+        return result
 
 
-def local_drill(harness):
+def local_drill(harness, **options):
     scratch = Path(tempfile.mkdtemp(prefix="harness-pg-", dir="/tmp"))
     try:
-        report = drill(harness, scratch)
+        report = drill(harness, scratch, **options)
     except BaseException:
         print(f"Drill interrupted, verify all nodes are stopped before removing {scratch}", file=sys.stderr)
         raise
@@ -129,8 +153,10 @@ def local_drill(harness):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("harness", type=Path)
+    parser.add_argument("--crash", action="store_true", help="immediate stop of the isolated original primary")
+    parser.add_argument("--failback", action="store_true", help="rebuild and promote the replacement while frozen")
     args = parser.parse_args()
-    report = local_drill(args.harness.resolve(strict=True))
+    report = local_drill(args.harness.resolve(strict=True), crash=args.crash, failback=args.failback)
     print(json.dumps(report, sort_keys=True))
 
 

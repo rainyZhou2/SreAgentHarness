@@ -10,7 +10,7 @@ scripts/release/package-harness.sh local.test/sre-blind:lab
 python3 -B scripts/blind/distributed.py local.test/sre-blind:lab .tmp/helm-blind-01 --rounds 2
 ```
 
-默认两轮，可指定 1 到 10 轮。可用 `--prometheus-image` 指定已缓存的兼容镜像。输出目录必须全新。每轮使用独立的 kind 集群、kubeconfig、临时凭据与存储。只访问本轮创建的上下文，不推送镜像。退出时回收集群和临时文件。强制中断时按下文核对集群名再清理。
+默认两轮，可指定 1 到 10 轮。新预算账本下，验收可安全重试的接管请追加 `--crash-at held --inspect`。可用 `--prometheus-image` 指定已缓存的兼容镜像。输出目录必须全新。每轮使用独立的 kind 集群、kubeconfig、临时凭据与存储。只访问本轮创建的上下文，不推送镜像。退出时回收集群和临时文件。强制中断时按下文核对集群名再清理。
 
 ### 盲测与执行边界
 
@@ -24,7 +24,7 @@ python3 -B scripts/blind/distributed.py local.test/sre-blind:lab .tmp/helm-blind
 ### 接管、证据与限制
 
 - 在 PostgreSQL 记录推理请求处于 `INFLIGHT` 时，仅对本轮节点内匹配的 Worker 容器发送 SIGKILL 并替换 Pod。检查原尝试因租约到期变为 `LOST`，同一 Run、同一步由不同 Worker 以更高 fencing token 完成。另替换一个 API 和一个 Scheduler，检查存活副本读到原工单以及三个角色的副本恢复情况。
-- 本实验使用 12 秒租约、40 秒单步超时、50 秒确认等待和每批 1 条消息。比对三个 JetStream 监控端点上的流与持久消费者主从同步状态，要求确认位置推进，Run 投递数超过发布数，且重投日志匹配被中断 Run 的 SHA-256 摘要。按至少一次交付验收，模型推理可能重做。核对四个不同的动作效果键、每个工单仅一次已验证动作及实际资源版本变化。
+- 本实验使用 12 秒租约、40 秒单步超时、50 秒确认等待和每批 1 条消息。比对三个 JetStream 监控端点上的流与持久消费者主从同步状态，要求确认位置推进，Run 投递数超过发布数，且重投日志匹配被中断 Run 的 SHA-256 摘要。使用 `--crash-at held` 时，一次性触发器仅在临时数据库中阻塞第一笔发送授权，观察到该尝试的锁标识后终止对应 Worker。要求原预留变为 `RELEASED`，原请求失败且另一 Worker 完成同一步。`--inspect` 另核对四个已提交运行的上下文、观测、导出和跨代次拒绝。默认 `inflight` 保留历史故障切点，若已获发送权且费用未决，必须保留预留并转人工，旧的自动恢复验收会失败。禁止为了通过而重发。核对四个不同的动作效果键、每个工单仅一次已验证动作及实际资源版本变化。
 - 每轮保存 `round-N.json`。核对 `passed`、镜像标识、`targets`、`initial`、`final`、`attempts`、`takeover`、`redelivery`、`before`、`after`、`model_calls`、`queries` 和 `lanes`。只读管理接口遇到瞬时错误最多尝试三次，带退避和抖动。工单写入与订单请求不做自动重试。异常时非零退出，失败轮次可能只有部分记录。
 - 本实验覆盖单机内的多节点、指定两类故障、受限工具、少量订单和副本替换。Prometheus、PostgreSQL、模型运行器与共享目录仍有单点。没有验证物理机或可用区失效、数据库切主、JetStream 丢失多数派、生产容量或开放域诊断准确率。
 

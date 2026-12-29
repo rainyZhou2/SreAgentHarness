@@ -95,6 +95,16 @@ class Client:
     def get(self, work, resource=""):
         return call(self.api, "/api/works/" + work + resource, self.token)
 
+    def inspect(self, work, run, tool_step):
+        owner = dict(work_id=work, stage_id="diagnose", generation=1)
+        path = "/api/runs/" + run + "/inspection?"
+        call(self.api, path + urlencode(dict(owner, generation=2)), self.token, expected=(404,))
+        view = call(self.api, path + urlencode(owner), self.token)
+        prefix = dict(owner, version=view["version"], through_step=tool_step + 1)
+        cut = call(self.api, path + urlencode(prefix), self.token)
+        proof.check_inspection(view, cut, run, owner, tool_step)
+        return dict(view=view, recording=cut)
+
     def closed(self, work, phase):
         previous = None
 
@@ -112,7 +122,8 @@ class Client:
             closed = [e["payload"] for e in events if e["type"] == "work.lifecycle.closed"]
             if not closed:
                 return None
-            require(len(closed) == 1 and closed[0]["phase"] == phase, "conflicting closure " + work)
+            summary = [(item.get("phase"), item.get("cause")) for item in closed]
+            require(len(closed) == 1 and closed[0]["phase"] == phase, f"conflicting closure {work} {summary}")
             return closed[0]
         return until(work, probe, 150)
 
@@ -230,6 +241,8 @@ def concurrent(release, client, endpoints, prom, report):
     faults = ["unreachable", "bad_response"]
     secrets.SystemRandom().shuffle(draws)
     secrets.SystemRandom().shuffle(faults)
+    if report["crash_at"] == "held":
+        ha.stall_first_send(release)
     with ThreadPoolExecutor(max_workers=len(LANES)) as pool:
         futures = {lane: pool.submit(exercise, release, client, lane, key, fault, endpoints[lane + "live"],
                                     sync, lanes[lane], prom, adapter)
@@ -237,7 +250,7 @@ def concurrent(release, client, endpoints, prom, report):
         for f in futures.values():
             f.add_done_callback(lambda done: sync.abort() if done.exception() else None)
         try:
-            report["victim"] = ha.crash(release, report["initial"], futures.values())
+            report["victim"] = ha.crash(release, report["initial"], futures.values(), report["crash_at"])
             until("both API replicas", lambda: all(lanes[lane].get("work") for lane in LANES), 12)
             for role in ("api", "scheduler"):
                 _, victim = sorted(report["initial"][role])
@@ -298,7 +311,11 @@ def measure_round(cluster, report):
     report.update(executions=rows, workers=sorted(workers))
     proof.check_runs(rows, expected, workers)
     report["queries"] = proof.instrumented_runs(release, rows, expected)
-    proof.check_models(report["model_calls"], lanes, interrupted=1)
+    if report.get("inspect"):
+        report["inspections"] = {work: client.inspect(work, run, next(q["seq"] for q in report["queries"]
+                                                                      if q["run"] == run))
+                                 for work, run in expected.items()}
+    proof.check_models(report["model_calls"], lanes, interrupted=int(report["crash_at"] == "inflight"))
     victim = report["victim"]
     require(victim["run"] in expected.values(), "lost an unrelated run")
     report["attempts"] = ha.attempts(release)
@@ -321,6 +338,8 @@ def main():
     args.add_argument("image")
     args.add_argument("output", type=Path)
     args.add_argument("--rounds", type=int, choices=range(1, 11), default=2)
+    args.add_argument("--inspect", action="store_true")
+    args.add_argument("--crash-at", choices=("held", "inflight"), default="inflight")
     args.add_argument("--prometheus-image", default=telemetry.IMAGE)
     options = args.parse_args()
     require(all(not tag.startswith("-") and ":" in tag.rsplit("/", 1)[-1]
@@ -330,7 +349,7 @@ def main():
     out = options.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     for index in range(1, options.rounds + 1):
-        report = dict(image=options.image, prometheus_image=options.prometheus_image, started=time.time(), passed=False, round=index)
+        report = dict(inspect=options.inspect, crash_at=options.crash_at, image=options.image, prometheus_image=options.prometheus_image, started=time.time(), passed=False, round=index)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 cluster = Cluster(Path(tmp), options.image, LANES)

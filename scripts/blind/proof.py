@@ -139,6 +139,20 @@ def action_evidence(client, work, target, uid, version, change):
     return dict(action={k: action[k] for k in fields}, outcome=outcome, run=run)
 
 
+def check_inspection(view, cut, run, owner, tool_step):
+    require(view["run_id"] == run and view["work_owner"] == owner and view["partial"] is False,
+            "incomplete or mismatched run inspection")
+    models = [s["seq"] for s in view["steps"] for m in s.get("models", [])
+              if m.get("selected") and m["status"] == "SUCCEEDED" and m.get("context", {}).get("estimate", 0) > 0]
+    tools = [s["seq"] for s in view["steps"] for _ in s.get("calls", [])]
+    require(models == [tool_step - 1, tool_step + 1] and tools == [tool_step],
+            "expected two model contexts around the independently committed observation")
+    require(cut["schema_version"] == 3 and cut["through_step"] == tool_step + 1
+            and cut["through_status"] == "SUCCEEDED" and len(cut["calls"]) == 1
+            and cut["calls"][0]["step_seq"] == tool_step and cut["calls"][0]["status"] == "SUCCEEDED",
+            "recording does not match committed prefix")
+
+
 def check_models(votes, reports, interrupted=0):
     from bridge import PROPOSER, REVIEWER, explains
     require(len(reports) * 6 <= len(votes) <= len(reports) * 6 + interrupted
