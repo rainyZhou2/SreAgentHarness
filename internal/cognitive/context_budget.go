@@ -12,9 +12,15 @@ var ErrContextHandoff = errors.New("protected context exceeds the input budget, 
 
 func (l *LLM) prepare(in ReasoningInput, scope gw.Scope) (gw.Request, PromptManifest, error) {
 	var reductions []string
+	var initial int64
+	var removed []string
+	var digestRemoved bool
 	for pass := 0; ; pass++ {
 		req, man := l.Assembler.Build(in, l.Alias)
 		man.TokenEstimate = gw.EstimateTokens(req)
+		if pass == 0 {
+			initial = man.TokenEstimate
+		}
 		ep, err := l.Gateway.Resolve(req, scope)
 		ge, classified := gw.AsError(err)
 		over := classified && ge.Code == gw.ErrContextWindowExceeded
@@ -26,6 +32,8 @@ func (l *LLM) prepare(in ReasoningInput, scope gw.Scope) (gw.Request, PromptMani
 		}
 		if !over {
 			man.Reductions = reductions
+			man.InitialTokens, man.MaxOutputTokens = initial, req.MaxOutputTokens
+			man.RemovedMemory, man.DigestRemoved = removed, digestRemoved
 			if err == nil {
 				man.ChatTemplateVersion, man.ContextWindow = ep.ChatTemplateVersion, ep.ContextWindow
 			}
@@ -33,6 +41,8 @@ func (l *LLM) prepare(in ReasoningInput, scope gw.Scope) (gw.Request, PromptMani
 		}
 		switch pass {
 		case 0:
+			digestRemoved = in.ConversationDigest != ""
+			removed = slices.Clone(man.MemoryRefs)
 			in.ConversationDigest = ""
 			in.Memories = nil
 			reductions = append(reductions, "historical_context")

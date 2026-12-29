@@ -172,6 +172,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/runs", s.listRuns)
 	mux.HandleFunc("GET /api/runs/{run_id}", s.getRun)
 	mux.HandleFunc("GET /api/runs/{run_id}/steps", s.listSteps)
+	mux.HandleFunc("GET /api/runs/{run_id}/inspection", s.inspectRun)
 	mux.HandleFunc("GET /api/runs/{run_id}/projection", s.getRunProjection)
 	mux.HandleFunc("GET /api/runs/{run_id}/flow", s.getFlow)
 	mux.HandleFunc("GET /api/runs/{run_id}/attachments/{index}", s.getAttachment)
