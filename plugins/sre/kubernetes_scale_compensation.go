@@ -12,6 +12,10 @@ import (
 const scaleReceiptAnnotation = "sre-harness.io/scale-receipt"
 
 type scaleReceipt struct {
+	PodSetHash      string  `json:"pod_set_hash,omitempty"`
+	ClusterUID      string  `json:"cluster_uid,omitempty"`
+	Device          string  `json:"device,omitempty"`
+	PerReplica      int64   `json:"per_replica,omitempty"`
 	Baseline        float64 `json:"baseline_ttft_seconds,omitempty"`
 	IssuedAt        int64   `json:"issued_at,omitempty"`
 	EffectKey       string  `json:"effect_key"`

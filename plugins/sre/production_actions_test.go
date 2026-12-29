@@ -100,11 +100,11 @@ func TestServingScalePinnedPhysicalTarget(t *testing.T) {
 	service.GPUsPerReplica = 1
 	i.byRef[service.Ref] = service
 	client, err := capability.NewClient(capability.HTTPConfig{URL: "http://prom.test", HTTP: &http.Client{Transport: kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
-		v := int64(6)
-		if r.URL.Query().Get("query") == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))" {
-			v = time.Now().Unix()
+		data, err := json.Marshal(gpuTestResponse(r, 6))
+		if err != nil {
+			return nil, err
 		}
-		return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%d"]}]}}`, v))
+		return kubeResponse(200, string(data))
 	})}})
 	if err != nil {
 		t.Fatal(err)

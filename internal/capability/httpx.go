@@ -112,6 +112,21 @@ func NewClient(cfg HTTPConfig) (*Client, error) {
 	return &Client{cfg: cfg, base: u}, nil
 }
 
+// NewPinnedClient keeps read credentials and evidence on the configured endpoint.
+func NewPinnedClient(cfg HTTPConfig) (*Client, error) {
+	c, err := NewClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if c.base.Scheme != "https" || c.base.User != nil || c.base.RawQuery != "" || c.base.Fragment != "" {
+		return nil, fmt.Errorf("%w: expected a credential-free HTTPS base URL", ErrInvalid)
+	}
+	httpClient := *c.cfg.HTTP
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.cfg.HTTP = &httpClient
+	return c, nil
+}
+
 // URL returns the base URL.
 func (c *Client) URL() string { return c.base.String() }
 
@@ -137,6 +152,7 @@ func (c *Client) token() (string, error) {
 
 // StatusError is a non-2xx response.
 type StatusError struct {
+	RetryAfter   string
 	Method, Path string
 	Code         int
 	Body         string
@@ -162,12 +178,13 @@ func IsStatus(err error, codes ...int) bool {
 
 // Request is one call.
 type Request struct {
-	Method      string
-	Path        string // joined to the base URL path
-	Query       url.Values
-	Body        any    // JSON-encoded unless []byte
-	ContentType string // default application/json
-	Header      map[string]string
+	ResponseDate *time.Time
+	Method       string
+	Path         string // joined to the base URL path
+	Query        url.Values
+	Body         any    // JSON-encoded unless []byte
+	ContentType  string // default application/json
+	Header       map[string]string
 }
 
 // Do sends r and decodes a JSON response into out (when non-nil).
@@ -241,7 +258,14 @@ func (c *Client) Do(ctx context.Context, r Request, out any) error {
 		if len(msg) > 300 {
 			msg = msg[:300] + "…"
 		}
-		return &StatusError{Method: r.Method, Path: r.Path, Code: resp.StatusCode, Body: msg}
+		return &StatusError{RetryAfter: resp.Header.Get("Retry-After"), Method: r.Method, Path: r.Path, Code: resp.StatusCode, Body: msg}
+	}
+	if r.ResponseDate != nil {
+		date, err := http.ParseTime(resp.Header.Get("Date"))
+		if err != nil {
+			return fmt.Errorf("%w: invalid upstream response date", ErrInvalid)
+		}
+		*r.ResponseDate = date
 	}
 	if out == nil || len(b) == 0 {
 		return nil

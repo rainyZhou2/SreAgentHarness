@@ -3,12 +3,10 @@ package sre
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/capability"
@@ -75,16 +73,19 @@ func TestCounterexampleB_PerNodeGPUCapacityAlignment(t *testing.T) {
 	promClient, err := capability.NewClient(capability.HTTPConfig{
 		URL: "http://prom.test",
 		HTTP: &http.Client{Transport: kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
-			q := r.URL.Query().Get("query")
-			switch {
-			case q == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))":
-				return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%d"]}]}}`, time.Now().Unix()))
-			case strings.HasPrefix(q, "count by (Hostname"):
-				return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"Hostname":%q},"value":[1,"%d"]}]}}`, idleHost, idleCount))
-			case strings.HasPrefix(q, "count(DCGM_FI_DEV_GPU_UTIL"):
-				return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%d"]}]}}`, idleCount))
+			at := r.URL.Query().Get("time")
+			a, b := 0, 0
+			if idleHost == "node-a" {
+				a = idleCount
+			} else {
+				b = idleCount
 			}
-			return kubeResponse(200, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			rows := append(gpuSamples(at, "cluster-1", "node-a", "uid-a", a), gpuSamples(at, "cluster-1", "node-b", "uid-b", b)...)
+			data, err := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": rows}})
+			if err != nil {
+				return nil, err
+			}
+			return kubeResponse(200, string(data))
 		})},
 	})
 	if err != nil {

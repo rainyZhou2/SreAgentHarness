@@ -30,6 +30,22 @@ import (
 
 var gpuUUIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{3,79}$`)
 
+func gpuHost(labels map[string]string) (string, error) {
+	var host string
+	for _, key := range []string{"Hostname", "node", "kubernetes_node"} {
+		if v := strings.ToLower(strings.TrimSpace(labels[key])); v != "" {
+			if host != "" && host != v {
+				return "", capability.NotApplied("conflicting GPU host labels")
+			}
+			host = v
+		}
+	}
+	if host == "" {
+		return "", capability.NotApplied("GPU host label unavailable")
+	}
+	return host, nil
+}
+
 // canonicalGPU returns the UUID-based ref of a row ("" without a usable
 // UUID: the slot then stays its own, weaker identity).
 func canonicalGPU(r *gpuRow) string {
@@ -77,8 +93,8 @@ func (g *gpuCap) identity(o *capability.Observation, r *gpuRow, slot, node, heal
 		world.Fact{SubjectRef: canon, Predicate: "slot", Value: r.Index, TrustTier: t2},
 		world.Fact{SubjectRef: canon, Predicate: "health", Value: health, TrustTier: world.TrustTelemetry})
 	o.Relations = append(o.Relations, world.Relation{FromRef: node, Type: "has_gpu", ToRef: canon})
-	if r.Pod != "" && dns1123.MatchString(r.Namespace) && dns1123.MatchString(r.Pod) {
-		o.Relations = append(o.Relations, world.Relation{FromRef: "pod://" + r.Namespace + "/" + r.Pod, Type: "uses_gpu", ToRef: canon})
+	for _, pod := range r.Pods {
+		o.Relations = append(o.Relations, world.Relation{FromRef: "pod://" + pod, Type: "uses_gpu", ToRef: canon})
 	}
 	layout := migLayout(r.MIG)
 	if layout != "" {

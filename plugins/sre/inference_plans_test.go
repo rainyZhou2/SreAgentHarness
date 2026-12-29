@@ -2,11 +2,9 @@ package sre
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"go-sre-harness/internal/capability"
 	"go-sre-harness/internal/mitigation"
@@ -27,8 +25,9 @@ func TestInferencePlansUseTelemetry(t *testing.T) {
 				q := r.URL.Query().Get("query")
 				value := "1"
 				switch {
-				case strings.HasPrefix(q, "min(timestamp(DCGM"):
-					value = fmt.Sprint(time.Now().Unix() - 5)
+				case strings.HasPrefix(q, "timestamp(DCGM"):
+					writeJSON(w, gpuTestResponse(r, 8))
+					return
 				case strings.HasPrefix(q, "count(DCGM"):
 					value = "8"
 				case strings.HasPrefix(q, "DCGM"):

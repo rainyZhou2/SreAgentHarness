@@ -118,3 +118,40 @@ func TestGPUIdentityFollowsUUIDAndMIG(t *testing.T) {
 		t.Fatal("a topology change raised a fault event")
 	}
 }
+
+func TestGPUMultipleBindingsAndIdentityConflict(t *testing.T) {
+	var mu sync.Mutex
+	secondUUID := "GPU-12345"
+	srv := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		var rows []map[string]any
+		if r.URL.Query().Get("query") == "DCGM_FI_DEV_GPU_UTIL" {
+			for _, binding := range []struct{ pod, gi, id string }{{"first", "1", "GPU-12345"}, {"second", "2", secondUUID}} {
+				rows = append(rows, vec("12", map[string]string{"Hostname": "node", "gpu": "0", "UUID": binding.id, "GPU_I_ID": binding.gi, "GPU_I_PROFILE": "1g.10gb", "namespace": "prod", "pod": binding.pod}))
+			}
+		}
+		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": rows}})
+	})
+	set, err := Build(Config{Tenant: "acme", AIInfra: &AIInfraConfig{Prometheus: capability.HTTPConfig{URL: srv.URL}, GPU: &GPUConfig{}}}, capability.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recorder{}
+	if err := set.CollectOnce(t.Context(), rec.env(), "gpu", "dcgm"); err != nil {
+		t.Fatal(err)
+	}
+	for _, pod := range []string{"first", "second"} {
+		for _, ref := range []string{"gpu://node/0", "gpu://node/gpu-12345"} {
+			if !rec.hasRelation("pod://prod/"+pod, "uses_gpu", ref) {
+				t.Errorf("missing binding %s to %s", pod, ref)
+			}
+		}
+	}
+	mu.Lock()
+	secondUUID = "GPU-56789"
+	mu.Unlock()
+	if err := set.CollectOnce(t.Context(), rec.env(), "gpu", "dcgm"); err == nil {
+		t.Error("conflicting physical GPU identities merged")
+	}
+}

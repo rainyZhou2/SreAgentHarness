@@ -310,6 +310,13 @@ func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, s
 	}
 }
 
+func (s InferenceService) poolQueueLimit(p *ServingPool) float64 {
+	if p != nil && p.QueueLimit > 0 {
+		return p.QueueLimit
+	}
+	return s.QueueLimit
+}
+
 // diagnosePD tells where a prefill/decode-separated service is short
 // (design §14.4): TTFT is governed by the prefill path, TPOT by decode.
 //   - decode_backpressure: a confirmed decode backlog. TPOT alone can
@@ -321,12 +328,7 @@ func (i *inference) snapshotDiagnosis(ctx context.Context, s InferenceService, s
 // the single-pool classification.
 func diagnosePD(s InferenceService, snap snapshot) (Diagnosis, bool) {
 	var d Diagnosis
-	limit := func(p *ServingPool) float64 {
-		if p != nil && p.QueueLimit > 0 {
-			return p.QueueLimit
-		}
-		return s.QueueLimit
-	}
+	limit := s.poolQueueLimit
 	tpotBreach := s.TPOTSLO > 0 && snap.TPOTp95 != nil && *snap.TPOTp95 > s.TPOTSLO
 	decodeBacked := snap.DecodeQueue != nil && *snap.DecodeQueue >= limit(s.Decode)
 	prefillBacked := snap.PrefillQueue != nil && *snap.PrefillQueue >= limit(s.Prefill)

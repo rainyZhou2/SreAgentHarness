@@ -58,14 +58,19 @@ func TestEvaluateReplicaRolloutTracksFiveTimestampsAndFailureClasses(t *testing.
 		v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.NewTime(t0.Add(40 * time.Second))},
 	)
 
+	lateLoad := t0.Add(190 * time.Second)
+	through := t0.Add(4 * time.Minute)
 	obs := map[string]ReplicaPodObservation{
+		"pool-rs-3": {ModelLoadedAt: &lateLoad},
 		"pool-rs-1": {
+			ModelLoadedAt: &p1Ready, ModelProbedAt: &p1Ready, TrafficFrom: &p1Sched, TrafficThrough: &through, RoutedRequests: 420,
 			GPUUUIDs:        []string{"GPU-1111aaaa"},
 			FirstResponseAt: &p1First,
 			StableAt:        &p1Stable,
 			ServedRequests:  420,
 		},
 		"pool-rs-4": {
+			ModelLoadedAt: &p1Ready, ModelProbedAt: &p1Ready, TrafficFrom: &p1Sched, TrafficThrough: &through,
 			GPUUUIDs:       []string{"GPU-4444dddd"},
 			ServedRequests: 0,
 		},
@@ -96,6 +101,7 @@ func TestEvaluateReplicaRolloutTracksFiveTimestampsAndFailureClasses(t *testing.
 
 	// Verify request_timeout classification when routed requests time out on new replica.
 	obs["pool-rs-4"] = ReplicaPodObservation{
+		ModelLoadedAt: &p1Ready, ModelProbedAt: &p1Ready,
 		GPUUUIDs:        []string{"GPU-4444dddd"},
 		FirstResponseAt: &p1First,
 		TimedOut:        true,
@@ -104,4 +110,28 @@ func TestEvaluateReplicaRolloutTracksFiveTimestampsAndFailureClasses(t *testing.
 	if repTimeout.FailureCounts[ReplicaRequestTimeout] != 1 {
 		t.Fatalf("expected request_timeout classification, got %+v", repTimeout)
 	}
+}
+
+func TestEvaluateReplicaRolloutMissingEvidence(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	start := now.Add(-4 * time.Minute)
+	r := scaleReceipt{IssuedAt: start.Unix(), Before: 1, After: 2}
+	pod := v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pool-rep", UID: "u", CreationTimestamp: metav1.NewTime(start.Add(time.Second))}}
+	check := func(pods []v1.Pod, obs ReplicaPodObservation) {
+		t.Helper()
+		report := EvaluateReplicaRollout(pods, "pool", r, map[string]ReplicaPodObservation{"pool-rep": obs}, now, 0)
+		if report.FailureCounts["insufficient_evidence"] != 1 {
+			t.Errorf("unexpected classification %+v", report)
+		}
+	}
+	check(nil, ReplicaPodObservation{})
+	pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodScheduled, Status: v1.ConditionFalse, Message: "Insufficient memory"}}
+	check([]v1.Pod{pod}, ReplicaPodObservation{})
+	pod.Spec.NodeName = "node"
+	pod.Status.Conditions = []v1.PodCondition{
+		{Type: v1.PodScheduled, Status: v1.ConditionTrue, LastTransitionTime: metav1.NewTime(start.Add(2 * time.Second))},
+		{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.NewTime(start.Add(5 * time.Second))},
+	}
+	check([]v1.Pod{pod}, ReplicaPodObservation{})
+	check([]v1.Pod{pod}, ReplicaPodObservation{ServedRequests: 5})
 }

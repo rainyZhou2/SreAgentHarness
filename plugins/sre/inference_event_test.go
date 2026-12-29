@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,7 +46,7 @@ func TestIncidentSignedGatewayAndReadback(t *testing.T) {
 }
 
 func TestIncidentSignedDriftAfterApproval(t *testing.T) {
-	for _, change := range []string{"generation", "controller", "gateway", "storage"} {
+	for _, change := range []string{"generation", "controller", "gateway", "storage", "missing-queue", "recovered", "device-replaced"} {
 		t.Run(change, func(t *testing.T) { runInferenceBreach(t, change) })
 	}
 }
@@ -98,8 +97,26 @@ func runInferenceBreach(t *testing.T, scenario string) {
 				v = "1.2"
 			}
 		}
-		if r.URL.Query().Get("query") == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))" {
-			v = strconv.FormatInt(time.Now().Unix(), 10)
+		if strings.Contains(r.URL.Query().Get("query"), "num_requests_waiting") {
+			v = "16"
+			if unavailable.Load() {
+				switch scenario {
+				case "missing-queue":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				case "recovered":
+					v = "0"
+				}
+			}
+		}
+		if strings.HasPrefix(r.URL.Query().Get("query"), "timestamp(DCGM") {
+			resp := gpuTestResponse(r, 6)
+			if scenario == "device-replaced" && unavailable.Load() {
+				rows := resp["data"].(map[string]any)["result"].([]map[string]any)
+				rows[0]["metric"].(map[string]string)["UUID"] = "GPU-replacement"
+			}
+			writeJSON(w, resp)
+			return
 		}
 		sample := vec(v, map[string]string{})
 		if at := r.URL.Query().Get("time"); at != "" {
@@ -244,7 +261,7 @@ func runInferenceBreach(t *testing.T, scenario string) {
 		fk.mu.Lock()
 		fk.gen++
 		fk.mu.Unlock()
-	case "gateway", "storage":
+	case "gateway", "storage", "missing-queue", "recovered", "device-replaced":
 		unavailable.Store(true)
 	}
 	if err := s.WakeWork(ctx, "acme", w.ID, "approval", "user", "approver", nil); err != nil {

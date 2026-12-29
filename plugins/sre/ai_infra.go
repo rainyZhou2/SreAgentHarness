@@ -28,6 +28,7 @@ import (
 // read from the Kubernetes API (Kubeflow training operator), which needs
 // the kubernetes section.
 type AIInfraConfig struct {
+	Inventory  *InventoryConfig      `json:"inventory,omitempty"`
 	Prometheus capability.HTTPConfig `json:"prometheus"`
 	GPU        *GPUConfig            `json:"gpu,omitempty"`
 	Inference  []InferenceService    `json:"inference,omitempty"`
@@ -358,8 +359,9 @@ func (g *gpuCap) RegisterEvents(r capability.EventRegistry) error {
 }
 
 type gpuRow struct {
-	Host, Index, UUID, Model, Namespace, Pod string
-	Util, MemUsed, MemFree, Temp, XID        float64
+	Host, Index, UUID, Model          string
+	Pods                              []string
+	Util, MemUsed, MemFree, Temp, XID float64
 	// ECC double-bit errors, NVLink CRC/replay errors and PCIe replays
 	// since the driver loaded (monotonic counters).
 	ECCDBE, NVLinkErr, PCIeReplay float64
@@ -369,14 +371,14 @@ type gpuRow struct {
 	has map[string]bool
 }
 
-func gpuKey(l map[string]string) string { return l["Hostname"] + "/" + l["gpu"] }
-
 func (g *gpuCap) rows(ctx context.Context, filter string) ([]*gpuRow, error) {
 	return g.rowsAt(ctx, filter, time.Time{})
 }
 
 func (g *gpuCap) rowsAt(ctx context.Context, filter string, at time.Time) ([]*gpuRow, error) {
 	byKey := map[string]*gpuRow{}
+	locations := map[string]string{}
+	bindings := map[string]map[string]bool{}
 	var keys []string
 	for _, m := range []struct{ name, metric string }{{"util", "DCGM_FI_DEV_GPU_UTIL"}, {"mem", "DCGM_FI_DEV_FB_USED"},
 		{"free", "DCGM_FI_DEV_FB_FREE"}, {"temp", "DCGM_FI_DEV_GPU_TEMP"}, {"xid", "DCGM_FI_DEV_XID_ERRORS"},
@@ -397,25 +399,47 @@ func (g *gpuCap) rowsAt(ctx context.Context, filter string, at time.Time) ([]*gp
 			if s.Labels["Hostname"] == "" || s.Labels["gpu"] == "" {
 				continue
 			}
-			k := gpuKey(s.Labels)
+			host, err := gpuHost(s.Labels)
+			if err != nil {
+				return nil, err
+			}
+			k := host + "/" + s.Labels["gpu"]
+			uuid := strings.ToLower(s.Labels["UUID"])
+			if previous, seen := locations[uuid]; seen && previous != k {
+				return nil, fmt.Errorf("gpu: conflicting slots for a physical UUID")
+			}
+			if uuid != "" {
+				locations[uuid] = k
+			}
 			r := byKey[k]
 			if r == nil {
 				if len(byKey) >= g.cfg.MaxGPUs {
 					return nil, fmt.Errorf("gpu: more than max_gpus=%d GPUs", g.cfg.MaxGPUs)
 				}
-				r = &gpuRow{Host: s.Labels["Hostname"], Index: s.Labels["gpu"], UUID: s.Labels["UUID"],
+				r = &gpuRow{Host: host, Index: s.Labels["gpu"], UUID: s.Labels["UUID"],
 					Model: s.Labels["modelName"], has: map[string]bool{}}
+				bindings[k] = map[string]bool{}
 				byKey[k] = r
 				keys = append(keys, k)
 			}
-			if r.Pod == "" && s.Labels["pod"] != "" {
-				r.Namespace, r.Pod = s.Labels["namespace"], s.Labels["pod"]
+			if r.UUID == "" {
+				r.UUID = s.Labels["UUID"]
+			} else if uuid != "" && !strings.EqualFold(r.UUID, uuid) {
+				return nil, fmt.Errorf("gpu: conflicting physical UUIDs for a slot")
+			}
+			ns, pod := s.Labels["namespace"], s.Labels["pod"]
+			if dns1123.MatchString(ns) && dns1123.MatchString(pod) {
+				bindings[k][ns+"/"+pod] = true
 			}
 			if gi := s.Labels["GPU_I_ID"]; gi != "" {
 				if r.MIG == nil {
 					r.MIG = map[string]string{}
 				}
-				r.MIG[gi] = s.Labels["GPU_I_PROFILE"]
+				profile := s.Labels["GPU_I_PROFILE"]
+				if old, seen := r.MIG[gi]; seen && old != profile {
+					return nil, fmt.Errorf("gpu: conflicting MIG profiles for an instance")
+				}
+				r.MIG[gi] = profile
 			}
 			r.has[m.name] = true
 			switch m.name {
@@ -441,7 +465,12 @@ func (g *gpuCap) rowsAt(ctx context.Context, filter string, at time.Time) ([]*gp
 	sort.Strings(keys)
 	out := make([]*gpuRow, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, byKey[k])
+		row := byKey[k]
+		for pod := range bindings[k] {
+			row.Pods = append(row.Pods, pod)
+		}
+		sort.Strings(row.Pods)
+		out = append(out, row)
 	}
 	return out, nil
 }
@@ -506,8 +535,8 @@ func (g *gpuCap) collect(ctx context.Context, now time.Time) (capability.Observa
 		f("health", health)
 		g.identity(&o, r, ref, node, health, now)
 		o.Relations = append(o.Relations, world.Relation{FromRef: node, Type: "has_gpu", ToRef: ref})
-		if r.Pod != "" && dns1123.MatchString(r.Namespace) && dns1123.MatchString(r.Pod) {
-			o.Relations = append(o.Relations, world.Relation{FromRef: "pod://" + r.Namespace + "/" + r.Pod, Type: "uses_gpu", ToRef: ref})
+		for _, pod := range r.Pods {
+			o.Relations = append(o.Relations, world.Relation{FromRef: "pod://" + pod, Type: "uses_gpu", ToRef: ref})
 		}
 		// Events are deduplicated per GPU per hour: a persisting fault
 		// stays one incident; the hourly key lets a recurrence reopen.
@@ -553,16 +582,17 @@ func (g *gpuCap) toolStatus(ctx context.Context, _ string, args json.RawMessage)
 		return nil, err
 	}
 	type gpu struct {
-		Node       string  `json:"node"`
-		GPU        string  `json:"gpu"`
-		Model      string  `json:"model,omitempty"`
-		UtilPct    float64 `json:"util_pct"`
-		MemUsedMiB float64 `json:"mem_used_mib"`
-		MemFreeMiB float64 `json:"mem_free_mib"`
-		TempC      float64 `json:"temp_c"`
-		XID        int     `json:"xid_last,omitempty"`
-		Critical   bool    `json:"xid_critical,omitempty"`
-		Pod        string  `json:"pod,omitempty"`
+		Node       string   `json:"node"`
+		GPU        string   `json:"gpu"`
+		Model      string   `json:"model,omitempty"`
+		UtilPct    float64  `json:"util_pct"`
+		MemUsedMiB float64  `json:"mem_used_mib"`
+		MemFreeMiB float64  `json:"mem_free_mib"`
+		TempC      float64  `json:"temp_c"`
+		XID        int      `json:"xid_last,omitempty"`
+		Critical   bool     `json:"xid_critical,omitempty"`
+		Pod        string   `json:"pod,omitempty"`
+		Pods       []string `json:"pods,omitempty"`
 	}
 	out := []gpu{}
 	for i, r := range rows {
@@ -570,10 +600,10 @@ func (g *gpuCap) toolStatus(ctx context.Context, _ string, args json.RawMessage)
 			break
 		}
 		pod := ""
-		if r.Pod != "" {
-			pod = r.Namespace + "/" + r.Pod
+		if len(r.Pods) == 1 {
+			pod = r.Pods[0]
 		}
-		out = append(out, gpu{r.Host, r.Index, r.Model, r.Util, r.MemUsed, r.MemFree, r.Temp, int(r.XID), criticalXID[int(r.XID)], pod})
+		out = append(out, gpu{r.Host, r.Index, r.Model, r.Util, r.MemUsed, r.MemFree, r.Temp, int(r.XID), criticalXID[int(r.XID)], pod, r.Pods})
 	}
 	return json.Marshal(map[string]any{"gpus": out, "total": len(rows)})
 }
@@ -581,8 +611,9 @@ func (g *gpuCap) toolStatus(ctx context.Context, _ string, args json.RawMessage)
 // ================= Inference (vLLM / SGLang) =================
 
 type inference struct {
-	trace  *traceSource
-	routes *traffic
+	inventory *inventoryAccess
+	trace     *traceSource
+	routes    *traffic
 	capability.Base
 	p        promAPI
 	every    time.Duration

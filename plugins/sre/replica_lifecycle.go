@@ -1,34 +1,38 @@
 package sre
 
 import (
-	"context"
 	"sort"
 	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+
+	"go-sre-harness/internal/quota"
 )
 
 // Replica readiness failure classifications after preflight passed (§6.3).
 const (
 	ReplicaHealthy        = "healthy"
+	ReplicaUnknown        = "insufficient_evidence"
+	ReplicaLateTraffic    = "late_first_traffic"
 	ReplicaNoGPU          = "no_gpu_pending"
 	ReplicaSlowModelLoad  = "slow_model_load"
 	ReplicaNoTraffic      = "no_traffic_routed"
 	ReplicaRequestTimeout = "request_timeout"
 )
 
-// ReplicaLifecycle tracks the five independent timestamps of one newly added
-// serving replica bound to its Pod UID and physical GPU device UUIDs (§6.3):
-//
-//  1. PreflightAt       — preflight/dispatch timestamp
-//  2. ScheduledAt       — Kubernetes PodScheduled condition timestamp
-//  3. ModelLoadedAt     — Container Ready / model weights loaded timestamp
-//  4. FirstResponseAt   — first successful request served by this Pod
-//  5. StableSatisfiedAt — service/replica sustained within SLO
 type ReplicaLifecycle struct {
 	PodName           string     `json:"pod_name"`
 	PodUID            string     `json:"pod_uid"`
+	ContainerID       string     `json:"container_id,omitempty"`
+	ContainerReadyAt  *time.Time `json:"container_ready_at,omitempty"`
+	ModelProbedAt     *time.Time `json:"model_probed_at,omitempty"`
+	FirstKVHandoffAt  *time.Time `json:"first_kv_handoff_at,omitempty"`
+	TrafficFrom       *time.Time `json:"traffic_from,omitempty"`
+	TrafficThrough    *time.Time `json:"traffic_through,omitempty"`
+	RoutedRequests    *float64   `json:"routed_requests,omitempty"`
+	ServedRequests    *float64   `json:"served_requests,omitempty"`
+	TimedOut          *bool      `json:"timed_out,omitempty"`
 	NodeName          string     `json:"node_name,omitempty"`
 	GPUUUIDs          []string   `json:"gpu_uuids,omitempty"`
 	PreflightAt       time.Time  `json:"preflight_at"`
@@ -44,6 +48,9 @@ type ReplicaLifecycle struct {
 // ReplicaRolloutReport summarizes all newly added replicas of one scale-out
 // action and reports the share that failed to become serviceable on time (§6.3).
 type ReplicaRolloutReport struct {
+	bindings         []quota.Binding
+	ObservedAt       time.Time          `json:"observed_at"`
+	Unknown          int                `json:"unknown,omitempty"`
 	AddedExpected    int                `json:"added_expected"`
 	AddedObserved    int                `json:"added_observed"`
 	LateOrFailedRate float64            `json:"late_or_failed_rate"`
@@ -54,11 +61,19 @@ type ReplicaRolloutReport struct {
 // ReplicaPodObservation supplies per-Pod telemetry observed from DCGM and
 // serving/ingress metrics when classifying newly added replicas.
 type ReplicaPodObservation struct {
-	GPUUUIDs        []string
-	FirstResponseAt *time.Time
-	StableAt        *time.Time
-	ServedRequests  float64
-	TimedOut        bool
+	GPUUUIDs         []string
+	ContainerID      string
+	Prefill          bool
+	ModelLoadedAt    *time.Time
+	ModelProbedAt    *time.Time
+	FirstKVHandoffAt *time.Time
+	TrafficFrom      *time.Time
+	TrafficThrough   *time.Time
+	RoutedRequests   float64
+	FirstResponseAt  *time.Time
+	StableAt         *time.Time
+	ServedRequests   float64
+	TimedOut         bool
 }
 
 // EvaluateReplicaRollout correlates Kubernetes Pod conditions with GPU device
@@ -77,6 +92,7 @@ func EvaluateReplicaRollout(
 	expected := max(0, receipt.After-receipt.Before)
 	rep := ReplicaRolloutReport{
 		AddedExpected: expected,
+		ObservedAt:    now.UTC(),
 		FailureCounts: map[string]int{},
 	}
 	if expected == 0 {
@@ -90,7 +106,6 @@ func EvaluateReplicaRollout(
 		preflightAt = now.UTC()
 	}
 
-	// Select pods created at or after scale-out (or newest pods belonging to deploymentPrefix).
 	var candidates []v1.Pod
 	for _, p := range pods {
 		if p.DeletionTimestamp != nil || p.UID == "" {
@@ -99,7 +114,7 @@ func EvaluateReplicaRollout(
 		if deploymentPrefix != "" && !strings.HasPrefix(p.Name, deploymentPrefix+"-") {
 			continue
 		}
-		if !p.CreationTimestamp.Time.IsZero() && p.CreationTimestamp.Time.Before(preflightAt.Add(-5*time.Second)) {
+		if p.CreationTimestamp.Time.Before(preflightAt) || p.CreationTimestamp.Time.After(now) {
 			continue
 		}
 		candidates = append(candidates, p)
@@ -111,7 +126,7 @@ func EvaluateReplicaRollout(
 		return candidates[i].Name < candidates[j].Name
 	})
 	if len(candidates) > expected {
-		candidates = candidates[:expected]
+		candidates = nil
 	}
 
 	lateOrFailed := 0
@@ -124,11 +139,11 @@ func EvaluateReplicaRollout(
 		}
 	}
 	rep.AddedObserved = len(rep.Replicas)
-	// Any missing expected replica counts as unscheduled / no_gpu_pending.
 	if missing := expected - rep.AddedObserved; missing > 0 {
 		lateOrFailed += missing
-		rep.FailureCounts[ReplicaNoGPU] += missing
+		rep.FailureCounts[ReplicaUnknown] += missing
 	}
+	rep.Unknown = rep.FailureCounts[ReplicaUnknown]
 	rep.LateOrFailedRate = float64(lateOrFailed) / float64(expected)
 	if len(rep.FailureCounts) == 0 {
 		rep.FailureCounts = nil
@@ -144,11 +159,23 @@ func classifyPodLifecycle(
 	readyBudget time.Duration,
 ) ReplicaLifecycle {
 	rl := ReplicaLifecycle{
-		PodName:     pod.Name,
-		PodUID:      string(pod.UID),
-		NodeName:    pod.Spec.NodeName,
-		GPUUUIDs:    append([]string(nil), obs.GPUUUIDs...),
-		PreflightAt: preflightAt,
+		PodName:           pod.Name,
+		PodUID:            string(pod.UID),
+		NodeName:          pod.Spec.NodeName,
+		GPUUUIDs:          append([]string(nil), obs.GPUUUIDs...),
+		PreflightAt:       preflightAt,
+		ContainerID:       obs.ContainerID,
+		ModelLoadedAt:     obs.ModelLoadedAt,
+		ModelProbedAt:     obs.ModelProbedAt,
+		FirstResponseAt:   obs.FirstResponseAt,
+		FirstKVHandoffAt:  obs.FirstKVHandoffAt,
+		StableSatisfiedAt: obs.StableAt,
+		TrafficFrom:       obs.TrafficFrom,
+		TrafficThrough:    obs.TrafficThrough,
+		FailureClass:      ReplicaUnknown,
+	}
+	if obs.TrafficFrom != nil && obs.TrafficThrough != nil && validSampleCount(obs.RoutedRequests) && validSampleCount(obs.ServedRequests) && obs.ServedRequests <= obs.RoutedRequests {
+		rl.RoutedRequests, rl.ServedRequests, rl.TimedOut = &obs.RoutedRequests, &obs.ServedRequests, &obs.TimedOut
 	}
 	var schedMsg string
 	for _, cond := range pod.Status.Conditions {
@@ -163,103 +190,42 @@ func classifyPodLifecycle(
 		case v1.ContainersReady, v1.PodReady:
 			if cond.Status == v1.ConditionTrue && !cond.LastTransitionTime.Time.IsZero() {
 				t := cond.LastTransitionTime.Time.UTC()
-				if rl.ModelLoadedAt == nil || t.After(*rl.ModelLoadedAt) {
-					rl.ModelLoadedAt = &t
+				if rl.ContainerReadyAt == nil || t.After(*rl.ContainerReadyAt) {
+					rl.ContainerReadyAt = &t
 				}
 			}
 		}
 	}
-	if obs.FirstResponseAt != nil {
-		t := obs.FirstResponseAt.UTC()
-		rl.FirstResponseAt = &t
+	first := rl.FirstResponseAt
+	if obs.Prefill {
+		first = rl.FirstKVHandoffAt
 	}
-	if obs.StableAt != nil {
-		t := obs.StableAt.UTC()
-		rl.StableSatisfiedAt = &t
-	}
-
 	deadline := preflightAt.Add(readyBudget)
 	switch {
-	case rl.ScheduledAt == nil && pod.Spec.NodeName == "":
-		rl.FailureClass = ReplicaNoGPU
-		rl.Reason = firstString(schedMsg, "pod pending scheduler GPU binding")
-	case rl.ModelLoadedAt == nil:
-		rl.FailureClass = ReplicaSlowModelLoad
-		rl.Reason = "container not ready / model weights still loading"
+	case rl.ScheduledAt == nil && pod.Spec.NodeName == "" && (strings.Contains(schedMsg, "Insufficient nvidia.com/gpu") || strings.Contains(schedMsg, "Insufficient nvidia.com/mig-")):
+		rl.FailureClass, rl.Reason = ReplicaNoGPU, "scheduler reported insufficient GPU resources"
+	case rl.ScheduledAt == nil || pod.Spec.NodeName == "" || rl.ScheduledAt.Before(preflightAt) || rl.ScheduledAt.After(now):
+		rl.Reason = "missing or inconsistent scheduling evidence"
+	case rl.ModelLoadedAt == nil || rl.ModelLoadedAt.Before(*rl.ScheduledAt) || rl.ModelLoadedAt.After(now):
+		rl.Reason = "model load evidence unavailable"
+	case rl.ModelLoadedAt.After(deadline):
+		rl.FailureClass, rl.Reason = ReplicaSlowModelLoad, "model load exceeded readiness budget"
+	case rl.ContainerReadyAt == nil || rl.ContainerReadyAt.After(now) || rl.ModelProbedAt == nil || rl.ModelProbedAt.Before(*rl.ModelLoadedAt) || rl.ModelProbedAt.After(now) || len(rl.GPUUUIDs) == 0:
+		rl.Reason = "missing readiness, model probe or device binding"
 	case obs.TimedOut:
-		rl.FailureClass = ReplicaRequestTimeout
-		rl.Reason = "routed requests timed out on new replica"
-	case rl.FirstResponseAt == nil && obs.ServedRequests <= 0:
-		if rl.ModelLoadedAt.After(deadline) {
-			rl.FailureClass = ReplicaSlowModelLoad
-			rl.Reason = "model load exceeded readiness budget"
-		} else {
-			rl.FailureClass = ReplicaNoTraffic
-			rl.Reason = "pod ready with bound GPU, but zero traffic routed"
-		}
-	case rl.FirstResponseAt != nil && rl.FirstResponseAt.After(deadline):
-		if rl.ModelLoadedAt.After(deadline) {
-			rl.FailureClass = ReplicaSlowModelLoad
-			rl.Reason = "model load exceeded readiness budget before first response"
-		} else {
-			rl.FailureClass = ReplicaNoTraffic
-			rl.Reason = "first response arrived after readiness budget"
-		}
+		rl.FailureClass, rl.Reason = ReplicaRequestTimeout, "routed requests timed out on new replica"
+	case rl.RoutedRequests == nil || obs.TrafficFrom.After(*rl.ModelLoadedAt) || obs.TrafficThrough.Before(*rl.ModelProbedAt) || obs.TrafficThrough.After(now):
+		rl.Reason = "traffic coverage missing or inconsistent"
+	case first == nil && obs.RoutedRequests == 0 && !obs.TrafficThrough.Before(deadline) && !rl.ModelProbedAt.After(deadline) && !rl.ContainerReadyAt.After(deadline):
+		rl.FailureClass, rl.Reason = ReplicaNoTraffic, "no requests routed during the readiness window"
+	case first == nil || first.Before(*rl.ModelProbedAt) || first.Before(*rl.ContainerReadyAt) || first.After(*obs.TrafficThrough) || obs.ServedRequests == 0:
+		rl.Reason = "first successful traffic not verified"
+	case first.After(deadline):
+		rl.FailureClass, rl.Reason = ReplicaLateTraffic, "first successful traffic after readiness budget"
+	case obs.StableAt == nil || obs.StableAt.Before(*first) || obs.StableAt.After(*obs.TrafficThrough):
+		rl.Reason = "sustained service not verified"
 	default:
-		if now.After(deadline) && rl.FirstResponseAt == nil && obs.ServedRequests > 0 {
-			// Traffic counter moved without explicit FirstResponseAt timestamp:
-			// use ModelLoadedAt when within deadline.
-			if rl.ModelLoadedAt.After(deadline) {
-				rl.FailureClass = ReplicaSlowModelLoad
-				rl.Reason = "model load exceeded readiness budget"
-				return rl
-			}
-		}
-		rl.OnTime = true
-		rl.FailureClass = ReplicaHealthy
+		rl.OnTime, rl.FailureClass = true, ReplicaHealthy
 	}
 	return rl
-}
-
-func firstString(xs ...string) string {
-	for _, x := range xs {
-		if strings.TrimSpace(x) != "" {
-			return x
-		}
-	}
-	return ""
-}
-
-// collectReplicaRollout queries live namespace Pods and DCGM pod->UUID bindings
-// on best-effort read-only basis during servingScale.Inspect.
-func (a *servingScale) collectReplicaRollout(ctx context.Context, ns, depName string, receipt scaleReceipt) *ReplicaRolloutReport {
-	if receipt.After <= receipt.Before || a.i == nil || a.i.k == nil {
-		return nil
-	}
-	pods, err := inventory[v1.Pod](ctx, a.i.k, "/api/v1/namespaces/"+ns+"/pods", 2000)
-	if err != nil {
-		return nil
-	}
-	obs := map[string]ReplicaPodObservation{}
-	if a.i.p.c != nil {
-		if ss, err := a.i.p.instant(ctx, `DCGM_FI_DEV_GPU_UTIL{namespace="`+ns+`",pod=~"`+depName+`-.*"}`, time.Time{}); err == nil {
-			byPod := map[string][]string{}
-			for _, s := range ss {
-				pod := s.Labels["pod"]
-				uuid := s.Labels["UUID"]
-				if pod != "" && uuid != "" {
-					byPod[pod] = append(byPod[pod], uuid)
-				}
-			}
-			for pod, uuids := range byPod {
-				sort.Strings(uuids)
-				o := obs[pod]
-				o.GPUUUIDs = uuids
-				obs[pod] = o
-			}
-		}
-	}
-	now := time.Now().UTC()
-	rep := EvaluateReplicaRollout(pods, depName, receipt, obs, now, 3*time.Minute)
-	return &rep
 }

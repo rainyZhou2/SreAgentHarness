@@ -1094,11 +1094,11 @@ func (s *k8sScale) Execute(ctx context.Context, p action.Plan, key string) (json
 	if err != nil {
 		return nil, capability.BeforeWrite(err)
 	}
-	return s.c.k.writeScale(ctx, ns, name, d, n, key, 0, 0)
+	return s.c.k.writeScale(ctx, ns, name, d, n, key, scaleReceipt{})
 }
-func (k *kube) writeScale(ctx context.Context, ns, name string, d k8sDeployment, n int, key string, issued int64, baseline float64) (json.RawMessage, error) {
-	receipt := scaleReceipt{IssuedAt: issued, Baseline: baseline, EffectKey: key, UID: d.Metadata.UID, Generation: d.Metadata.Generation,
-		ResourceVersion: d.Metadata.ResourceVersion, Before: int(d.replicas()), After: n}
+func (k *kube) writeScale(ctx context.Context, ns, name string, d k8sDeployment, n int, key string, receipt scaleReceipt) (json.RawMessage, error) {
+	receipt.EffectKey, receipt.UID, receipt.Generation = key, d.Metadata.UID, d.Metadata.Generation
+	receipt.ResourceVersion, receipt.Before, receipt.After = d.Metadata.ResourceVersion, int(d.replicas()), n
 	stamp, err := json.Marshal(receipt)
 	if err != nil {
 		return nil, capability.BeforeWrite(err)

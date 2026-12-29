@@ -1,13 +1,13 @@
 package sre
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/action/actiontest"
@@ -135,14 +135,10 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		q := r.URL.Query().Get("query")
 		v := -1.0
 		switch {
-		case q == "min(timestamp(DCGM_FI_DEV_GPU_UTIL))":
+		case strings.HasPrefix(q, "timestamp(DCGM_FI_DEV_GPU_UTIL"):
 			evaluationTime = r.URL.Query().Get("time")
-			v = float64(time.Now().Unix())
-		case strings.Contains(q, `pod=""`):
-			if evaluationTime == "" || evaluationTime != r.URL.Query().Get("time") {
-				t.Error("idle GPU and freshness queries have different evaluation times")
-			}
-			v = freeGPUs
+			writeJSON(w, gpuTestResponse(r, int(freeGPUs)))
+			return
 		case strings.HasPrefix(q, "count(DCGM_FI_DEV_GPU_UTIL"):
 			if evaluationTime == "" || evaluationTime != r.URL.Query().Get("time") {
 				t.Error("usage and freshness queries have different evaluation times")
@@ -153,7 +149,11 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		}
 		result := []map[string]any{}
 		if v >= 0 {
-			result = append(result, vec(fmt.Sprint(v), map[string]string{}))
+			sample := vec(fmt.Sprint(v), map[string]string{})
+			if at := r.URL.Query().Get("time"); at != "" {
+				sample["value"] = []any{json.Number(at), fmt.Sprint(v)}
+			}
+			result = append(result, sample)
 		}
 		writeJSON(w, map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": result}})
 	})
@@ -164,7 +164,7 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		fk.replicas = 3
 		fk.mu.Unlock()
 		mu.Lock()
-		freeGPUs, usedGPUs, queue = 8, 6, 0
+		freeGPUs, usedGPUs, queue = 8, 6, 20
 		mu.Unlock()
 	}
 	reset()
@@ -247,17 +247,22 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		t.Fatal("unreserved scale-out accepted")
 	}
 	mu.Lock()
-	freeGPUs = -1
+	freeGPUs = 0
 	mu.Unlock()
 	approved := mk(4, "approved")
-	approved.Resources = needs
+	approved.Resources, approved.ResolvedEffectHash = needs, pf.ResolvedEffectHash
 	if _, err := scale.Preflight(ctx, approved); !errors.Is(err, quota.ErrExhausted) {
-		t.Fatalf("empty idle vector should wait for capacity: %v", err)
+		t.Fatalf("fully allocated devices should wait for capacity: %v", err)
 	}
 	reset()
 	n := 0
 	rep := actiontest.Certify(t, actiontest.Case{Executor: scale, Registry: reg, Inject: fl.inject, Reset: reset,
-		Plan: func() action.Plan { n++; p := mk(4, fmt.Sprintf("scale-%d", n)); p.Resources = needs; return p },
+		Plan: func() action.Plan {
+			n++
+			p := mk(4, fmt.Sprintf("scale-%d", n))
+			p.Resources, p.ResolvedEffectHash = needs, pf.ResolvedEffectHash
+			return p
+		},
 		State: func() string {
 			fk.mu.Lock()
 			defer fk.mu.Unlock()
@@ -274,7 +279,7 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 	}
 	reset()
 	original := mk(4, "restore-origin")
-	original.Resources = needs
+	original.Resources, original.ResolvedEffectHash = needs, pf.ResolvedEffectHash
 	data, err := scale.Execute(ctx, original, original.EffectKey)
 	if err != nil {
 		t.Fatal(err)
@@ -286,6 +291,9 @@ func TestServingScalePoolGuardsAndContract(t *testing.T) {
 		t.Fatalf("restore %+v %v", undo, err)
 	}
 	refused("cooldown", func() action.Plan { p := mk(5, "early"); p.TargetVersion = "8"; return p }(), "cooldown")
+	mu.Lock()
+	queue = 0
+	mu.Unlock()
 	restore := mk(3, "restore-key")
 	restore.TargetVersion, restore.CompensatesID, restore.RestoreEffectKey = undo.TargetVersion, original.ID, original.EffectKey
 	if _, err := scale.Execute(ctx, restore, restore.EffectKey); err != nil {

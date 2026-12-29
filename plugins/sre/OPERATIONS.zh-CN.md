@@ -15,13 +15,38 @@
 ## 启用分池扩容
 
 1. 先停止旧版本的分池和切流派发，核对未结预留，按[团队数据库升级步骤](../../docs/reference.zh-CN.md#postgresql-运行时回滚)校验数据库基线，再统一升级派发实例。多副本需使用同一个 PostgreSQL 控制库。禁止混用旧派发实例。
-2. Kubernetes 只读身份需要 get 指定 Deployment 和 kube-system Namespace，list 全集群 Nodes 和 Pods，以及 list 目标命名空间的 autoscaling/v2 HPA。查询历史版本还需要 list ReplicaSets。切流预检需要 get 对应 VirtualService。仅向执行身份授予受管对象所需的 patch Deployment 或 update VirtualService 权限。
+2. Kubernetes 只读身份需要 get 指定 Deployment 和 kube-system Namespace，list 全集群 Nodes 和 Pods，以及 list 目标命名空间的 autoscaling/v2 HPA。查询历史版本或启用副本生命周期采集时，还需要 list 目标命名空间的 ReplicaSets。切流预检需要 get 对应 VirtualService。仅向执行身份授予受管对象所需的 patch Deployment 或 update VirtualService 权限。
 3. 确认副本控制权已移交，Deployment 注解为 `sre-harness.io/replica-owner=sre-harness`。HPA、外部 scale 管理器、未收敛的发布和不匹配的回执会阻止变更。发生漂移时先核对动作与集群审计，确认当前期望副本及唯一控制者后再由维护人员处理旧回执。
-4. Pod 模板使用 `nvidia.com/gpu` 或具体 `nvidia.com/mig-*` 资源，数量与 `gpus_per_replica` 一致。通过 nodeSelector 的 `sre-harness.io/pool` 和 `nvidia.com/gpu.product` 划分资源池与型号，缺省维度使用通配范围。DCGM 数据源应限定在该 Kubernetes 集群，闲置设备要求 pod 标签为空，MIG 数据需要 GPU_I_PROFILE。预检按节点交集计算 `floor(min(调度余量, 同节点 DCGM 空闲设备量) / 单副本卡数)` 并拒绝跨节点错配、过期或不完整的读数。
+4. Pod 模板使用 `nvidia.com/gpu` 或具体 `nvidia.com/mig-*` 资源，数量与 `gpus_per_replica` 一致。通过 nodeSelector 的 `sre-harness.io/pool` 和 `nvidia.com/gpu.product` 划分资源池与型号，缺省维度使用通配范围。预检按节点计算 `floor(min(调度余量, 已确认健康空闲的同型设备数) / 单副本卡数)`，再汇总完整副本。普通扩容在审批后和派发前均要求目标池队列达到 `queue_limit`，采集缺失或积压已回落时停止派发。恢复原副本数的补偿动作单独审批。
 5. 在 prefill 或 decode 下设置 `max_pending_gpus` 限制租户在该范围内未结的 GPU 数。设置 `cooldown` 控制连续扩缩容间隔，默认 2 分钟。相同范围应使用一致的额度。控制库按节点记录预留，实际绑定由 Kubernetes 决定。其他调度器、调度插件、存储拓扑和外部写入仍可能改变结果。
 6. 如需并行启用止损与只读根因调查，在 `ai_infra` 中设置 `"parallel_incident": true`。配置 `tpot_slo_seconds` 或 `stream_break_slo_ratio`（需同时指定 `metrics.stream_breaks`）后，系统会在首 Token 正常但流式输出劣化或中断时触发独立事故事件并纳入恢复目标。配置 `ingress` 段可启用网关有效请求分母的达标率验收（默认 `"mode": "shadow"` 对照旧判定，`"enforce"` 升为主判定并支持分层 `strata`）。
 7. 可选启用 `kubesentinel` 段将指定 Deployment 的扩容委托给独立的 KubeSentinel Operator（创建带确定性名称、幂等键与请求摘要的 `ActionRequest`，并在 `wait_timeout` 内核验真实写入回执）。如需长期等待外部审批而不占用 Worker，可配置 `durable_approval_timeout`（最长 24 小时）：请求受理后立即释放 Worker，按周期执行只读 `Inspect` 并在进程重启后继续等待，任务取消时通过 `CancelExternal` 撤回未生效请求。已委托目标自动关闭 Harness 直连 `deployment.scale`，超时或断联仅进入 `EFFECT_UNKNOWN` / `MANUAL_RECOVERY` 只读对账或转人工，绝不切换回直写。
-8. 扩容收敛与副本生命周期按 Pod UID 与实际分配的 GPU UUID 逐副本追踪五个里程碑（预检、调度绑定、模型加载、首次响应、稳定达标），区分 `no_gpu_pending`、`slow_model_load`、`no_traffic_routed` 与 `request_timeout` 四类未按时就绪原因。审批卡通过 `GET /api/actions/{id}/approval-card` 展示目标版本、字段级 Diff、数据来源（`server_dry_run` 或 `local_computed`）、预计影响、回退前提与验证窗口。
+8. 分别核对 Deployment 回执、副本接流和服务恢复。审批卡通过 `GET /api/actions/{id}/approval-card` 展示目标版本、字段级 Diff、数据来源（`server_dry_run` 或 `local_computed`）、预计影响、回退前提与验证窗口。
+
+### 直写扩容的设备证据
+
+`serving.scale_prefill` 和 `serving.scale_decode` 从执行器版本 6 起要求逐设备清单。升级前先用只读验收检查标签和权限，升级后重新申请未执行的审批。回退前停写并对账，防止旧实例通过全局空卡数放行。KubeSentinel 委托路径未使用这一检查。
+
+在受信任的采集端将设备插件清单、健康状态、分配记录与 `DCGM_FI_DEV_GPU_UTIL` 对齐。下表为插件读取的附加契约，原生 DCGM 未必提供这些字段。不要以静态标签填充健康或分配状态，也不要用零利用率推断空闲。
+
+| 标签 | 约束 |
+| --- | --- |
+| `cluster_uid`、`node_uid`、`Hostname` | 分别匹配 kube-system Namespace UID、Node UID 和节点名。节点名也可使用 `node` 或 `kubernetes_node`，同时存在的标签须一致 |
+| `gpu`、`UUID` | 节点内十进制槽位和 `GPU-` 开头的物理卡 UUID。相同设备的重复记录只算一次，身份冲突拒绝派发 |
+| `health`、`allocation`、`pod_uid` | 健康取 `healthy` 或 `unhealthy`，分配取 `free` 或 `allocated`。仅健康空闲且没有 Pod 或容器绑定的设备可用。Kubernetes 已请求的设备须逐 Pod UID 核对数量 |
+| MIG 专有字段 | 每个实例提供 `GPU_I_PROFILE`、`GPU_I_ID`、`GPU_CI_ID`、`instance_uuid`（以 `MIG-` 开头）和 `layout_generation`。GI、CI 和布局代次为规范十进制整数。采集端持久化布局代次并在重建时递增。整卡与切片不能共用同一个父卡计量 |
+
+每个候选节点的目标类型设备数须与 Kubernetes allocatable 一致。每条候选样本最多两分钟，Prometheus 部分响应、缺失清单和不一致的绑定会拒绝操作。首先核查设备插件、采集时钟及标签，再重新预检。已证明的容量不足进入额度等待。审批摘要覆盖候选节点、目标设备身份、分配状态及布局，变化后需要重做计划。当前实现使用有界 LIST 和单次 Prometheus 求值，外部调度仍可能在读写间改变绑定。
+
+### 可选副本证据
+
+服务配置 `metrics.replica_lifecycle` 指向由引擎、路由日志和有效输出观测生成的时序指标名。配置后，扩容前通过 ReplicaSet、Deployment 控制者 UID 固定原 Pod UID 集合摘要。回执核对时要求原集合仍在，新增 Pod 由相同 Deployment 控制，DCGM 分配记录带有 `namespace`、`pod`、`pod_uid` 和与 Kubernetes 完全一致的 `container_id`。同名 Pod 或重启前容器的数据不能沿用。
+
+该指标每个字段返回一条序列，标签为 `cluster_uid`、`namespace`、`deployment_uid`、`pool`（prefill 或 decode）、`pod_uid`、`container_id` 和 `field`。采样最多一分钟。不要将请求 ID 写入标签。
+
+- 时间字段使用 Unix 秒。`model_loaded_at` 为引擎加载完成，`model_probed_at` 为指定模型版本最小探针成功，探针流量必须剔除。Prefill 提供 `first_kv_handoff_at`，Decode 提供 `first_response_at`，均要求路由与实际处理成功，`stable_at` 表示副本持续达标。
+- `traffic_from`、`traffic_through` 界定连续完整的路由覆盖区间。对应该区间的 `routed_requests`、`served_requests`、`timed_out_requests` 为非负整数，零值也须显式上报。只有覆盖模型加载至三分钟就绪期限且路由计数为零，才判为 `no_traffic_routed`。
+- 检查时无法证明的副本标为 `insufficient_evidence`，计入 `unknown` 和保守的 `late_or_failed_rate`。缺配置时也保留未知。报告反映 Inspect 当次快照，独立客户端的分层业务验收、真实硬件绑定及长期恢复还需另行核实。
 
 ## 诊断与恢复
 
@@ -203,3 +228,15 @@ harness work-bench report bench/cases -recovery-budget 30m -out report.json
 `sre` 配置新增只读 `config_center`（支持外部配置发布 HTTP 接口 / Webhook 与 Kubernetes `ConfigMap` 键值哈希摘要采集，不落盘原始敏感配置值，提供只读工具 `sre.config_revisions`），并在 `sre.change_correlation` 中支持基于 `peer_subjects` 与历史截断时刻 `as_of` 自动构建未变更对照组（反例对照）。
 
 分布式训练任务可在 `ai_infra.training.jobs` 中配置 `training-recovery` 机器验证目标，强制同时满足 `checkpoint_consistent`（各 rank Checkpoint 一致）与 `step_progression_rate`（Step 推进吞吐恢复），并在模板层拒绝将 `ttft`、`tpot`、`stream_break` 等在线推理延迟指标作为训练恢复判据。
+
+## 增量库存与容量预留
+
+先部署 `0057_inventory` 和认识该版本的控制面及所有 Worker。新增表保存采集者租约、每集群一份当前投影和已反映的容量绑定。快照包含平台级节点投影与 Pod UID 占用，按平台内部数据授权，限制数据库读取与备份权限。无历史回填。将 `sre` 的 `tenant` 和 `ai_infra.inference` 池限定到受管租户，在已有 `ai_infra` 内配置 `inventory`。
+
+- `mode` 可选 `shadow` 或 `enforce`，省略整个 `inventory` 沿用原路径。把 `cluster_uid` 固定为目标集群 `kube-system` Namespace 的 UID，`shard` 可选 0 至 63，仅用于监控标签。
+- 采集实例在 `source` 提供独立的 HTTPS `url`、`ca_file` 和 `token_file` 或 `token_env`。该账号仅需集群级 Nodes 和 Pods 的 list/watch 与 kube-system Namespace 的 get。禁用重定向，禁止与执行账号共享授权。只读取快照的 Worker 省略 `source`。同集群的每个备用采集者均须配置独立可用的读权限。
+- 先以 `shadow` 运行。每个进程以 1% 概率、最多每分钟一次对比在线容量判断，观察 `inventory shadow comparison` 的 `incomplete`、`different` 和 `more_permissive`。不能将低采样率下的零差异视为验收通过。核查后统一切换 `enforce`。禁止混用会绕过新检查的旧写入端。
+- 采集者由数据库租约协调，租期 20 秒。更换持有者后需重建索引。每个源默认 5 QPS、突发 10，节点和 Pod 分页加载后用短 WATCH 补齐增量。过期、限流、断流或水位无法证明时撤销当前快照，退避后重建。强制模式不回退到全集群 LIST。派发前仍检查目标、审批、设备和当前 epoch。仅在观察到实际 Pod 归属及设备占用后反映绑定，未知状态保留预留。
+- 监控 `harness_inventory_incomplete_clusters{shard}` 与 `harness_inventory_watermark_age_seconds{shard,kind}`。快照年龄上限 30 秒，两个水位差上限 15 秒。持续阻断时核查集群身份、RBAC、限流、数据库租约、时钟和投影大小。需要回退时先暂停新派发，处理未决绑定，统一切回 shadow 或移除配置，保留迁移及对账记录。
+
+本地合成回放可执行 `go test ./internal/inventory -run '^$' -bench BenchmarkS01Replay -count=3 -benchtime=1x -benchmem`。Apple M4 上三轮中，50 个集群、每集群 200 个节点与 1 万个 Pod 的冷构建耗时 1.13 至 2.06 秒，更新加编码最慢一轮 P99 为 6.526 毫秒，解码加调度计算最慢一轮 P99 为 7.319 毫秒，GC 后存活堆约 488 MiB。该结果仅涵盖进程内索引，未涵盖 API Server、网络、数据库、多副本冷启动竞争或现场故障切换。生产切换前另做 S01 端到端验证。

@@ -23,7 +23,7 @@ type servingScale struct {
 }
 
 func (a *servingScale) Descriptor() action.Descriptor {
-	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "5" + a.configHash, ResourceKinds: []string{"deployment"},
+	return action.Descriptor{Name: "serving.scale_" + a.pool, Version: "6" + a.configHash, ResourceKinds: []string{"deployment"},
 		Risk:        domain.RiskR2,
 		Description: "Set the replicas of the " + a.pool + " pool of a prefill/decode-separated inference service, within its capacity and cost guards.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"replicas":{"type":"integer","minimum":1}},` +
@@ -34,16 +34,25 @@ func (a *servingScale) Descriptor() action.Descriptor {
 }
 
 type scalePlan struct {
-	svc       InferenceService
-	pool      *ServingPool
-	ns, name  string
-	d         k8sDeployment
-	cur, to   int
-	resources []quota.Quote
+	tenantID, policyRevision string
+	snapshotID, scopeHash    string
+	inventoryEpoch           int64
+	inventoryAt              time.Time
+	svc                      InferenceService
+	pool                     *ServingPool
+	ns, name                 string
+	d                        k8sDeployment
+	cur, to                  int
+	resources                []quota.Quote
+	deviceDigest             string
+	podSetHash               string
 }
 
 func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, error) {
-	var sp scalePlan
+	sp := scalePlan{tenantID: p.TenantID, policyRevision: p.PolicyVersion}
+	if access := a.i.inventory; access != nil && p.TenantID != access.reader.TenantID {
+		return sp, capability.NotApplied("inventory tenant mismatch")
+	}
 	svc := a.i.byRef[a.i.pools[p.TargetRef]]
 	sp.svc, sp.pool = svc, svc.Prefill
 	if a.pool == "decode" {
@@ -114,24 +123,38 @@ func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, erro
 				return sp, capability.NotApplied("scale-out needs healthy layer evidence: %s", blocked)
 			}
 		}
-		sp.resources, err = a.scaleOutBudget(ctx, sp)
+		if p.CompensatesID == "" && len(p.Resources) != 0 {
+			if err := a.checkQueue(ctx, sp); err != nil {
+				return sp, err
+			}
+		}
+		sp.resources, err = a.scaleOutBudget(ctx, &sp)
+		if err == nil && (len(p.Resources) != 0 || p.ResolvedEffectHash != "") && p.ResolvedEffectHash != sp.deviceDigest {
+			return sp, capability.NotApplied("GPU inventory changed since approval")
+		}
 		return sp, err
 	}
-	return sp, a.checkScaleIn(ctx, sp)
+	return sp, a.checkQueue(ctx, sp)
 }
 
-func (a *servingScale) checkScaleIn(ctx context.Context, sp scalePlan) error {
+func (a *servingScale) checkQueue(ctx context.Context, sp scalePlan) error {
 	expr, err := sp.svc.expr(a.pool + "_queue")
 	if err != nil {
 		return capability.NotApplied("%v", err)
 	}
-	q, ok, err := a.i.p.scalar(ctx, expr)
-	if err != nil || !ok {
-		return capability.NotApplied("the %s queue cannot be read; a scale-in needs it", a.pool)
+	if a.i.p.c == nil {
+		return capability.NotApplied("pool metrics source is missing")
 	}
-	limit := sp.pool.QueueLimit
-	if limit <= 0 {
-		limit = sp.svc.QueueLimit
+	q, err := a.i.p.checkedScalar(ctx, expr, time.Now().UTC().Truncate(time.Second))
+	if err != nil || q < 0 {
+		return capability.NotApplied("the %s queue cannot be read", a.pool)
+	}
+	limit := sp.svc.poolQueueLimit(sp.pool)
+	if sp.to > sp.cur {
+		if q < limit {
+			return capability.NotApplied("the %s queue no longer meets the scale-out threshold", a.pool)
+		}
+		return nil
 	}
 	if q >= limit/2 {
 		return capability.NotApplied("the %s pool has %.0f queued requests; scaling in would breach the SLO", a.pool, q)
@@ -151,11 +174,16 @@ func (a *servingScale) Preflight(ctx context.Context, p action.Plan) (action.Pre
 	if a.i.k.dryRun {
 		prov = action.PreviewServerDryRun
 	}
+	refs := []string{fmt.Sprintf("%s#replicas=%d->%d", sp.pool.Ref, sp.cur, sp.to)}
+	if sp.inventoryEpoch > 0 {
+		refs = append(refs, fmt.Sprintf("inventory:%s#epoch=%d&as_of=%s&complete=true", sp.snapshotID, sp.inventoryEpoch, sp.inventoryAt.Format(time.RFC3339Nano)))
+	}
 	return action.PreflightResult{
-		Allowed:       true,
-		Resources:     sp.resources,
-		TargetVersion: strconv.FormatInt(sp.d.Metadata.Generation, 10),
-		EvidenceRefs:  []string{fmt.Sprintf("%s#replicas=%d->%d", sp.pool.Ref, sp.cur, sp.to)},
+		Allowed:            true,
+		ResolvedEffectHash: sp.deviceDigest,
+		Resources:          sp.resources,
+		TargetVersion:      strconv.FormatInt(sp.d.Metadata.Generation, 10),
+		EvidenceRefs:       refs,
 		Preview: &action.ChangePreview{
 			Provenance: prov,
 			Diffs: []action.FieldDiff{
@@ -183,10 +211,27 @@ func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (
 			return nil, capability.BeforeWrite(err)
 		}
 	}
-	return a.i.k.writeScale(ctx, sp.ns, sp.name, sp.d, sp.to, key, time.Now().Unix(), baseline)
+	receipt := scaleReceipt{IssuedAt: time.Now().Unix(), Baseline: baseline, PodSetHash: sp.podSetHash}
+	for _, resource := range sp.resources {
+		if resource.Resource == quota.ResourceGPU {
+			if resource.InventoryEpoch > 0 {
+				if err := a.i.inventory.reader.Store.Check(ctx, resource.Cluster, resource.InventoryEpoch, resource.InventoryAsOf); err != nil {
+					return nil, capability.BeforeWrite(err)
+				}
+			}
+			if time.Since(resource.ObservedAt) > quota.MaxObservationAge {
+				return nil, capability.NotApplied("GPU inventory expired before dispatch")
+			}
+			receipt.ClusterUID, receipt.Device, receipt.PerReplica = resource.Cluster, resource.Device, resource.PerReplica
+		}
+	}
+	return a.i.k.writeScale(ctx, sp.ns, sp.name, sp.d, sp.to, key, receipt)
 }
 
 func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.InspectResult, error) {
+	if a.i.inventory != nil && p.TenantID != a.i.inventory.reader.TenantID {
+		return action.InspectResult{}, action.ErrUnsupported
+	}
 	if p.TargetUID == "" || p.TargetVersion == "" {
 		return action.InspectResult{}, action.ErrUnsupported
 	}
@@ -206,8 +251,23 @@ func (a *servingScale) Inspect(ctx context.Context, p action.Plan) (action.Inspe
 	} else {
 		res, err := inspectScaleReceipt(p, d)
 		if err == nil && res.Applied != nil && *res.Applied {
-			if rollout := a.collectReplicaRollout(ctx, ns, name, receipt); rollout != nil {
-				res.Detail, _ = json.Marshal(scaleEvidence{Receipt: receipt, Rollout: rollout})
+			rollout := a.collectReplicaRollout(ctx, ns, name, receipt)
+			if rollout != nil {
+				res.Detail, err = json.Marshal(scaleEvidence{Receipt: receipt, Rollout: rollout})
+				if err != nil {
+					return action.InspectResult{}, err
+				}
+			}
+			for _, demand := range p.Resources {
+				if demand.InventoryEpoch == 0 {
+					continue
+				}
+				if rollout == nil || demand.ValidateBindings(p.TargetUID, p.TargetVersion, time.Unix(receipt.IssuedAt, 0), time.Now(), rollout.bindings) != nil {
+					pending := false
+					res.Ready = &pending
+					continue
+				}
+				res.Bindings = rollout.bindings
 			}
 		}
 		return res, err
@@ -237,6 +297,9 @@ func (i *inference) RegisterActions(r capability.ActionRegistry) error {
 		hash, err := cpkit.Hash(services)
 		if err != nil {
 			return fmt.Errorf("hash serving configuration: %w", err)
+		}
+		if i.inventory != nil {
+			hash = cpkit.MustHash([]string{hash, i.inventory.mode, i.inventory.reader.ClusterUID})
 		}
 		if err := r.AddAction(&servingScale{i: i, pool: name, configHash: "-" + hash[7:31]}); err != nil {
 			return err

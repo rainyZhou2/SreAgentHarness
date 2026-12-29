@@ -73,7 +73,7 @@ type WorkRunner interface {
 }
 
 // WorkExt is the extension point.
-var WorkExt = NewKind[WorkExtension](KindInfo{Name: "work_extension", Multi: true, Doc: "current action executors and outcome metric sources (optional background feeders)", ContractVersion: "v1.0.0", AllowedServices: []string{}})
+var WorkExt = NewKind[WorkExtension](KindInfo{Name: "work_extension", Multi: true, Doc: "current action executors and outcome metric sources (optional background feeders)", ContractVersion: "v1.0.0", AllowedServices: []string{"inventory"}})
 
 // SourceReconcilers is optionally implemented by a WorkExtension that can
 // recover lost events through read-only, checkpointed source queries.

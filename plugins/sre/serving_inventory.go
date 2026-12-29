@@ -10,6 +10,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 
 	"go-sre-harness/internal/capability"
+	inv "go-sre-harness/internal/inventory"
 	"go-sre-harness/internal/placement"
 	"go-sre-harness/internal/quota"
 )
@@ -85,28 +86,59 @@ func (a *servingScale) checkOwnership(ctx context.Context, sp scalePlan, restore
 	return nil
 }
 
-func (a *servingScale) capacity(ctx context.Context, sp scalePlan, gpr, delta int64) (quota.Quote, error) {
+func (a *servingScale) capacity(ctx context.Context, sp *scalePlan, gpr, delta int64) (quota.Quote, map[string]placement.DeviceUsage, error) {
 	var cluster struct {
 		Metadata objMeta `json:"metadata"`
 	}
 	if err := a.i.k.c.Get(ctx, "/api/v1/namespaces/kube-system", nil, &cluster); err != nil {
-		return quota.Quote{}, err
+		return quota.Quote{}, nil, err
 	}
 	if cluster.Metadata.UID == "" {
-		return quota.Quote{}, fmt.Errorf("missing cluster identity")
-	}
-	nodes, err := inventory[v1.Node](ctx, a.i.k, "/api/v1/nodes", 10000)
-	if err != nil {
-		return quota.Quote{}, err
-	}
-	pods, err := inventory[v1.Pod](ctx, a.i.k, "/api/v1/pods", 100000)
-	if err != nil {
-		return quota.Quote{}, err
+		return quota.Quote{}, nil, fmt.Errorf("missing cluster identity")
 	}
 	spec := sp.d.Spec.Template.Spec
-	fit, err := placement.Fit(spec, nodes, pods, gpr, delta)
-	if err != nil {
-		return quota.Quote{}, err
+	var fit placement.Capacity
+	var pods []v1.Pod
+	access := a.i.inventory
+	req := inv.Request{TenantID: sp.tenantID, ClusterUID: cluster.Metadata.UID, TargetUID: sp.d.Metadata.UID, PoolRef: sp.pool.Ref, PolicyRevision: sp.policyRevision, Spec: spec, PerReplica: gpr, Replicas: delta}
+	if access != nil && access.mode == inventoryEnforce {
+		snap, err := access.reader.Snapshot(ctx, req)
+		if err != nil {
+			return quota.Quote{}, nil, err
+		}
+		if !snap.Complete {
+			return quota.Quote{}, nil, inv.ErrIncomplete
+		}
+		sp.snapshotID, sp.scopeHash = snap.SnapshotID, snap.ScopeHash
+		sp.inventoryEpoch, sp.inventoryAt = snap.OwnerEpoch, snap.AsOf
+		fit = snap.Capacity
+		pods, err = inventory[v1.Pod](ctx, a.i.k, "/api/v1/namespaces/"+sp.ns+"/pods", 2000)
+		if err != nil {
+			return quota.Quote{}, nil, err
+		}
+	} else {
+		nodes, err := inventory[v1.Node](ctx, a.i.k, "/api/v1/nodes", inv.MaxNodes)
+		if err != nil {
+			return quota.Quote{}, nil, err
+		}
+		pods, err = inventory[v1.Pod](ctx, a.i.k, "/api/v1/pods", inv.MaxPods)
+		if err != nil {
+			return quota.Quote{}, nil, err
+		}
+		fit, err = placement.Fit(spec, nodes, pods, gpr, delta)
+		if access != nil {
+			access.compare(ctx, req, fit, err)
+		}
+		if err != nil {
+			return quota.Quote{}, nil, err
+		}
+	}
+	if sp.inventoryEpoch != 0 || sp.svc.metric("replica_lifecycle") != "" {
+		owned, err := a.deploymentPods(ctx, pods, sp.ns, sp.name, sp.d.Metadata.UID)
+		if err != nil || len(owned) != sp.cur {
+			return quota.Quote{}, nil, capability.NotApplied("cannot establish the deployment Pod UID baseline")
+		}
+		sp.podSetHash = podSetHash(owned)
 	}
 	pool := spec.NodeSelector["sre-harness.io/pool"]
 	model := spec.NodeSelector["nvidia.com/gpu.product"]
@@ -117,5 +149,5 @@ func (a *servingScale) capacity(ctx context.Context, sp scalePlan, gpr, delta in
 		model = "*"
 	}
 	scope := fmt.Sprintf("%s/%s/%s/%s", cluster.Metadata.UID, pool, model, fit.Device)
-	return quota.Quote{Demand: quota.Demand{Cluster: cluster.Metadata.UID, Device: fit.Device, PerReplica: gpr, Resource: quota.ResourceGPU, Scope: scope, Units: gpr * delta}, Nodes: fit.Nodes, Available: fit.Available}, nil
+	return quota.Quote{InventoryAsOf: sp.inventoryAt, Demand: quota.Demand{InventoryEpoch: sp.inventoryEpoch, Cluster: cluster.Metadata.UID, Device: fit.Device, PerReplica: gpr, Resource: quota.ResourceGPU, Scope: scope, Units: gpr * delta}, Nodes: fit.Nodes, Available: fit.Available}, fit.Usage, nil
 }

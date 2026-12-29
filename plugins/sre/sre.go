@@ -36,6 +36,7 @@ import (
 
 // Config selects and configures the adapters. A nil section is disabled.
 type Config struct {
+	inventory    *inventoryAccess
 	ETrace       *ETraceConfig       `json:"etrace,omitempty"`
 	KubeSentinel *KubeSentinelConfig `json:"kubesentinel,omitempty"`
 	Tenant       string              `json:"tenant"`
@@ -60,7 +61,7 @@ type Config struct {
 }
 
 func init() {
-	plugin.Register(plugin.WorkExt, plugin.StaticDefinition("sre", "v1.0.0", "SRE domain pack: Prometheus/Alertmanager, Kubernetes, OTel, GitOps/Argo CD, Istio traffic, CMDB, Jira, AI infra",
+	definition := plugin.StaticDefinition("sre", "v1.0.0", "SRE domain pack: Prometheus/Alertmanager, Kubernetes, OTel, GitOps/Argo CD, Istio traffic, CMDB, Jira, AI infra",
 		plugin.StrictConfig[Config](),
 		func(ctx context.Context, h *plugin.Host, c plugin.Config) (plugin.WorkExtension, error) {
 			var cfg Config
@@ -71,6 +72,11 @@ func init() {
 			if h != nil {
 				opts.Log = h.Log
 			}
+			access, err := configureInventory(h, cfg)
+			if err != nil {
+				return nil, err
+			}
+			cfg.inventory = access
 			set, err := Build(cfg, opts)
 			if err != nil {
 				return nil, err
@@ -85,8 +91,13 @@ func init() {
 					h.Tools.Register(t)
 				}
 			}
+			if access != nil && access.source != nil {
+				return &inventorySet{set, access}, nil
+			}
 			return set, nil
-		}))
+		})
+	definition.Descriptor.PermissionScope.Services = []string{"inventory"}
+	plugin.Register(plugin.WorkExt, definition)
 }
 
 // Build assembles the configured capabilities. opts.Tenant, RiskFloor,
@@ -117,6 +128,9 @@ func Build(cfg Config, opts capability.Options) (*capability.Set, error) {
 
 // Capabilities constructs the configured adapters.
 func Capabilities(cfg Config) ([]capability.Capability, error) {
+	if cfg.AIInfra != nil && cfg.AIInfra.Inventory != nil && cfg.inventory == nil {
+		return nil, errInventoryNotWired
+	}
 	var caps []capability.Capability
 	var prom *prometheus
 	if cfg.Prometheus != nil {
@@ -203,6 +217,13 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 		for _, c := range ai {
 			if i, ok := c.(*inference); ok {
 				serving = i
+				if cfg.inventory != nil {
+					if k == nil || len(i.pools) == 0 {
+						return nil, fmt.Errorf("sre: inventory requires Kubernetes serving pools")
+					}
+					cfg.inventory.reader.Pools = i.pools
+					i.inventory = cfg.inventory
+				}
 			}
 		}
 		caps = append(caps, ai...)
