@@ -71,7 +71,12 @@ func (w *Worker) replanAfterFailure(ctx context.Context, lease domain.Lease, spe
 		return domain.StepSuccess{}, false, nil
 	}
 	for _, n := range snap.Nodes {
-		if n.Status == "PENDING" || n.Status == "RUNNING" {
+		if n.Status != "SUCCEEDED" && n.Status != "FAILED" {
+			return domain.StepSuccess{}, false, nil
+		}
+	}
+	for _, node := range w.replanNodes(lease.TenantID, spec, st, results) {
+		if node.SideEffect || node.Type == string(flow.NodeApproval) && node.Status != string(flow.NodeSucceeded) {
 			return domain.StepSuccess{}, false, nil
 		}
 	}

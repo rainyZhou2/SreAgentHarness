@@ -66,6 +66,7 @@ type Finding struct {
 
 // ToolUse is one tool reference found in the plan.
 type ToolUse struct {
+	Version  string           `json:"version,omitempty"`
 	NodeID   string           `json:"node_id"`
 	Tool     string           `json:"tool"`
 	Risk     domain.RiskClass `json:"risk"`
@@ -289,7 +290,7 @@ func (a *analyzer) addTool(nodeID, name string, approved bool) {
 		}
 	}
 	a.observeRisk(risk)
-	u := ToolUse{NodeID: nodeID, Tool: name, Risk: risk, Approved: approved}
+	u := ToolUse{NodeID: nodeID, Tool: name, Version: a.descs[name].Version, Risk: risk, Approved: approved}
 	a.uses = append(a.uses, u)
 	if risk.HasSideEffects() && !approved {
 		a.addFinding("side_effect_without_approval", "warning", nodeID,

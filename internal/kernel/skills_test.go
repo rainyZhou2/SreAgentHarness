@@ -3,6 +3,7 @@ package kernel_test
 import (
 	"encoding/json"
 	"errors"
+	"github.com/google/uuid"
 	"testing"
 
 	"go-sre-harness/internal/cognitive"
@@ -74,4 +75,39 @@ func TestSkillManifestRequiresValidDigestAndReferences(t *testing.T) {
 	if _, err := extensions.Validate(extensions.KindSkill, "triage", changed, extensions.Options{}); err == nil {
 		t.Fatal("mismatched digest accepted")
 	}
+}
+
+func TestSkillDirectoryIsolation(t *testing.T) {
+	withStores(t, func(t *testing.T, st quorumStore) {
+		tenant := "skill-" + uuid.NewString()
+		rt := &extensions.Runtime{Store: st.(extensions.Store)}
+		set := func(owner, body, revoked string) {
+			spec, err := extensions.Validate(extensions.KindSkill, "triage", json.RawMessage(`{"description":"checkout","instructions":"`+body+`","tool_refs":["metrics.read"],"revoked_digests":`+revoked+`}`), extensions.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = rt.Store.UpsertExtension(t.Context(), extensions.Record{TenantID: owner, Kind: extensions.KindSkill, Name: "triage", Spec: spec, Enabled: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		set(tenant, "private", "[]")
+		set(tenant+"2", "other", "[]")
+		allowed := []string{"metrics.read"}
+		pin, err := rt.ResolveSkills(t.Context(), tenant, allowed, nil, nil)
+		if err != nil || len(pin) != 1 || pin[0].Instructions != "private" {
+			t.Fatalf("pin %+v %v", pin, err)
+		}
+		for _, tc := range []struct {
+			tenant string
+			tools  []string
+		}{{tenant + "2", allowed}, {tenant, nil}} {
+			if found, err := rt.ResolveSkills(t.Context(), tc.tenant, tc.tools, nil, pin); err != nil || len(found) != 0 {
+				t.Errorf("foreign or unauthorized pin exposed: %+v %v", found, err)
+			}
+		}
+		set(tenant, "updated", `["`+pin[0].Digest+`"]`)
+		if found, err := rt.ResolveSkills(t.Context(), tenant, allowed, nil, pin); err != nil || len(found) != 0 {
+			t.Errorf("revoked version exposed: %+v %v", found, err)
+		}
+	})
 }

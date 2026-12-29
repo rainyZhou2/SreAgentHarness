@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/flow"
 )
 
 // ClaimStep takes the execution lease for the run's next runnable step (§14.2).
@@ -212,16 +213,38 @@ func (s *Store) claim(ctx context.Context, r *runTx, workerID string, ttl time.D
 	}, nil, nil
 }
 
-// flowChildrenReady reports whether every child run of the coordinator has
-// reached a terminal flow_node_runs status. Child completion wakes the parent,
-// so a false result only means "do not claim yet".
 func (s *Store) flowChildrenReady(ctx context.Context, r *runTx) (bool, error) {
-	var pending int
-	err := r.tx.QueryRow(ctx, `SELECT count(*) FROM flow_node_runs n
-		JOIN flow_runs f ON f.id = n.flow_run_id AND f.tenant_id = n.tenant_id AND n.generation = f.generation
-		WHERE f.tenant_id=$1 AND f.run_id=$2 AND n.status IN ('PENDING','RUNNING')`,
-		r.run.TenantID, r.run.ID).Scan(&pending)
-	return pending == 0, err
+	rows, err := r.tx.Query(ctx, `SELECT n.node_id,n.attempt,n.status FROM flow_node_runs n
+		JOIN flow_runs f ON f.id=n.flow_run_id AND f.tenant_id=n.tenant_id AND n.generation=f.generation
+		WHERE f.tenant_id=$1 AND f.run_id=$2`, r.run.TenantID, r.run.ID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	pending := false
+	results := map[string]flow.NodeResult{}
+	for rows.Next() {
+		var id string
+		var result flow.NodeResult
+		if err := rows.Scan(&id, &result.Attempt, &result.Status); err != nil {
+			return false, err
+		}
+		if result.Attempt > results[id].Attempt {
+			results[id] = result
+		}
+		pending = pending || result.Status == "RUNNING" || result.Status == "PENDING"
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if !pending {
+		return true, nil
+	}
+	var state []byte
+	if err := r.tx.QueryRow(ctx, `SELECT state FROM flow_runs WHERE tenant_id=$1 AND run_id=$2`, r.run.TenantID, r.run.ID).Scan(&state); err != nil {
+		return false, err
+	}
+	return flow.EarlyReady(state, results)
 }
 
 // checkApprovalGrant enforces one-time approval consumption for tool steps

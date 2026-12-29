@@ -167,3 +167,49 @@ func TestFailedGeneratedFlowIsReplanned(t *testing.T) {
 		t.Fatalf("events: %v", seen)
 	}
 }
+
+func TestReplanReusesOnlyMatchingRead(t *testing.T) {
+	ctx := t.Context()
+	st, err := localstore.Open(filepath.Join(t.TempDir(), "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	arts := artifact.NewMemory()
+	reg := tools.NewRegistry()
+	var count int32
+	reg.Register(fixedTool{name: "metrics.read", out: `{"status":"up"}`, calls: &count})
+	raw := `{"entry":"read","nodes":[{"id":"read","type":"tool","tool":"metrics.read","args":{"service":"api"},"input_refs":["inputs.goal"],"reuse_max_age_ms":60000,"next":[{"to":"probe"}]},{"id":"probe","type":"agent","role":"probe","tools":["metrics.read"],"next":[{"to":"done"}]},{"id":"done","type":"end"}]}`
+	pl := &scriptedPlanner{flows: []string{raw, raw}}
+	w := kernel.NewWorker(kernel.Config{ID: "w", Planner: pl, PlanApprovalMode: "never"}, st, arts, failingStrategy{}, reg, policy.Engine{}, nil)
+	ref, hash, err := arts.Put(ctx, "t", "goal", []byte(`{"goal":"check api"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.RegisterProfile(ctx, "t", "auto", 1, []byte(`{"strategy":"llm","tools":["*"],"max_steps":20}`)); err != nil {
+		t.Fatal(err)
+	}
+	run, _, err := st.CreateRun(ctx, domain.CreateRunRequest{TenantID: "t", ProfileID: "auto", ProfileVersion: 1, GoalRef: ref, GoalHash: hash, IdempotencyKey: "r", InitiatorType: "user", InitialSteps: []domain.PlannedStep{{Kind: domain.StepPlan, Executor: "planner", InputRef: ref, InputHash: hash, Status: domain.StepPending}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 24; i++ {
+		snap, _ := st.LoadFlow(ctx, "t", run.ID)
+		if snap.Generation == 1 {
+			if count != 1 || len(snap.Nodes) != 1 || snap.Nodes[0].NodeID != "probe" {
+				t.Fatalf("unexpected rerun: %+v calls=%d", snap.Nodes, count)
+			}
+			return
+		}
+		id := run.ID
+		for _, n := range snap.Nodes {
+			if n.Status == "RUNNING" {
+				id = n.ChildRunID
+			}
+		}
+		if err := w.ExecuteOne(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no replan")
+}

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go-sre-harness/internal/tools"
 )
 
 // PlanCache stores the raw submit_flow arguments of validated plans. A hit
@@ -92,23 +94,16 @@ func (c *MemoryCache) Put(key string, p CachedPlan) {
 // cacheKey hashes every input that can change the plan. The tenant is part
 // of the key, so tenants never share plans.
 func cacheKey(tenantID string, in Input, cfg Config, maxNodes int, budget Budget) string {
-	toolSig := make([]string, 0, len(in.Tools))
-	for _, d := range in.Tools {
-		toolSig = append(toolSig, d.Name+"|"+string(d.Risk)+"|"+d.Trust+"|"+d.Description)
-	}
-	sort.Strings(toolSig)
-	exemplars := make([]string, 0, len(in.Exemplars))
-	for _, e := range in.Exemplars {
-		exemplars = append(exemplars, e.MemoryID)
-	}
+	toolSig := append([]tools.Descriptor(nil), in.Tools...)
+	sort.Slice(toolSig, func(i, j int) bool { return toolSig[i].Name < toolSig[j].Name })
 	payload := struct {
 		Prompt     string
 		Tenant     string
 		Goal       string
 		History    []Message
 		Caps       []string
-		Tools      []string
-		Exemplars  []string
+		Tools      []tools.Descriptor
+		Exemplars  []Exemplar
 		Services   []string
 		Hint       string
 		MaxSteps   int
@@ -118,10 +113,13 @@ func cacheKey(tenantID string, in Input, cfg Config, maxNodes int, budget Budget
 		Alias      string
 		Approval   string
 		OutputCeil int64
-	}{systemPrompt, tenantID, strings.TrimSpace(in.Goal), in.History, in.Capabilities, toolSig, exemplars,
+	}{systemPrompt, tenantID, strings.TrimSpace(in.Goal), in.History, in.Capabilities, toolSig, in.Exemplars,
 		in.Services, in.ModeHint, in.MaxSteps, maxNodes, budget, cfg.ModelLadder, cfg.ModelAlias, cfg.ApprovalMode,
 		cfg.MaxOutputTokens}
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }

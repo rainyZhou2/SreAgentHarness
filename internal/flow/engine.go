@@ -24,18 +24,21 @@ func (s NodeStatus) terminal() bool { return s == NodeSucceeded || s == NodeFail
 
 // NodeState is the durable state of one node.
 type NodeState struct {
-	Status     NodeStatus        `json:"status"`
-	Output     any               `json:"output,omitempty"`
-	Error      string            `json:"error,omitempty"`
-	Children   []string          `json:"children,omitempty"`
-	ChildRuns  map[string]string `json:"child_runs,omitempty"`
-	Iterations int               `json:"iterations,omitempty"`
-	Attempts   int               `json:"attempts,omitempty"`
-	Approved   bool              `json:"approved,omitempty"`
+	ReadFingerprint string            `json:"read_fingerprint,omitempty"`
+	ReusedFrom      string            `json:"reused_from,omitempty"`
+	Status          NodeStatus        `json:"status"`
+	Output          any               `json:"output,omitempty"`
+	Error           string            `json:"error,omitempty"`
+	Children        []string          `json:"children,omitempty"`
+	ChildRuns       map[string]string `json:"child_runs,omitempty"`
+	Iterations      int               `json:"iterations,omitempty"`
+	Attempts        int               `json:"attempts,omitempty"`
+	Approved        bool              `json:"approved,omitempty"`
 }
 
 // State is the serializable flow state pinned on the run.
 type State struct {
+	Seals     []BranchSeal          `json:"seals,omitempty"`
 	Inputs    map[string]any        `json:"inputs"`
 	Vars      map[string]any        `json:"vars,omitempty"`
 	Nodes     map[string]*NodeState `json:"nodes"`
@@ -67,6 +70,9 @@ const (
 
 // ChildSpec describes one child run to create.
 type ChildSpec struct {
+	Budget     Budget
+	Projected  bool
+	ReadOnly   bool
 	NodeID     string
 	Type       NodeType
 	Attempt    int
@@ -94,6 +100,7 @@ type Action struct {
 
 // NodeResult is a child run's completion, or an approval/input decision.
 type NodeResult struct {
+	Attempt  int
 	Status   string // SUCCEEDED | FAILED
 	Output   any
 	Error    string
@@ -144,6 +151,12 @@ func Step(spec Spec, st *State, results map[string]NodeResult) (Action, error) {
 	if st == nil {
 		return Action{}, fmt.Errorf("flow: nil state")
 	}
+	if st.Done {
+		return Action{Kind: ActionComplete, Output: st.Output}, nil
+	}
+	if st.Failed != "" {
+		return Action{Kind: ActionFail, Error: st.Failed}, nil
+	}
 	if st.Nodes == nil {
 		st.Nodes = map[string]*NodeState{}
 	}
@@ -188,7 +201,7 @@ func Step(spec Spec, st *State, results map[string]NodeResult) (Action, error) {
 				st.ChildRuns++
 				ns.Status = NodeRunning
 				ns.Attempts++
-				child, err := childForNode(spec, n, st)
+				child, err := childForNode(nil, n, st)
 				if err != nil {
 					return fail(st, "node %q input: %v", n.ID, err)
 				}
@@ -237,7 +250,7 @@ func Step(spec Spec, st *State, results map[string]NodeResult) (Action, error) {
 						bns.Status = NodeRunning
 					}
 					bns.Attempts++
-					child, err := childForNode(spec, bn, st)
+					child, err := childForNode(n, bn, st)
 					if err != nil {
 						return fail(st, "branch %q input: %v", id, err)
 					}
@@ -251,6 +264,17 @@ func Step(spec Spec, st *State, results map[string]NodeResult) (Action, error) {
 					bns := st.Nodes[id]
 					if bns == nil || !bns.Status.terminal() {
 						pending = append(pending, id)
+					}
+				}
+				if n.Quorum != nil {
+					ready, err := st.resolveQuorum(n, ns)
+					if err != nil {
+						ns.Status = NodeFailed
+						ns.Error = err.Error()
+						return fail(st, "parallel node %q: %v", n.ID, err)
+					}
+					if ready {
+						continue
 					}
 				}
 				if len(pending) > 0 {
@@ -453,22 +477,27 @@ func applyResults(index map[string]*Node, st *State, results map[string]NodeResu
 			continue
 		}
 		ns := st.Nodes[id]
-		if ns == nil {
-			ns = &NodeState{Status: NodePending}
-			st.Nodes[id] = ns
+		if ns == nil || ns.Status.terminal() || ns.Status == NodePending {
+			continue
 		}
 		switch n.Type {
 		case NodeApproval:
-			if r.Rejected || (r.Status == "FAILED" && !r.Approved) {
+			if ns.Status != NodeWaiting || id != st.Current {
+				continue
+			}
+			if r.Rejected || r.Status == "FAILED" {
 				ns.Status = NodeFailed
 				ns.Error = "approval rejected"
-			} else if r.Approved || r.Status == "SUCCEEDED" {
+			} else if r.Approved && (r.Status == "" || r.Status == "SUCCEEDED") {
 				ns.Status = NodeSucceeded
 				ns.Approved = true
 				ns.Output = true
 			}
 		case NodeInput:
-			if r.InputSet {
+			if ns.Status != NodeWaiting || id != st.Current {
+				continue
+			}
+			if r.InputSet && r.Status != "FAILED" {
 				ns.Status = NodeSucceeded
 				ns.Output = r.Input
 				st.Vars[n.Output] = r.Input
@@ -476,11 +505,14 @@ func applyResults(index map[string]*Node, st *State, results map[string]NodeResu
 				ns.Status = NodeFailed
 				ns.Error = r.Error
 			}
-		default:
+		case NodeTool, NodeAgent, NodeSubflow:
+			if ns.Status != NodeRunning || r.Attempt != ns.Attempts {
+				continue
+			}
 			if r.Status == "FAILED" {
 				ns.Status = NodeFailed
 				ns.Error = r.Error
-			} else {
+			} else if r.Status == "SUCCEEDED" {
 				ns.Status = NodeSucceeded
 				ns.Output = r.Output
 			}
@@ -549,6 +581,7 @@ func resetBody(index map[string]*Node, st *State, id, stop string) {
 			ns.ChildRuns = nil
 			ns.Iterations = 0
 			ns.Approved = false
+			ns.ReadFingerprint, ns.ReusedFrom = "", ""
 		}
 		n := index[cur]
 		if n == nil {
@@ -574,7 +607,7 @@ func resetBody(index map[string]*Node, st *State, id, stop string) {
 	walk(id)
 }
 
-func childForNode(spec Spec, n *Node, st *State) (ChildSpec, error) {
+func childForNode(parent *Node, n *Node, st *State) (ChildSpec, error) {
 	child := ChildSpec{
 		NodeID:     n.ID,
 		Type:       n.Type,
@@ -586,6 +619,26 @@ func childForNode(spec Spec, n *Node, st *State) (ChildSpec, error) {
 		Flow:       n.Flow,
 		Input:      map[string]any{"inputs": st.Inputs, "vars": st.Vars, "nodes": nodeOutputs(st)},
 		Depth:      st.Depth + 1,
+	}
+	refs := n.InputRefs
+	if n.Budget != nil {
+		child.Budget = *n.Budget
+	}
+	if parent != nil {
+		if len(refs) == 0 {
+			refs = parent.InputRefs
+		}
+		if parent.Budget != nil {
+			child.Budget = child.Budget.Intersect(*parent.Budget)
+		}
+		child.ReadOnly = parent.Quorum != nil && parent.Quorum.Completion == earlyReadOnly
+	}
+	if len(refs) > 0 {
+		input, err := project(child.Input, refs)
+		if err != nil {
+			return child, err
+		}
+		child.Input, child.Projected = input, true
 	}
 	if n.Type == NodeTool {
 		child.Tool = n.Tool

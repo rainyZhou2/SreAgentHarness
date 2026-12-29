@@ -118,7 +118,7 @@ func (w *Worker) executePlan(ctx context.Context, lease domain.Lease) (domain.St
 	}
 
 	var capabilities []string
-	if w.cfg.CapabilityMap != nil {
+	if w.cfg.CapabilityMap != nil && !g.restricted() {
 		if lines, err := w.cfg.CapabilityMap.CapabilityMap(ctx, lease.TenantID, g.Goal, 6); err == nil {
 			capabilities = lines
 		} else {
@@ -126,7 +126,7 @@ func (w *Worker) executePlan(ctx context.Context, lease domain.Lease) (domain.St
 		}
 	}
 
-	visible := rules.Visible(w.tools.DescriptorsFor(lease.TenantID))
+	visible := g.catalog(rules.Visible(w.tools.DescriptorsFor(lease.TenantID)))
 	off := map[string]bool{}
 	if w.cfg.ToolToggles != nil {
 		var err error
@@ -137,8 +137,8 @@ func (w *Worker) executePlan(ctx context.Context, lease domain.Lease) (domain.St
 		visible = withoutDisabled(visible, off)
 	}
 	allowTool := rules.AllowsTool
-	if len(off) > 0 {
-		allowTool = func(name string) bool { return rules.AllowsTool(name) && !off[name] }
+	if len(off) > 0 || g.restricted() {
+		allowTool = func(name string) bool { return visibleTool(visible, name) }
 	}
 
 	if w.cfg.Planner == nil {
@@ -153,7 +153,7 @@ func (w *Worker) executePlan(ctx context.Context, lease domain.Lease) (domain.St
 		services = domain.NormalizeServices(g.Context.Services)
 	}
 	exemplars, hits := w.planExemplars(ctx, lease, rules, g.Goal, services)
-	scope := gw.Scope{
+	scope := gw.Scope{RunBudgetMicros: w.loopLimits(rules).maxCostMicros,
 		TenantID: lease.TenantID, RunID: lease.RunID, WorkID: lease.WorkID, Subject: lease.Subject, Environment: lease.Environment,
 		StepID: lease.StepID, StepAttemptID: lease.AttemptID,
 		WorkerID: lease.WorkerID, FenceToken: lease.FenceToken, ContextSnapshotID: lease.ContextSnapshotID,
@@ -211,6 +211,16 @@ func (w *Worker) commitPlan(ctx context.Context, lease domain.Lease, res planner
 	}
 	// Suspected injection in the planner's inputs always puts a human in
 	// front of the generated graph, even when plan approval is disabled.
+	if a := res.Analysis; a != nil && a.SideEffects > 0 && a.Simulation != nil {
+		if a.Simulation.CoverageIncomplete || !a.Simulation.Completed {
+			needsReview = true
+		}
+		for _, use := range a.Tools {
+			if use.Risk.HasSideEffects() && !use.Approved {
+				needsReview = true
+			}
+		}
+	}
 	if len(res.Injection) > 0 {
 		needsReview = true
 	}

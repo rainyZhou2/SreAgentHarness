@@ -71,22 +71,26 @@ type Limits struct {
 
 // Node is one vertex of the flow graph.
 type Node struct {
-	ID       string   `json:"id"`
-	Type     NodeType `json:"type"`
-	Role     string   `json:"role,omitempty"`
-	Prompt   string   `json:"prompt,omitempty"`
-	Tool     string   `json:"tool,omitempty"`
-	Tools    []string `json:"tools,omitempty"`
-	Model    string   `json:"model_alias,omitempty"`
-	MaxSteps int      `json:"max_steps,omitempty"`
+	ReuseMaxAgeMS int      `json:"reuse_max_age_ms,omitempty"`
+	ID            string   `json:"id"`
+	Type          NodeType `json:"type"`
+	Role          string   `json:"role,omitempty"`
+	Prompt        string   `json:"prompt,omitempty"`
+	Tool          string   `json:"tool,omitempty"`
+	Tools         []string `json:"tools,omitempty"`
+	Model         string   `json:"model_alias,omitempty"`
+	MaxSteps      int      `json:"max_steps,omitempty"`
 
 	Args json.RawMessage `json:"args,omitempty"`
 
-	Branches []string `json:"branches,omitempty"`
-	Wait     []string `json:"wait,omitempty"`
-	Join     string   `json:"join_policy,omitempty"`
-	N        int      `json:"n,omitempty"`
-	OnError  string   `json:"on_error,omitempty"`
+	InputRefs []string      `json:"input_refs,omitempty"`
+	Budget    *Budget       `json:"budget,omitempty"`
+	Quorum    *BranchQuorum `json:"branch_quorum,omitempty"`
+	Branches  []string      `json:"branches,omitempty"`
+	Wait      []string      `json:"wait,omitempty"`
+	Join      string        `json:"join_policy,omitempty"`
+	N         int           `json:"n,omitempty"`
+	OnError   string        `json:"on_error,omitempty"`
 
 	Risk      string `json:"risk,omitempty"`
 	Approvers int    `json:"approvers,omitempty"`
@@ -311,6 +315,17 @@ func (s Spec) validate(opts CompileOptions, depth int, seen map[string]bool) err
 
 	for i := range s.Nodes {
 		n := &s.Nodes[i]
+		if n.ReuseMaxAgeMS != 0 && (n.Type != NodeTool || n.ReuseMaxAgeMS < 0 || n.ReuseMaxAgeMS > 3600000 || len(n.InputRefs) == 0) {
+			return fmt.Errorf("flow: reuse_max_age_ms requires a projected tool and a bounded age on %q", n.ID)
+		}
+		if err := n.Quorum.validate(n, index); err != nil {
+			return err
+		}
+		if !branchNodes[n.ID] {
+			if err := s.validateProjection(n, nil, index, inputs); err != nil {
+				return err
+			}
+		}
 		switch n.Type {
 		case NodeAgent:
 			if n.Role == "" && n.Prompt == "" {
@@ -370,6 +385,9 @@ func (s Spec) validate(opts CompileOptions, depth int, seen map[string]bool) err
 					return fmt.Errorf("flow: parallel node %q has duplicate branch %q", n.ID, b)
 				}
 				seenBranch[b] = true
+				if err := s.validateProjection(bn, n, index, inputs); err != nil {
+					return err
+				}
 				switch bn.Type {
 				case NodeAgent, NodeTool, NodeSubflow:
 				default:
@@ -383,7 +401,12 @@ func (s Spec) validate(opts CompileOptions, depth int, seen map[string]bool) err
 			if len(n.Wait) == 0 {
 				return fmt.Errorf("flow: join node %q needs wait", n.ID)
 			}
+			seenWait := map[string]bool{}
 			for _, w := range n.Wait {
+				if seenWait[w] {
+					return fmt.Errorf("flow: join node %q has duplicate wait %q", n.ID, w)
+				}
+				seenWait[w] = true
 				wn, ok := index[w]
 				if !ok {
 					return fmt.Errorf("flow: join node %q waits for unknown node %q", n.ID, w)
@@ -397,7 +420,7 @@ func (s Spec) validate(opts CompileOptions, depth int, seen map[string]bool) err
 			default:
 				return fmt.Errorf("flow: join node %q has invalid join_policy %q", n.ID, n.Join)
 			}
-			if n.Join == "n_of_m" && (n.N < 1 || n.N > len(n.Wait)*MaxAllowedChildren) {
+			if n.Join == "n_of_m" && (n.N < 1 || n.N > len(n.Wait)) {
 				return fmt.Errorf("flow: join node %q needs a valid n", n.ID)
 			}
 			if n.OnError != "" && n.OnError != "fail" && n.OnError != "continue" {

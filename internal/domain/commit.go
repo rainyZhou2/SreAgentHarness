@@ -34,14 +34,15 @@ const (
 
 // FlowCommit is the atomic flow state update of a flow step.
 type FlowCommit struct {
-	FlowRunID    string
-	CompiledRef  string
-	CompiledHash string
-	State        json.RawMessage
-	Status       string
-	CurrentNode  string
-	ChildRuns    int
-	Children     []ChildRunSpec
+	FlowRunID      string
+	CompiledRef    string
+	CompiledHash   string
+	State          json.RawMessage
+	Status         string
+	CurrentNode    string
+	ChildRuns      int
+	Children       []ChildRunSpec
+	CancelAttempts map[string]int
 	// Generation is the plan generation of State. A higher generation than
 	// the stored one starts a fresh set of node attempts (a replan).
 	Generation int

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/flow"
 )
 
 // ClaimStep is the local equivalent of the PostgreSQL claim transaction. The
@@ -858,12 +859,20 @@ func (s *Store) FlowInput(ctx context.Context, tenantID, stepID string) (json.Ra
 }
 
 func (s *Store) flowChildrenReadyLocked(runID string) bool {
-	for _, n := range s.flows[runID].Nodes {
-		if n.Status == "PENDING" || n.Status == "RUNNING" {
-			return false
+	fl := s.flows[runID]
+	results := make(map[string]flow.NodeResult, len(fl.Nodes))
+	pending := false
+	for _, n := range fl.Nodes {
+		pending = pending || n.Status == "PENDING" || n.Status == "RUNNING"
+		if n.Attempt > results[n.NodeID].Attempt {
+			results[n.NodeID] = flow.NodeResult{Attempt: n.Attempt, Status: n.Status}
 		}
 	}
-	return true
+	if !pending {
+		return true
+	}
+	ready, err := flow.EarlyReady(fl.State, results)
+	return err != nil || ready
 }
 
 func (s *Store) finishParentLocked(child domain.Run, status, resultRef, errMsg string) {
@@ -878,6 +887,9 @@ func (s *Store) finishParentLocked(child domain.Run, status, resultRef, errMsg s
 	fl.Nodes = append([]domain.FlowNodeRun(nil), fl.Nodes...)
 	for i := range fl.Nodes {
 		if fl.Nodes[i].ChildRunID == child.ID {
+			if fl.Nodes[i].Status == "CANCELLED" {
+				return
+			}
 			fl.Nodes[i].Status = status
 			fl.Nodes[i].OutputRef = resultRef
 			fl.Nodes[i].Error = errMsg

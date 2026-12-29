@@ -418,7 +418,7 @@ func replayFlow(spec flow.Spec, p *PlanTrace) (bool, int, error) {
 			if !ok {
 				return false, steps, fmt.Errorf("missing recorded approval for node %q", action.Node.ID)
 			}
-			if res.Status == string(flow.NodeSucceeded) || res.Approved {
+			if res.Status == string(flow.NodeSucceeded) && res.Approved {
 				results[action.Node.ID] = flow.NodeResult{Status: "SUCCEEDED", Approved: true}
 			} else {
 				results[action.Node.ID] = flow.NodeResult{Status: "FAILED", Rejected: true, Error: "approval rejected"}
@@ -453,7 +453,7 @@ func recordedResult(st *flow.State, id string) (flow.NodeResult, bool) {
 	if ns == nil {
 		return flow.NodeResult{}, false
 	}
-	return flow.NodeResult{Status: string(ns.Status), Output: ns.Output, Error: ns.Error,
+	return flow.NodeResult{Attempt: ns.Attempts, Status: string(ns.Status), Output: ns.Output, Error: ns.Error,
 		Approved: ns.Approved, Rejected: ns.Status == flow.NodeFailed}, true
 }
 

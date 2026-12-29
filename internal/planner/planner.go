@@ -301,7 +301,7 @@ func (s *Service) plan(ctx context.Context, scope gw.Scope, in Input, pi promptI
 	key := ""
 	if cfg.Cache != nil && cacheable {
 		key = cacheKey(scope.TenantID, in, cfg, maxNodes, budget)
-		if hit, ok := cfg.Cache.Get(key); ok {
+		if hit, ok := cfg.Cache.Get(key); key != "" && ok {
 			resp := gw.Response{ModelRequestID: hit.ModelRequestID,
 				ToolCalls: []gw.ToolCall{{ID: "cached", Name: SubmitFlowTool, Args: hit.Args}}}
 			// The cached plan is validated again against today's tools,
@@ -328,10 +328,13 @@ func (s *Service) plan(ctx context.Context, scope gw.Scope, in Input, pi promptI
 			return Result{}, domain.Retryable(fmt.Errorf("store planner request: %w", err), 0)
 		}
 		scope.ManifestRef = reqRef
+		scope.Purpose, scope.Ordinal = "plan", attempt
+		if in.Replan != nil {
+			scope.Generation = int64(in.Replan.Generation)
+		}
 		resp, err := s.Gateway.Generate(ctx, scope, req, nil)
 		if err != nil {
-			if ge, ok := gw.AsError(err); ok && !ge.Retryable() &&
-				ge.Code != gw.ErrBudgetExceeded && ge.Code != gw.ErrFenceLost && ge.Code != gw.ErrCancelled {
+			if ge, ok := gw.AsError(err); ok && (ge.Code == gw.ErrRefused || ge.Code == gw.ErrInvalidToolCall || ge.Code == gw.ErrOutputTruncated) {
 				validation = append(validation, err.Error())
 				return s.fallback(ctx, scope, in, cfg, validation, budget, start, requested)
 			}

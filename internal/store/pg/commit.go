@@ -197,6 +197,36 @@ func (s *Store) applyFlowCommit(ctx context.Context, r *runTx, lease domain.Leas
 		}
 		return err
 	}
+	for node, attempt := range fc.CancelAttempts {
+		var id string
+		err := r.tx.QueryRow(ctx, `SELECT child_run_id FROM flow_node_runs WHERE tenant_id=$1 AND flow_run_id=$2 AND generation=$3 AND node_id=$4 AND attempt=$5`,
+			r.run.TenantID, actualID, fc.Generation, node, attempt).Scan(&id)
+		if err != nil {
+			return err
+		}
+		child, err := s.lockRun(ctx, r.tx, r.run.TenantID, id)
+		if err != nil {
+			return err
+		}
+		if child.run.ParentRunID == nil || *child.run.ParentRunID != r.run.ID {
+			return fmt.Errorf("flow: invalid child for cancellation")
+		}
+		if child.run.Status.Terminal() {
+			continue
+		}
+		if _, err := r.tx.Exec(ctx, `UPDATE flow_node_runs SET status='CANCELLED',updated_at=now() WHERE tenant_id=$1 AND child_run_id=$2 AND status='RUNNING'`, r.run.TenantID, id); err != nil {
+			return err
+		}
+		if child.run.Status == domain.RunRunning {
+			child.run.DesiredState = domain.DesiredCancelled
+			child.run.Version++
+		} else if err := child.cancel(ctx, "system", "", "read quorum reached"); err != nil {
+			return err
+		}
+		if err := child.save(ctx); err != nil {
+			return err
+		}
+	}
 	for _, child := range fc.Children {
 		parentID := r.run.ID
 		stepID := lease.StepID
@@ -240,13 +270,14 @@ func (s *Store) flowChildFinished(ctx context.Context, r *runTx, lease domain.Le
 	if lease.ParentRunID == "" {
 		return nil
 	}
-	if _, err := r.tx.Exec(ctx, `UPDATE flow_node_runs SET status=$3, output_ref=$4, error=$5, updated_at=now()
-		WHERE tenant_id=$1 AND child_run_id=$2`, r.run.TenantID, lease.RunID, status,
-		nullable(resultRef), nullable(errMsg)); err != nil {
+	tag, err := r.tx.Exec(ctx, `UPDATE flow_node_runs SET status=$3, output_ref=$4, error=$5, updated_at=now()
+		WHERE tenant_id=$1 AND child_run_id=$2 AND status IN ('PENDING','RUNNING')`, r.run.TenantID, lease.RunID, status,
+		nullable(resultRef), nullable(errMsg))
+	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
 	var parentID string
-	err := r.tx.QueryRow(ctx, `UPDATE agent_runs SET status='QUEUED', not_before=now(), version=version+1, updated_at=now()
+	err = r.tx.QueryRow(ctx, `UPDATE agent_runs SET status='QUEUED', not_before=now(), version=version+1, updated_at=now()
 		WHERE tenant_id=$1 AND id=$2 AND status='WAITING_CHILDREN' AND desired_state='RUNNING'
 		RETURNING id`, r.run.TenantID, lease.ParentRunID).Scan(&parentID)
 	if errors.Is(err, pgx.ErrNoRows) {

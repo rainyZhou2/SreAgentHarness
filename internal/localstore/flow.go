@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"go-sre-harness/internal/domain"
 )
@@ -43,6 +42,26 @@ func (s *Store) applyFlowLocked(ctx context.Context, parent *domain.Run, lease d
 		fl.ChildRuns = fc.ChildRuns
 	}
 	fl.Depth = parent.FlowDepth
+	if len(fc.CancelAttempts) > 0 {
+		fl.Nodes = append([]domain.FlowNodeRun(nil), fl.Nodes...)
+		for i, n := range fl.Nodes {
+			if fc.CancelAttempts[n.NodeID] != n.Attempt || n.Status != "RUNNING" {
+				continue
+			}
+			child, ok := s.runs[n.ChildRunID]
+			if !ok || child.TenantID != parent.TenantID || child.ParentRunID == nil || *child.ParentRunID != parent.ID {
+				return fmt.Errorf("flow: invalid child for cancellation")
+			}
+			fl.Nodes[i].Status = "CANCELLED"
+			if child.Status == domain.RunRunning {
+				child.DesiredState = domain.DesiredCancelled
+				child.Version++
+				s.saveRun(child)
+			} else if !child.Status.Terminal() {
+				s.cancelRunLocked(&child, "system", "", "read quorum reached")
+			}
+		}
+	}
 	for _, child := range fc.Children {
 		attempt := child.Attempt
 		if attempt < 1 {
@@ -85,5 +104,3 @@ func (s *Store) applyFlowLocked(ctx context.Context, parent *domain.Run, lease d
 	s.saveFlow(fl)
 	return nil
 }
-
-var _ = time.Now

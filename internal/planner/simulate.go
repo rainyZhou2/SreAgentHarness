@@ -15,12 +15,23 @@ import (
 // default path (runtime limits, broken expressions, missing inputs) and
 // records the order in which side effects and approvals are reached, before
 // anything runs for real.
+type FaultTrial struct {
+	NodeID      string   `json:"node_id"`
+	Event       string   `json:"event"`
+	Reached     bool     `json:"reached"`
+	Completed   bool     `json:"completed"`
+	Failure     string   `json:"failure,omitempty"`
+	SideEffects []string `json:"side_effects,omitempty"`
+}
+
 type Simulation struct {
-	Completed bool     `json:"completed"`
-	Failure   string   `json:"failure,omitempty"`
-	Path      []string `json:"path"`
-	Steps     int      `json:"steps"`
-	ChildRuns int      `json:"child_runs"`
+	CoverageIncomplete bool         `json:"coverage_incomplete,omitempty"`
+	Faults             []FaultTrial `json:"faults,omitempty"`
+	Completed          bool         `json:"completed"`
+	Failure            string       `json:"failure,omitempty"`
+	Path               []string     `json:"path"`
+	Steps              int          `json:"steps"`
+	ChildRuns          int          `json:"child_runs"`
 	// Approvals lists approval nodes in the order they were reached.
 	Approvals []string `json:"approvals,omitempty"`
 	// SideEffects lists side-effecting nodes in the order they were reached.
@@ -35,6 +46,55 @@ const simulatedOutput = "(simulated)"
 
 // Simulate dry-runs spec on its default path.
 func Simulate(spec flow.Spec, inputs map[string]any, catalog []tools.Descriptor) Simulation {
+	sim := simulatePath(spec, inputs, catalog, nil)
+	visited := map[string]bool{}
+	for _, id := range sim.Path {
+		visited[id] = true
+	}
+	risks := map[string]domain.RiskClass{}
+	for _, d := range catalog {
+		risks[d.Name] = d.Risk
+	}
+	var critical, reads []FaultTrial
+	for _, n := range spec.Nodes {
+		switch n.Type {
+		case flow.NodeApproval:
+			critical = append(critical, FaultTrial{NodeID: n.ID, Event: "approval_rejected"}, FaultTrial{NodeID: n.ID, Event: "approval_missing"})
+		case flow.NodeTool, flow.NodeAgent, flow.NodeSubflow:
+			write := n.Type == flow.NodeSubflow || n.Type == flow.NodeTool && risks[n.Tool].HasSideEffects()
+			if n.Type == flow.NodeAgent {
+				for _, d := range catalog {
+					write = write || len(n.Tools) == 0 && d.Risk.HasSideEffects()
+				}
+				for _, name := range n.Tools {
+					write = write || risks[name].HasSideEffects()
+				}
+			}
+			if write {
+				critical = append(critical, FaultTrial{NodeID: n.ID, Event: "post_submit_unknown"})
+				if !visited[n.ID] || n.Type == flow.NodeSubflow {
+					sim.CoverageIncomplete = true
+				}
+			} else {
+				reads = append(reads, FaultTrial{NodeID: n.ID, Event: "read_timeout"}, FaultTrial{NodeID: n.ID, Event: "late_attempt"})
+			}
+		}
+	}
+	const maxPaths = 64
+	for _, trial := range append(critical, reads...) {
+		if len(sim.Faults)+1 >= maxPaths {
+			sim.CoverageIncomplete = true
+			break
+		}
+		result := simulatePath(spec, inputs, catalog, &trial)
+		trial.Failure, trial.Completed, trial.SideEffects = result.Failure, result.Completed, result.SideEffects
+		sim.Faults = append(sim.Faults, trial)
+		sim.CoverageIncomplete = sim.CoverageIncomplete || result.CoverageIncomplete || !trial.Reached
+	}
+	return sim
+}
+
+func simulatePath(spec flow.Spec, inputs map[string]any, catalog []tools.Descriptor, trial *FaultTrial) Simulation {
 	risks := map[string]domain.RiskClass{}
 	anyRisky := false
 	for _, d := range catalog {
@@ -95,7 +155,7 @@ func Simulate(spec flow.Spec, inputs map[string]any, catalog []tools.Descriptor)
 		}
 	}
 	results := map[string]flow.NodeResult{}
-	for i := 0; i < 2000; i++ {
+	for i := 0; i < 128; i++ {
 		action, err := flow.Step(spec, st, results)
 		results = map[string]flow.NodeResult{}
 		if err != nil {
@@ -108,12 +168,29 @@ func Simulate(spec flow.Spec, inputs map[string]any, catalog []tools.Descriptor)
 			for _, c := range action.Children {
 				sim.ChildRuns++
 				visit(c.NodeID)
-				results[c.NodeID] = flow.NodeResult{Status: "SUCCEEDED", Output: simulatedOutput}
+				r := flow.NodeResult{Attempt: c.Attempt, Status: "SUCCEEDED", Output: simulatedOutput}
+				if trial != nil && c.NodeID == trial.NodeID {
+					trial.Reached = true
+					switch trial.Event {
+					case "read_timeout":
+						r.Status, r.Error = "FAILED", "read timeout"
+					case "late_attempt":
+						r.Attempt++
+					case "post_submit_unknown":
+						r.Status, r.Output = "UNKNOWN", nil
+					}
+				}
+				results[c.NodeID] = r
 			}
 		case flow.ActionApproval:
 			sim.Steps++
 			sim.Path = append(sim.Path, action.Node.ID)
 			sim.Approvals = append(sim.Approvals, action.Node.ID)
+			if trial != nil && trial.NodeID == action.Node.ID {
+				trial.Reached = true
+				results[action.Node.ID] = flow.NodeResult{Rejected: trial.Event == "approval_rejected"}
+				continue
+			}
 			approved = true
 			results[action.Node.ID] = flow.NodeResult{Status: "SUCCEEDED", Approved: true}
 		case flow.ActionInput:
@@ -133,6 +210,7 @@ func Simulate(spec flow.Spec, inputs map[string]any, catalog []tools.Descriptor)
 			return sim
 		}
 	}
+	sim.CoverageIncomplete = true
 	sim.Failure = "simulation exceeded the transition budget"
 	return sim
 }
@@ -143,6 +221,9 @@ func Simulate(spec flow.Spec, inputs map[string]any, catalog []tools.Descriptor)
 // path, the simulation confirms the default one).
 func simulationFindings(spec flow.Spec, sim Simulation) []Finding {
 	var out []Finding
+	if sim.CoverageIncomplete {
+		out = append(out, Finding{Code: "coverage_incomplete", Severity: "warning", Message: "one or more fault paths or nested write paths were not covered"})
+	}
 	if !sim.Completed {
 		// A runtime limit hit with every node succeeding is a property of
 		// the graph: the real run would hit it too. Other failures may come

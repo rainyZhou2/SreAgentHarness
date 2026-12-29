@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/domain"
@@ -72,12 +73,15 @@ func (w *Worker) executeFlow(ctx context.Context, lease domain.Lease) (domain.St
 
 	snap, err := fs.LoadFlow(ctx, lease.TenantID, lease.RunID)
 	fresh := errors.Is(err, domain.ErrNotFound)
+	var previous *domain.FlowSnapshot
 	if err == nil && generated && generatedPlan != nil && snap.Generation != generatedPlan.Generation {
-		// A replanned graph starts a new generation of the same flow row:
-		// fresh state, and none of the replaced generation's node results.
 		if snap.Generation > generatedPlan.Generation {
 			return domain.StepSuccess{}, fmt.Errorf("flow step for plan generation %d is older than flow generation %d",
 				generatedPlan.Generation, snap.Generation)
+		}
+		if snap.Status == "FAILED" && snap.Generation+1 == generatedPlan.Generation {
+			old := snap
+			previous = &old
 		}
 		snap = domain.FlowSnapshot{ID: snap.ID, RunID: snap.RunID}
 		fresh = true
@@ -175,7 +179,8 @@ func (w *Worker) executeFlow(ctx context.Context, lease domain.Lease) (domain.St
 		}
 	}
 
-	action, err := flow.Step(*spec, &st, results)
+	sealCount := len(st.Seals)
+	action, reused, err := w.advanceGraph(ctx, lease, g, rules, spec, &st, results, previous)
 	if err != nil {
 		return domain.StepSuccess{}, err
 	}
@@ -210,6 +215,11 @@ func (w *Worker) executeFlow(ctx context.Context, lease domain.Lease) (domain.St
 		planEvents = []domain.EmittedEvent{{Type: "plan.executed", Payload: payload}}
 	}
 
+	planEvents = append(planEvents, reused...)
+	for _, seal := range st.Seals[sealCount:] {
+		commit.CancelAttempts = seal.Cancel
+		planEvents = append(planEvents, domain.EmittedEvent{Type: "flow.quorum_sealed", Payload: map[string]any{"generation": snap.Generation, "seal": seal}})
+	}
 	switch action.Kind {
 	case flow.ActionWait:
 		commit.Status = "WAITING_CHILDREN"
@@ -274,7 +284,9 @@ func (w *Worker) executeFlow(ctx context.Context, lease domain.Lease) (domain.St
 func (w *Worker) flowResults(ctx context.Context, tenantID string, snap domain.FlowSnapshot) (map[string]flow.NodeResult, error) {
 	latest := map[string]domain.FlowNodeRun{}
 	for _, n := range snap.Nodes {
-		latest[n.NodeID] = n // ordered by node_id, attempt: the last attempt wins
+		if prior, ok := latest[n.NodeID]; !ok || n.Attempt > prior.Attempt {
+			latest[n.NodeID] = n
+		}
 	}
 	out := make(map[string]flow.NodeResult, len(latest))
 	for id, n := range latest {
@@ -284,15 +296,15 @@ func (w *Worker) flowResults(ctx context.Context, tenantID string, snap domain.F
 			if err != nil {
 				return nil, err
 			}
-			out[id] = flow.NodeResult{Status: "SUCCEEDED", Output: v}
+			out[id] = flow.NodeResult{Attempt: n.Attempt, Status: "SUCCEEDED", Output: v}
 		case "FAILED":
 			msg := n.Error
 			if msg == "" {
 				msg = "child run failed"
 			}
-			out[id] = flow.NodeResult{Status: "FAILED", Error: msg}
+			out[id] = flow.NodeResult{Attempt: n.Attempt, Status: "FAILED", Error: msg}
 		case "CANCELLED":
-			out[id] = flow.NodeResult{Status: "FAILED", Error: "child run cancelled"}
+			out[id] = flow.NodeResult{Attempt: n.Attempt, Status: "FAILED", Error: "child run cancelled"}
 		}
 	}
 	return out, nil
@@ -340,8 +352,35 @@ func (w *Worker) flowChildren(ctx context.Context, lease domain.Lease, flowKey s
 			Tools: c.Tools, ModelAlias: c.ModelAlias, MaxSteps: c.MaxSteps, Tool: c.Tool, Args: c.Args,
 			Input: c.Input, Subflow: c.Flow}
 		goal := goalDoc{Goal: flowNodeGoalText(parent.Goal, c), Inputs: c.Input, Flow: fg}
-		if gc := parent.Context; gc != nil && gc.ToolApprovalMode != "" {
-			goal.Context = &domain.GoalContext{ReceivedAt: gc.ReceivedAt, ToolApprovalMode: gc.ToolApprovalMode}
+		if gc := parent.Context; gc != nil {
+			goal.Context = &domain.GoalContext{ReceivedAt: gc.ReceivedAt, ToolApprovalMode: gc.ToolApprovalMode,
+				ReadOnly: gc.ReadOnly, DataClass: gc.DataClass, ToolsRestricted: gc.ToolsRestricted, AllowedTools: gc.AllowedTools}
+		}
+		if c.ReadOnly {
+			if goal.Context == nil {
+				goal.Context = &domain.GoalContext{}
+			}
+			goal.Context.ReadOnly = true
+			if c.Type == flow.NodeTool {
+				if w.tools == nil {
+					return nil, fmt.Errorf("flow: read-only tool catalog unavailable")
+				}
+				t, ok := w.tools.LookupFor(lease.TenantID, c.Tool)
+				if !ok || t.Descriptor().Risk.HasSideEffects() || !goal.Context.ToolAllowed(c.Tool) {
+					return nil, fmt.Errorf("flow: branch %q requires an authorized read-only tool", c.NodeID)
+				}
+			}
+		}
+		if parent.Flow != nil {
+			fg.Deadline = parent.Flow.Deadline
+			c.Budget = c.Budget.Intersect(flow.Budget{MaxInputTokens: parent.Flow.MaxInputTokens})
+		}
+		fg.MaxInputTokens = c.Budget.MaxInputTokens
+		if c.Budget.DeadlineMS > 0 {
+			deadline := time.Now().UTC().Add(time.Duration(c.Budget.DeadlineMS) * time.Millisecond)
+			if fg.Deadline == nil || deadline.Before(*fg.Deadline) {
+				fg.Deadline = &deadline
+			}
 		}
 		ref, hash, err := w.put(ctx, lease.TenantID, "flow-node", goal)
 		if err != nil {
@@ -361,6 +400,9 @@ func (w *Worker) flowChildren(ctx context.Context, lease domain.Lease, flowKey s
 }
 
 func flowNodeGoalText(parent string, c flow.ChildSpec) string {
+	if c.Projected {
+		parent = "Use only the supplied node input."
+	}
 	switch c.Type {
 	case flow.NodeTool:
 		args, _ := json.Marshal(c.Args)
