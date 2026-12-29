@@ -99,6 +99,23 @@ const (
 	StepNeedsHuman      StepStatus = "NEEDS_HUMAN"
 )
 
+func (s StepStatus) ObservationOutcome() string {
+	switch s {
+	case StepSucceeded:
+		return "ok"
+	case StepFailed:
+		return "failed"
+	case StepRunning:
+		return "in_progress"
+	case StepUnknown, StepNeedsHuman:
+		return "unknown"
+	case StepSkipped, StepCancelled, StepWaitingApproval, StepWaitingInput, StepPending, StepWaitingChildren, StepRetryWait:
+		return "blocked"
+	default:
+		return "unknown"
+	}
+}
+
 type AttemptStatus string
 
 const (
@@ -287,13 +304,14 @@ type ToolCall struct {
 }
 
 type Hypothesis struct {
-	Category           string   `json:"category,omitempty"`
-	ID                 string   `json:"id"`
-	Statement          string   `json:"statement"`
-	Status             string   `json:"status"` // UNVERIFIED | VERIFIED | REFUTED
-	ConfidenceEstimate float64  `json:"confidence_estimate"`
-	Supports           []string `json:"supports,omitempty"`
-	Refutes            []string `json:"refutes,omitempty"`
+	Metric             *MetricClaim `json:"metric_claim,omitempty"`
+	Category           string       `json:"category,omitempty"`
+	ID                 string       `json:"id"`
+	Statement          string       `json:"statement"`
+	Status             string       `json:"status"` // UNVERIFIED | VERIFIED | REFUTED
+	ConfidenceEstimate float64      `json:"confidence_estimate"`
+	Supports           []string     `json:"supports,omitempty"`
+	Refutes            []string     `json:"refutes,omitempty"`
 }
 
 type DecisionKind string
@@ -316,15 +334,17 @@ const (
 // Decision is the auditable Decision Trace artifact of a reason step (§7.3).
 // It is an explicitly produced explanation, not the model's hidden reasoning.
 type Decision struct {
-	ProposedAction *ActionProposal `json:"proposed_action,omitempty"`
-	SchemaVersion  int             `json:"schema_version"`
-	Kind           DecisionKind    `json:"kind"`
-	Intent         Intent          `json:"intent,omitempty"`
-	ReasonSummary  string          `json:"reason_summary"`
-	Hypotheses     []Hypothesis    `json:"hypotheses,omitempty"`
-	Alternatives   []string        `json:"alternatives,omitempty"`
-	Answer         string          `json:"answer,omitempty"`
-	Tool           *ToolCall       `json:"tool,omitempty"`
+	Speculations   int               `json:"speculative_started,omitempty"`
+	Progress       *EvidenceProgress `json:"progress,omitempty"`
+	ProposedAction *ActionProposal   `json:"proposed_action,omitempty"`
+	SchemaVersion  int               `json:"schema_version"`
+	Kind           DecisionKind      `json:"kind"`
+	Intent         Intent            `json:"intent,omitempty"`
+	ReasonSummary  string            `json:"reason_summary"`
+	Hypotheses     []Hypothesis      `json:"hypotheses,omitempty"`
+	Alternatives   []string          `json:"alternatives,omitempty"`
+	Answer         string            `json:"answer,omitempty"`
+	Tool           *ToolCall         `json:"tool,omitempty"`
 	// Output is the structured result of a deterministic flow tool node.
 	Output            json.RawMessage `json:"flow_output,omitempty"`
 	EvidenceRefs      []string        `json:"evidence_refs,omitempty"`
@@ -394,13 +414,15 @@ type Consistency struct {
 
 // Observation is a tool result (or a policy/approval outcome) fed back to reasoning.
 type Observation struct {
-	StepSeq  int64           `json:"step_seq"`
-	Tool     string          `json:"tool"`
-	Args     json.RawMessage `json:"args,omitempty"`
-	Outcome  string          `json:"outcome"` // ok | denied | rejected | expired | error
-	Content  json.RawMessage `json:"content,omitempty"`
-	Note     string          `json:"note,omitempty"`
-	TrustTag string          `json:"trust"` // T2 trusted API result, T4 untrusted text, ...
+	SideEffect  bool            `json:"side_effect,omitempty"`
+	ToolVersion string          `json:"tool_version,omitempty"`
+	StepSeq     int64           `json:"step_seq"`
+	Tool        string          `json:"tool"`
+	Args        json.RawMessage `json:"args,omitempty"`
+	Outcome     string          `json:"outcome"` // ok | denied | rejected | expired | error
+	Content     json.RawMessage `json:"content,omitempty"`
+	Note        string          `json:"note,omitempty"`
+	TrustTag    string          `json:"trust"` // T2 trusted API result, T4 untrusted text, ...
 	// Artifact is set when the full result was offloaded; Content then holds
 	// a structured summary and the handle.
 	Artifact *ObservationArtifact `json:"artifact,omitempty"`
@@ -503,4 +525,18 @@ type ApprovalRequest struct {
 	ExpiresAt         time.Time  `json:"expires_at"`
 	CreatedAt         time.Time  `json:"created_at"`
 	DecidedAt         *time.Time `json:"decided_at,omitempty"`
+}
+
+type EvidenceProgress struct {
+	Step               int64    `json:"step"`
+	NewEvidenceIDs     []string `json:"new_evidence_ids,omitempty"`
+	ResolvedHypotheses []string `json:"resolved_hypotheses,omitempty"`
+	NarrowedSubjects   []string `json:"narrowed_subjects,omitempty"`
+	CoverageDeltaMS    int64    `json:"coverage_delta_ms"`
+	Contradictions     []string `json:"contradictions,omitempty"`
+	OpenConflicts      []string `json:"open_conflicts,omitempty"`
+	ObservedCostMicros *int64   `json:"observed_cost_micros,omitempty"`
+	CostDeltaMicros    *int64   `json:"cost_delta_micros,omitempty"`
+	Streak             int      `json:"no_progress_rounds"`
+	ShadowAction       string   `json:"shadow_action,omitempty"`
 }

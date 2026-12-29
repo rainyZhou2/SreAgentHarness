@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
 )
 
@@ -620,12 +621,10 @@ func normalize(s string) string {
 }
 
 func canonical(b json.RawMessage) string {
-	var v any
-	if len(b) == 0 || json.Unmarshal(b, &v) != nil {
-		return string(b)
+	if data, err := cpkit.CanonicalJSON(b); err == nil {
+		return string(data)
 	}
-	out, _ := json.Marshal(v)
-	return string(out)
+	return string(b)
 }
 
 func round(f float64) float64 { return math.Round(f*1000) / 1000 }

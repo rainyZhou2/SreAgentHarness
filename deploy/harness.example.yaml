@@ -84,7 +84,7 @@ plugins:
   #   api_key_env: OPENAI_API_KEY, dimensions: 512, timeout: 10s}}
   memory_retriever: {name: hybrid, config: {top_k: 5}}
   strategy: [llm]
-  grader: substring
+  grader: grounded
   # Isolated per-run execution behind harness.sandbox.exec (optional):
   # a fresh container per call, no network, no credentials, run workspace
   # mounted at /workspace. Pin the image by digest; gVisor: extra_args: [--runtime=runsc].

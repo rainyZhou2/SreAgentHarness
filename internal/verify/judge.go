@@ -106,22 +106,20 @@ func (j *ModelJudge) Judge(ctx context.Context, goal string, claims []Claim, evi
 	if err != nil {
 		return nil, "", err
 	}
-	for _, c := range resp.ToolCalls {
-		if c.Name != SubmitVerdictsTool {
-			continue
-		}
-		var out struct {
-			Verdicts []ClaimResult `json:"verdicts"`
-		}
-		if err := json.Unmarshal(c.Args, &out); err != nil {
-			return nil, resp.ModelRequestID, fmt.Errorf("%s arguments: %w", SubmitVerdictsTool, err)
-		}
-		for i := range out.Verdicts {
-			out.Verdicts[i].Reason = clip(strings.Join(strings.Fields(out.Verdicts[i].Reason), " "), 300)
-		}
-		return out.Verdicts, resp.ModelRequestID, nil
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != SubmitVerdictsTool {
+		return nil, resp.ModelRequestID, fmt.Errorf("expected exactly one %s call", SubmitVerdictsTool)
 	}
-	return nil, resp.ModelRequestID, fmt.Errorf("judge did not call %s", SubmitVerdictsTool)
+	c := resp.ToolCalls[0]
+	var out struct {
+		Verdicts []ClaimResult `json:"verdicts"`
+	}
+	if err := json.Unmarshal(c.Args, &out); err != nil {
+		return nil, resp.ModelRequestID, fmt.Errorf("%s arguments: %w", SubmitVerdictsTool, err)
+	}
+	for i := range out.Verdicts {
+		out.Verdicts[i].Reason = clip(strings.Join(strings.Fields(out.Verdicts[i].Reason), " "), 300)
+	}
+	return out.Verdicts, resp.ModelRequestID, nil
 }
 
 func clip(s string, n int) string {

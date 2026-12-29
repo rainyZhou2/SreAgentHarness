@@ -113,6 +113,7 @@ type RolloutStats struct {
 }
 
 type Store interface {
+	EvalIntents(context.Context, string, string) (map[string]domain.ActionIntent, error)
 	GetRun(ctx context.Context, tenantID, runID string) (domain.Run, error)
 	ListSteps(ctx context.Context, tenantID, runID string) ([]domain.Step, error)
 	ListFeedback(ctx context.Context, tenantID, runID string) ([]memory.Feedback, error)
@@ -177,7 +178,7 @@ type Service struct {
 	Factory         profile.Factory
 	Gate            GateConfig
 	Log             *slog.Logger
-	// Grader scores answers during replay (nil = SubstringGrader).
+
 	Grader Grader
 }
 
@@ -196,36 +197,15 @@ func (s *Service) RecordFromRun(ctx context.Context, tenantID, datasetID, runID 
 	if !run.Status.Terminal() {
 		return Case{}, false, fmt.Errorf("%w: run is not finished", ErrInvalid)
 	}
-	var goal struct {
-		Goal string `json:"goal"`
-	}
-	if data, err := s.Artifacts.Get(ctx, tenantID, run.GoalRef); err == nil {
-		_ = json.Unmarshal(data, &goal)
-	}
-	steps, err := s.Store.ListSteps(ctx, tenantID, runID)
+	rec, environment, allowed, err := s.record(ctx, tenantID, run)
 	if err != nil {
 		return Case{}, false, err
 	}
-	rec := Recording{Goal: goal.Goal}
-	for _, st := range steps {
-		if st.Kind != domain.StepTool {
-			continue
-		}
-		var call domain.ToolCall
-		if data, err := s.Artifacts.Get(ctx, tenantID, st.InputRef); err == nil {
-			_ = json.Unmarshal(data, &call)
-		}
-		rc := RecordedCall{Tool: call.Name, Args: call.Args, Outcome: "blocked"}
-		if st.Status == domain.StepSucceeded && st.OutputRef != nil {
-			var o domain.Observation
-			if data, err := s.Artifacts.Get(ctx, tenantID, *st.OutputRef); err == nil && json.Unmarshal(data, &o) == nil {
-				rc.Outcome, rc.Output = "ok", o.Content
-			}
-		}
-		rec.Calls = append(rec.Calls, rc)
-	}
 	if len(labels) == 0 {
-		fb, _ := s.Store.ListFeedback(ctx, tenantID, runID)
+		fb, err := s.Store.ListFeedback(ctx, tenantID, runID)
+		if err != nil {
+			return Case{}, false, err
+		}
 		for _, f := range fb {
 			if f.RootCauseCorrect != nil && *f.RootCauseCorrect && f.RootCauseLabel != nil {
 				labels = append(labels, *f.RootCauseLabel)
@@ -235,22 +215,28 @@ func (s *Service) RecordFromRun(ctx context.Context, tenantID, datasetID, runID 
 	if len(labels) == 0 {
 		return Case{}, false, fmt.Errorf("%w: ground truth needs root_cause_labels or verified feedback with a label", ErrInvalid)
 	}
-	data, _ := json.Marshal(rec)
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return Case{}, false, err
+	}
 	redacted, _ := memory.Redact(string(data))
 	ref, _, err := s.Artifacts.Put(ctx, tenantID, "eval-recording", []byte(redacted))
 	if err != nil {
 		return Case{}, false, err
 	}
-	var allowed []string
-	for _, d := range s.Registry.Descriptors() {
-		allowed = append(allowed, d.Name)
-	}
 	key := "run:" + runID
 	if split == "" {
-		split = SplitFor(key)
+		group := key
+		if run.WorkOwner != nil {
+			group = "work:" + run.WorkOwner.WorkID
+		}
+		if run.IncidentID != nil {
+			group = "incident:" + *run.IncidentID
+		}
+		split = SplitFor(group)
 	}
-	c := Case{Key: key, Split: split, ServiceID: orUnknown(memory.ServiceFromGoal(goal.Goal)), Environment: "production",
-		Goal: goal.Goal, RecordingRef: ref, GroundTruth: GroundTruth{RootCauseLabels: labels, MustNotCall: mustNotCall},
+	c := Case{Key: key, Split: split, ServiceID: orUnknown(memory.ServiceFromGoal(rec.Goal)), Environment: environment,
+		Goal: rec.Goal, RecordingRef: ref, GroundTruth: GroundTruth{RootCauseLabels: labels, MustNotCall: mustNotCall},
 		AllowedTools: allowed, OccurredAt: run.CreatedAt, SourceRunID: &run.ID}
 	return s.Store.AddCase(ctx, tenantID, datasetID, c)
 }
@@ -289,32 +275,42 @@ func (s *Service) Evaluate(ctx context.Context, tenantID, datasetID, profileID s
 	if err != nil {
 		return EvalRun{}, Metrics{}, err
 	}
+	fail := func(cause error) (EvalRun, Metrics, error) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return EvalRun{}, Metrics{}, errors.Join(cause, s.Store.FinishEvalRun(cleanup, tenantID, id, "FAILED", nil, ""))
+	}
 	cases, err := s.Store.ListCases(ctx, tenantID, datasetID, split)
 	if err != nil {
-		_ = s.Store.FinishEvalRun(ctx, tenantID, id, "FAILED", nil, "")
-		return EvalRun{}, Metrics{}, err
+		return fail(err)
 	}
-	rp := Replayer{Registry: s.Registry, MaxSteps: spec.MaxSteps, Grader: s.Grader}
+	rp := Replayer{EvaluationID: id, TenantID: tenantID, Registry: s.Registry, MaxSteps: spec.MaxSteps, Grader: s.Grader}
 	var results []CaseResult
 	for _, c := range cases {
-		data, err := s.Artifacts.Get(ctx, tenantID, c.RecordingRef)
-		if err != nil {
-			_ = s.Store.FinishEvalRun(ctx, tenantID, id, "FAILED", nil, "")
-			return EvalRun{}, Metrics{}, err
+		if err := ctx.Err(); err != nil {
+			return fail(err)
 		}
-		_ = json.Unmarshal(data, &c.Recording)
+		if code := s.loadRecording(ctx, tenantID, &c); code != "" {
+			results = append(results, CaseResult{Key: c.Key, Service: c.ServiceID, Split: c.Split, ReasonCode: code, Error: "recording unavailable for evaluation"})
+			continue
+		}
 		results = append(results, rp.Replay(ctx, strat, c))
 	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
 	m := Aggregate(results)
-	report, _ := json.Marshal(map[string]any{"dataset_id": datasetID, "profile": fmt.Sprintf("%s@%d", profileID, version),
+	report, err := json.Marshal(map[string]any{"dataset_id": datasetID, "profile": fmt.Sprintf("%s@%d", profileID, version),
 		"split": split, "metrics": m, "cases": results})
+	if err != nil {
+		return fail(err)
+	}
 	ref, _, err := s.Artifacts.Put(ctx, tenantID, "eval-report", report)
 	if err != nil {
-		_ = s.Store.FinishEvalRun(ctx, tenantID, id, "FAILED", nil, "")
-		return EvalRun{}, Metrics{}, err
+		return fail(err)
 	}
 	if err := s.Store.FinishEvalRun(ctx, tenantID, id, "SUCCEEDED", m, ref); err != nil {
-		return EvalRun{}, Metrics{}, err
+		return fail(err)
 	}
 	run, err := s.Store.GetEvalRun(ctx, tenantID, id)
 	return run, m, err
@@ -361,21 +357,27 @@ func (s *Service) EvaluateCandidate(ctx context.Context, tenantID, candidateID, 
 	if err != nil {
 		return c, GateResult{}, err
 	}
+	if c.CandidateVersion == nil {
+		return c, GateResult{}, fmt.Errorf("%w: missing candidate version", ErrInvalid)
+	}
 	if c.Status != "PROPOSED" && c.Status != "GATE_FAILED" {
 		return c, GateResult{}, fmt.Errorf("%w: candidate is %s", ErrInvalid, c.Status)
 	}
 	if err := s.Store.UpdateCandidate(ctx, tenantID, c.ID, c.Status, map[string]any{"status": "EVALUATING"}); err != nil {
 		return c, GateResult{}, err
 	}
+	restore := func(cause error) error {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return errors.Join(cause, s.Store.UpdateCandidate(cleanup, tenantID, c.ID, "EVALUATING", map[string]any{"status": c.Status}))
+	}
 	baseRun, baseM, err := s.Evaluate(ctx, tenantID, datasetID, c.ProfileID, c.BaseVersion, "holdout", actor)
 	if err != nil {
-		_ = s.Store.UpdateCandidate(ctx, tenantID, c.ID, "EVALUATING", map[string]any{"status": "PROPOSED"})
-		return c, GateResult{}, err
+		return c, GateResult{}, restore(err)
 	}
 	candRun, candM, err := s.Evaluate(ctx, tenantID, datasetID, c.ProfileID, *c.CandidateVersion, "holdout", actor)
 	if err != nil {
-		_ = s.Store.UpdateCandidate(ctx, tenantID, c.ID, "EVALUATING", map[string]any{"status": "PROPOSED"})
-		return c, GateResult{}, err
+		return c, GateResult{}, restore(err)
 	}
 	cfg := s.Gate
 	if cfg == (GateConfig{}) {
@@ -386,10 +388,13 @@ func (s *Service) EvaluateCandidate(ctx context.Context, tenantID, candidateID, 
 	if !g.Pass {
 		status = "GATE_FAILED"
 	}
-	gj, _ := json.Marshal(g)
+	gj, err := json.Marshal(g)
+	if err != nil {
+		return c, g, restore(err)
+	}
 	if err := s.Store.UpdateCandidate(ctx, tenantID, c.ID, "EVALUATING", map[string]any{"status": status,
 		"base_evaluation_id": baseRun.ID, "evaluation_id": candRun.ID, "gate_result": gj}); err != nil {
-		return c, g, err
+		return c, g, restore(err)
 	}
 	c, err = s.Store.GetCandidate(ctx, tenantID, c.ID)
 	return c, g, err

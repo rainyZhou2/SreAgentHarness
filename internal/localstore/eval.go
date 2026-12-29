@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"go-sre-harness/internal/domain"
@@ -160,19 +159,16 @@ func (s *Store) FreezeDataset(ctx context.Context, tenantID, datasetID string) (
 		if rec.Dataset.Status != "DRAFT" {
 			return eval.Dataset{}, fmt.Errorf("%w: dataset is not DRAFT", eval.ErrInvalid)
 		}
-		var parts []string
+		var cases []eval.Case
 		for _, c := range s.evalCases {
-			if c.TenantID != tenantID || c.DatasetID != datasetID {
-				continue
+			if c.TenantID == tenantID && c.DatasetID == datasetID {
+				cases = append(cases, c.Case)
 			}
-			gt, _ := json.Marshal(c.Case.GroundTruth)
-			parts = append(parts, c.Case.Key+"|"+c.Case.Split+"|"+c.Case.RecordingRef+"|"+string(gt))
 		}
-		if len(parts) == 0 {
-			return eval.Dataset{}, fmt.Errorf("%w: dataset has no cases", eval.ErrInvalid)
+		h, err := eval.DatasetManifest(cases)
+		if err != nil {
+			return eval.Dataset{}, err
 		}
-		sort.Strings(parts)
-		h := hashBytes([]byte(strings.Join(parts, "\n")))
 		t := now()
 		rec.Dataset.Status, rec.Dataset.ManifestHash, rec.Dataset.FrozenAt = "FROZEN", &h, &t
 		s.saveDataset(rec)
@@ -533,4 +529,22 @@ func (s *Store) RolloutStats(ctx context.Context, tenantID, rolloutID string, co
 		st.Reasoning = &sum
 	}
 	return st, nil
+}
+
+func (s *Store) EvalIntents(ctx context.Context, tenantID, runID string) (map[string]domain.ActionIntent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureRunLocked(ctx, runID); err != nil {
+		return nil, err
+	}
+	if run, ok := s.runs[runID]; !ok || run.TenantID != tenantID {
+		return nil, domain.ErrNotFound
+	}
+	intents := map[string]domain.ActionIntent{}
+	for _, step := range sortedSteps(s.steps, runID) {
+		if in := s.stepIntentLocked(step.ID); in != nil {
+			intents[step.ID] = *in
+		}
+	}
+	return intents, nil
 }

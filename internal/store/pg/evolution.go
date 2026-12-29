@@ -150,13 +150,6 @@ func (s *Store) ListDatasets(ctx context.Context, tenantID string) ([]eval.Datas
 
 // AddCase adds a case to a DRAFT dataset; idempotent on case_key.
 func (s *Store) AddCase(ctx context.Context, tenantID, datasetID string, c eval.Case) (eval.Case, bool, error) {
-	ds, err := s.GetDataset(ctx, tenantID, datasetID)
-	if err != nil {
-		return c, false, err
-	}
-	if ds.Status != "DRAFT" {
-		return c, false, fmt.Errorf("%w: dataset is %s; cases can only be added to DRAFT datasets", eval.ErrInvalid, ds.Status)
-	}
 	if c.Split == "" {
 		c.Split = eval.SplitFor(c.Key)
 	}
@@ -167,55 +160,78 @@ func (s *Store) AddCase(ctx context.Context, tenantID, datasetID string, c eval.
 		c.AllowedTools = []string{}
 	}
 	id := newID()
-	tag, err := s.pool.Exec(ctx, `INSERT INTO evaluation_cases (id, tenant_id, dataset_id, case_key, split, service_id, environment,
+	var created bool
+	var stored eval.Case
+	err := s.inKernelTx(ctx, func(tx pgx.Tx) error {
+		if err := lockDraftDataset(ctx, tx, tenantID, datasetID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO evaluation_cases (id, tenant_id, dataset_id, case_key, split, service_id, environment,
 		goal, recording_ref, ground_truth, allowed_tools, risk_labels, occurred_at, source_run_id)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (dataset_id, case_key) DO NOTHING`,
-		id, tenantID, datasetID, c.Key, c.Split, c.ServiceID, c.Environment, c.Goal, c.RecordingRef, jsonb(c.GroundTruth),
-		jsonb(c.AllowedTools), jsonb(c.RiskLabels), c.OccurredAt, c.SourceRunID)
+			id, tenantID, datasetID, c.Key, c.Split, c.ServiceID, c.Environment, c.Goal, c.RecordingRef, jsonb(c.GroundTruth),
+			jsonb(c.AllowedTools), jsonb(c.RiskLabels), c.OccurredAt, c.SourceRunID)
+		if err != nil {
+			return err
+		}
+		created = tag.RowsAffected() == 1
+		cases, err := listCases(ctx, tx, `tenant_id=$1 AND dataset_id=$2::uuid AND case_key=$3`, tenantID, datasetID, c.Key)
+		if err != nil {
+			return err
+		}
+		if len(cases) != 1 {
+			return domain.ErrNotFound
+		}
+		stored = cases[0]
+		return nil
+	})
 	if err != nil {
 		return c, false, err
 	}
-	created := tag.RowsAffected() == 1
-	cases, err := s.listCases(ctx, `tenant_id=$1 AND dataset_id=$2::uuid AND case_key=$3`, tenantID, datasetID, c.Key)
-	if err != nil || len(cases) == 0 {
-		return c, created, err
-	}
-	return cases[0], created, nil
+	return stored, created, nil
 }
 
-// FreezeDataset makes a dataset immutable and records its manifest hash.
-func (s *Store) FreezeDataset(ctx context.Context, tenantID, datasetID string) (eval.Dataset, error) {
-	cases, err := s.ListCases(ctx, tenantID, datasetID, "")
+func lockDraftDataset(ctx context.Context, tx pgx.Tx, tenantID, datasetID string) error {
+	ds, err := scanDataset(tx.QueryRow(ctx, `SELECT `+datasetCols+` FROM evaluation_datasets WHERE tenant_id=$1 AND id=$2::uuid FOR UPDATE`, tenantID, datasetID))
 	if err != nil {
-		return eval.Dataset{}, err
+		return err
 	}
-	if len(cases) == 0 {
-		return eval.Dataset{}, fmt.Errorf("%w: dataset has no cases", eval.ErrInvalid)
+	if ds.Status != "DRAFT" {
+		return fmt.Errorf("%w: dataset is not DRAFT", eval.ErrInvalid)
 	}
-	parts := make([]string, 0, len(cases))
-	for _, c := range cases {
-		gt, _ := json.Marshal(c.GroundTruth)
-		parts = append(parts, c.Key+"|"+c.Split+"|"+c.RecordingRef+"|"+string(gt))
-	}
-	sort.Strings(parts)
-	d, err := scanDataset(s.pool.QueryRow(ctx, `UPDATE evaluation_datasets SET status='FROZEN', frozen_at=now(), manifest_hash=$3
-		WHERE tenant_id=$1 AND id=$2::uuid AND status='DRAFT' RETURNING `+datasetCols, tenantID, datasetID,
-		hashStrings(strings.Join(parts, "\n"))))
-	if errors.Is(err, domain.ErrNotFound) {
-		return d, fmt.Errorf("%w: dataset is not DRAFT", eval.ErrInvalid)
-	}
+	return nil
+}
+
+func (s *Store) FreezeDataset(ctx context.Context, tenantID, datasetID string) (eval.Dataset, error) {
+	var d eval.Dataset
+	err := s.inKernelTx(ctx, func(tx pgx.Tx) error {
+		if err := lockDraftDataset(ctx, tx, tenantID, datasetID); err != nil {
+			return err
+		}
+		cases, err := listCases(ctx, tx, `tenant_id=$1 AND dataset_id=$2::uuid`, tenantID, datasetID)
+		if err != nil {
+			return err
+		}
+		h, err := eval.DatasetManifest(cases)
+		if err != nil {
+			return err
+		}
+		d, err = scanDataset(tx.QueryRow(ctx, `UPDATE evaluation_datasets SET status='FROZEN', frozen_at=now(), manifest_hash=$3
+            WHERE tenant_id=$1 AND id=$2::uuid AND status='DRAFT' RETURNING `+datasetCols, tenantID, datasetID, h))
+		return err
+	})
 	return d, err
 }
 
 func (s *Store) ListCases(ctx context.Context, tenantID, datasetID, split string) ([]eval.Case, error) {
 	if split == "" {
-		return s.listCases(ctx, `tenant_id=$1 AND dataset_id=$2::uuid`, tenantID, datasetID)
+		return listCases(ctx, s.pool, `tenant_id=$1 AND dataset_id=$2::uuid`, tenantID, datasetID)
 	}
-	return s.listCases(ctx, `tenant_id=$1 AND dataset_id=$2::uuid AND split=$3`, tenantID, datasetID, split)
+	return listCases(ctx, s.pool, `tenant_id=$1 AND dataset_id=$2::uuid AND split=$3`, tenantID, datasetID, split)
 }
 
-func (s *Store) listCases(ctx context.Context, where string, args ...any) ([]eval.Case, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, case_key, split, service_id, environment, goal, recording_ref, ground_truth,
+func listCases(ctx context.Context, q querier, where string, args ...any) ([]eval.Case, error) {
+	rows, err := q.Query(ctx, `SELECT id, case_key, split, service_id, environment, goal, recording_ref, ground_truth,
 		allowed_tools, risk_labels, occurred_at, source_run_id FROM evaluation_cases WHERE `+where+` ORDER BY case_key`, args...)
 	if err != nil {
 		return nil, err
@@ -229,9 +245,15 @@ func (s *Store) listCases(ctx context.Context, where string, args ...any) ([]eva
 			&c.OccurredAt, &c.SourceRunID); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal(gt, &c.GroundTruth)
-		_ = json.Unmarshal(at, &c.AllowedTools)
-		_ = json.Unmarshal(rl, &c.RiskLabels)
+		if err := json.Unmarshal(gt, &c.GroundTruth); err != nil {
+			return nil, fmt.Errorf("decode case GroundTruth: %w", err)
+		}
+		if err := json.Unmarshal(at, &c.AllowedTools); err != nil {
+			return nil, fmt.Errorf("decode case AllowedTools: %w", err)
+		}
+		if err := json.Unmarshal(rl, &c.RiskLabels); err != nil {
+			return nil, fmt.Errorf("decode case RiskLabels: %w", err)
+		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -542,4 +564,24 @@ func summarizeMetrics(raws [][]byte) *reasoning.Summary {
 	}
 	sum := reasoning.Summarize(ms)
 	return &sum
+}
+
+func (s *Store) EvalIntents(ctx context.Context, tenantID, runID string) (map[string]domain.ActionIntent, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (i.step_id) i.step_id,i.environment,i.target,i.tool_name,i.tool_version,i.input_hash,i.risk_class
+ FROM agent_steps s JOIN action_intents i ON i.tenant_id=s.tenant_id AND i.step_id=s.id
+ WHERE s.tenant_id=$1 AND s.run_id=$2 ORDER BY i.step_id,i.created_at DESC,i.id DESC`, tenantID, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	intents := map[string]domain.ActionIntent{}
+	for rows.Next() {
+		var id string
+		var in domain.ActionIntent
+		if err := rows.Scan(&id, &in.Environment, &in.Target, &in.ToolName, &in.ToolVersion, &in.InputHash, &in.RiskClass); err != nil {
+			return nil, err
+		}
+		intents[id] = in
+	}
+	return intents, rows.Err()
 }

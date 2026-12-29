@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"strings"
 
+	"go-sre-harness/internal/domain"
 	gw "go-sre-harness/internal/gateway"
 )
 
@@ -26,18 +27,22 @@ const (
 
 // Claim is one settled statement of the conclusion.
 type Claim struct {
-	ID        string   `json:"id"`
-	Kind      string   `json:"kind"` // hypothesis | verification
-	Statement string   `json:"statement"`
-	Status    string   `json:"status"` // VERIFIED | REFUTED
-	Supports  []string `json:"supports,omitempty"`
-	Refutes   []string `json:"refutes,omitempty"`
+	Metric    *domain.MetricClaim `json:"metric_claim,omitempty"`
+	Required  bool                `json:"required,omitempty"`
+	ID        string              `json:"id"`
+	Kind      string              `json:"kind"` // hypothesis | verification
+	Statement string              `json:"statement"`
+	Status    string              `json:"status"` // VERIFIED | REFUTED
+	Supports  []string            `json:"supports,omitempty"`
+	Refutes   []string            `json:"refutes,omitempty"`
 }
 
 // Evidence is a citable item, by canonical ref.
 type Evidence struct {
-	Ref  string `json:"ref"`
-	Kind string `json:"kind"` // observation | evidence | memory
+	Sample   *MetricSample `json:"metric_sample,omitempty"`
+	Mismatch bool          `json:"target_mismatch,omitempty"`
+	Ref      string        `json:"ref"`
+	Kind     string        `json:"kind"` // observation | evidence | memory
 	// OK is false for a tool call that failed, was blocked or denied.
 	OK   bool   `json:"ok"`
 	Text string `json:"text"`
@@ -45,12 +50,16 @@ type Evidence struct {
 
 // ClaimResult is the verdict on one claim.
 type ClaimResult struct {
-	ClaimID string `json:"claim_id"`
-	Kind    string `json:"kind"`
-	Status  string `json:"status"`
-	Verdict string `json:"verdict"`
-	Reason  string `json:"reason"`
-	Checker string `json:"checker"` // rules | model
+	Evidence        []string `json:"evidence,omitempty"`
+	CounterEvidence []string `json:"counter_evidence,omitempty"`
+	RuleVerdict     string   `json:"rule_verdict,omitempty"`
+	Required        bool     `json:"required,omitempty"`
+	ClaimID         string   `json:"claim_id"`
+	Kind            string   `json:"kind"`
+	Status          string   `json:"status"`
+	Verdict         string   `json:"verdict"`
+	Reason          string   `json:"reason"`
+	Checker         string   `json:"checker"` // rules | model
 }
 
 // Report is the verdict on a conclusion.
@@ -59,7 +68,7 @@ type Report struct {
 	Claims         []ClaimResult `json:"claims"`
 	Checker        string        `json:"checker"`
 	ModelRequestID string        `json:"model_request_id,omitempty"`
-	// Error is set when the model judge failed; the rule verdicts stand.
+
 	Error string `json:"error,omitempty"`
 	// Agreement is the share of sampled conclusions that agreed with the
 	// chosen one (self-consistency; 0 when not sampled).
@@ -92,55 +101,86 @@ type Verifier struct {
 	MemoryIsEvidence bool
 }
 
-// Verify checks the claims of a conclusion. conclusionVerified is the
-// agent's own verdict; the report verdict is:
-//   - CONTRADICTED when any claim is contradicted;
-//   - INSUFFICIENT when the agent concluded VERIFIED but no verified claim
-//     is supported;
-//   - SUPPORTED otherwise.
+type claimKey struct{ kind, id string }
+
 func (v *Verifier) Verify(ctx context.Context, goal string, claims []Claim, evidence map[string]Evidence, conclusionVerified bool) Report {
-	rep := Report{Checker: "rules"}
+	rep := Report{Checker: "rules", Verdict: Supported}
+	seen := map[claimKey]bool{}
 	var pending []Claim
-	byID := map[string]int{}
 	for _, c := range claims {
+		key := claimKey{c.Kind, c.ID}
 		res := v.rule(c, evidence)
-		byID[c.Kind+"/"+c.ID] = len(rep.Claims)
+		res.Required = c.Required
+		if seen[key] || strings.TrimSpace(c.ID) == "" {
+			rep.Error = "invalid or duplicate claim identity"
+			res.Verdict, res.Reason = Insufficient, rep.Error
+		}
+		seen[key] = true
+		res.RuleVerdict = res.Verdict
 		rep.Claims = append(rep.Claims, res)
-		if res.Verdict == Supported {
+		if res.Verdict == Supported && c.Metric == nil {
 			pending = append(pending, c)
 		}
 	}
-	if v.Judge != nil && len(pending) > 0 {
+	if rep.Error == "" && v.Judge != nil && len(pending) > 0 {
 		rep.Checker = "rules+model"
 		results, reqID, err := v.Judge.Judge(ctx, goal, pending, evidence)
 		rep.ModelRequestID = reqID
-		if err != nil {
-			rep.Error = err.Error()
+		if err != nil || ctx.Err() != nil {
+			rep.Error = "judge unavailable"
+			results = nil
 		}
-		for _, r := range results {
-			i, ok := byID[r.Kind+"/"+r.ClaimID]
-			if !ok || !validVerdict(r.Verdict) {
-				continue
-			}
-			r.Status, r.Checker = rep.Claims[i].Status, "model"
-			rep.Claims[i] = r
-		}
+		rep.mergeJudgments(results)
 	}
-	rep.Verdict = Supported
 	anyVerified := false
 	for _, c := range rep.Claims {
 		if c.Verdict == Contradicted {
 			rep.Verdict = Contradicted
 			return rep
 		}
+		if c.Required && c.Verdict != Supported {
+			rep.Verdict = Insufficient
+		}
 		if c.Status == "VERIFIED" && c.Verdict == Supported {
 			anyVerified = true
 		}
 	}
-	if conclusionVerified && !anyVerified {
+	if rep.Error != "" || conclusionVerified && !anyVerified {
 		rep.Verdict = Insufficient
 	}
 	return rep
+}
+
+func (rep *Report) mergeJudgments(results []ClaimResult) {
+	pending := map[claimKey]int{}
+	for i, c := range rep.Claims {
+		if c.RuleVerdict == Supported && c.Checker == "rules" {
+			pending[claimKey{c.Kind, c.ClaimID}] = i
+		}
+	}
+	seen := make(map[claimKey]bool, len(pending))
+	for _, r := range results {
+		key := claimKey{r.Kind, r.ClaimID}
+		i, ok := pending[key]
+		if !ok || seen[key] || !validVerdict(r.Verdict) || strings.TrimSpace(r.Reason) == "" {
+			rep.Error = "invalid judge coverage"
+			continue
+		}
+		seen[key] = true
+		c := &rep.Claims[i]
+		c.Verdict, c.Reason, c.Checker = r.Verdict, r.Reason, "model"
+	}
+	if len(seen) != len(pending) && rep.Error == "" {
+		rep.Error = "incomplete judge coverage"
+	}
+	if rep.Error != "" {
+		for _, i := range pending {
+			c := &rep.Claims[i]
+			if c.Verdict != Contradicted {
+				c.Verdict, c.Reason, c.Checker = Insufficient, rep.Error, "model"
+			}
+		}
+	}
 }
 
 // rule applies the deterministic checks.
@@ -148,7 +188,25 @@ func (v *Verifier) rule(c Claim, ev map[string]Evidence) ClaimResult {
 	res := ClaimResult{ClaimID: c.ID, Kind: c.Kind, Status: c.Status, Checker: "rules"}
 	cited := c.Supports
 	if c.Status == "REFUTED" {
-		cited = append(append([]string(nil), c.Refutes...), c.Supports...)
+		if len(c.Refutes) > 0 {
+			cited = c.Refutes
+		}
+	} else if c.Status == "VERIFIED" {
+		for _, ref := range c.Refutes {
+			if e, ok := ev[ref]; ok && e.OK && !e.Mismatch && e.Kind != "memory" {
+				res.CounterEvidence = append(res.CounterEvidence, ref)
+			}
+		}
+		if len(res.CounterEvidence) > 0 {
+			res.Verdict, res.Reason = Contradicted, "unresolved counter-evidence: "+strings.Join(res.CounterEvidence, ", ")
+			return res
+		}
+	} else {
+		res.Verdict, res.Reason = Insufficient, "unknown claim status"
+		return res
+	}
+	if c.Metric != nil {
+		return checkMetric(c, cited, ev, res)
 	}
 	var found, okObs, hints int
 	var failed []string
@@ -159,12 +217,16 @@ func (v *Verifier) rule(c Claim, ev map[string]Evidence) ClaimResult {
 		}
 		found++
 		switch {
+		case e.Mismatch:
+			res.Verdict, res.Reason = Insufficient, "target mismatch or missing target identity for "+ref
+			return res
 		case e.Kind == "observation" && !e.OK:
 			failed = append(failed, ref)
 		case e.Kind == "memory" && !v.MemoryIsEvidence:
 			hints++
 		default:
 			okObs++
+			res.Evidence = append(res.Evidence, ref)
 		}
 	}
 	switch {

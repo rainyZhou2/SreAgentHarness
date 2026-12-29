@@ -457,7 +457,7 @@ func envDefaults(e Env) (File, error) {
 	p["embedder"] = one("hashing", nil)
 	p["memory_retriever"] = one("hybrid", map[string]any{"top_k": e.int("HARNESS_MEMORY_TOP_K", 5)})
 	p["strategy"] = one("llm", nil)
-	p["grader"] = one("substring", nil)
+	p["grader"] = one("grounded", nil)
 	p["job"] = plugin.Specs{
 		plugin.NewSpec("consolidator", map[string]any{"interval": e.dur("HARNESS_CONSOLIDATE_INTERVAL", 10*time.Second).String()}),
 		plugin.NewSpec("rollout_monitor", map[string]any{"interval": e.dur("HARNESS_ROLLOUT_MONITOR_INTERVAL", time.Minute).String()}),

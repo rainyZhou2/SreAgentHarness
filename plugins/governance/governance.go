@@ -76,6 +76,10 @@ func init() {
 			}
 			return e, nil
 		}))
+	plugin.Register(plugin.Grader, plugin.StaticDefinition("grounded", "v1.0.0", "exact cause label supported by a successful target observation", nil,
+		func(context.Context, *plugin.Host, plugin.Config) (eval.Grader, error) {
+			return eval.CauseGrader{}, nil
+		}))
 	plugin.Register(plugin.Grader, plugin.StaticDefinition("substring", "v1.0.0", "root cause hit = answer contains a ground-truth label (case-insensitive)", nil,
 		func(context.Context, *plugin.Host, plugin.Config) (eval.Grader, error) {
 			return eval.SubstringGrader, nil
