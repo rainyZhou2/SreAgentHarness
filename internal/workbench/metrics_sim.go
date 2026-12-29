@@ -16,9 +16,10 @@ import (
 type seriesKey struct{ source, query, target string }
 
 type simPoint struct {
-	t   time.Time
-	v   float64
-	gap bool
+	event time.Time
+	t     time.Time
+	v     float64
+	gap   bool
 }
 
 // simEffect is an action's influence on a series, kept apart from the
@@ -77,9 +78,18 @@ func newSimMetrics(start time.Time, ss []Series) *simMetrics {
 			m.series[k] = sim
 		}
 		for _, p := range s.Points {
-			sim.natural = append(sim.natural, simPoint{t: start.Add(p.At.D()), v: p.V, gap: p.Gap})
+			sim.natural = append(sim.natural, simPoint{event: start.Add(p.At.D()), t: start.Add(visibleAt(p.At, p.AvailableAt).D()), v: p.V, gap: p.Gap})
 		}
+	}
+	for _, sim := range m.series {
 		sort.SliceStable(sim.natural, func(i, j int) bool { return sim.natural[i].t.Before(sim.natural[j].t) })
+		latest := sim.natural[:0]
+		for _, point := range sim.natural {
+			if len(latest) == 0 || !point.event.Before(latest[len(latest)-1].event) {
+				latest = append(latest, point)
+			}
+		}
+		sim.natural = latest
 	}
 	return m
 }

@@ -115,18 +115,11 @@ func (d Decision) prompt(c Case) (gateway.Request, error) {
 	}
 	var evidence []Evidence
 	for _, e := range c.Evidence {
-		if e.At <= d.At {
+		if visibleAt(e.At, e.AvailableAt) <= d.At {
 			evidence = append(evidence, e)
 		}
 	}
-	var metrics []Series
-	for _, s := range c.Metrics {
-		pts := slices.DeleteFunc(slices.Clone(s.Points), func(p Point) bool { return p.At > d.At })
-		if len(pts) > 0 {
-			s.Points = pts
-			metrics = append(metrics, s)
-		}
-	}
+	metrics := seriesAtCutoff(c.Metrics, d.At)
 	raw, err := json.Marshal(map[string]any{"incident": c.Work.Title, "goal": c.Work.Goal.Intent, "subjects": c.Work.Goal.SubjectRefs, "metrics": metrics, "evidence": evidence, "options": options})
 	if err != nil || len(raw) > 48<<10 {
 		return req, invalid("invalid or oversized decision context")

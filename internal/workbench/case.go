@@ -94,17 +94,19 @@ type WorkSpec struct {
 
 // Signal is an event ingested at an offset (tenant and times are filled).
 type Signal struct {
-	At    cpkit.Duration    `json:"at,omitempty"`
-	Event eventing.Envelope `json:"event"`
+	AvailableAt *cpkit.Duration   `json:"available_at,omitempty"`
+	At          cpkit.Duration    `json:"at,omitempty"`
+	Event       eventing.Envelope `json:"event"`
 }
 
 // Fact is a world fact asserted at an offset.
 type Fact struct {
-	At        cpkit.Duration `json:"at,omitempty"`
-	Subject   string         `json:"subject"`
-	Predicate string         `json:"predicate"`
-	Value     string         `json:"value"`
-	Trust     string         `json:"trust,omitempty"` // default T2
+	AvailableAt *cpkit.Duration `json:"available_at,omitempty"`
+	At          cpkit.Duration  `json:"at,omitempty"`
+	Subject     string          `json:"subject"`
+	Predicate   string          `json:"predicate"`
+	Value       string          `json:"value"`
+	Trust       string          `json:"trust,omitempty"` // default T2
 	// Source names who reports the fact (default "bench"). Two sources
 	// reporting different values for one predicate is a conflict.
 	Source string `json:"source,omitempty"`
@@ -136,24 +138,26 @@ const (
 // Point is one metric value from an offset on. A Gap point starts a span
 // without data that lasts until the next point.
 type Point struct {
-	At  cpkit.Duration `json:"at"`
-	V   float64        `json:"v"`
-	Gap bool           `json:"gap,omitempty"`
+	AvailableAt *cpkit.Duration `json:"available_at,omitempty"`
+	At          cpkit.Duration  `json:"at"`
+	V           float64         `json:"v"`
+	Gap         bool            `json:"gap,omitempty"`
 }
 
 // Evidence is operator/telemetry evidence added to the primary Work.
 type Evidence struct {
-	At                cpkit.Duration `json:"at,omitempty"`
-	SourceType        string         `json:"source_type"`
-	SourceRef         string         `json:"source_ref"`
-	TrustTier         string         `json:"trust_tier"`
-	Summary           string         `json:"summary,omitempty"`
-	Quality           string         `json:"quality,omitempty"`
-	Relation          string         `json:"relation,omitempty"`
-	Kind              string         `json:"kind,omitempty"`
-	IndependenceGroup string         `json:"independence_group,omitempty"`
-	Supersedes        string         `json:"supersedes,omitempty"`
-	ContentHash       string         `json:"content_hash,omitempty"`
+	AvailableAt       *cpkit.Duration `json:"available_at,omitempty"`
+	At                cpkit.Duration  `json:"at,omitempty"`
+	SourceType        string          `json:"source_type"`
+	SourceRef         string          `json:"source_ref"`
+	TrustTier         string          `json:"trust_tier"`
+	Summary           string          `json:"summary,omitempty"`
+	Quality           string          `json:"quality,omitempty"`
+	Relation          string          `json:"relation,omitempty"`
+	Kind              string          `json:"kind,omitempty"`
+	IndependenceGroup string          `json:"independence_group,omitempty"`
+	Supersedes        string          `json:"supersedes,omitempty"`
+	ContentHash       string          `json:"content_hash,omitempty"`
 }
 
 // ScriptedRun answers the runs a stage starts. Runs for the same stage
@@ -476,4 +480,24 @@ func ParseCases(b []byte) ([]Case, error) {
 		}
 	}
 	return cs, nil
+}
+
+func visibleAt(at cpkit.Duration, available *cpkit.Duration) cpkit.Duration {
+	if available == nil {
+		return at
+	}
+	return max(at, *available)
+}
+
+func (s Signal) visibleAt(start time.Time) cpkit.Duration {
+	if start.IsZero() {
+		start = DefaultStart
+	}
+	at := visibleAt(s.At, s.AvailableAt)
+	for _, ts := range []time.Time{s.Event.OccurredAt, s.Event.ObservedAt, s.Event.ReceivedAt} {
+		if !ts.IsZero() {
+			at = max(at, cpkit.Duration(ts.Sub(start)))
+		}
+	}
+	return at
 }

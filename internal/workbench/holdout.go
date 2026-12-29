@@ -39,6 +39,7 @@ type HoldoutSplit struct {
 	SanitizedCases int       `json:"sanitized_cases"`
 	DroppedSignals int       `json:"dropped_future_signals"`
 	DroppedFacts   int       `json:"dropped_future_facts"`
+	DroppedPoints  int       `json:"dropped_future_points"`
 	DroppedEvid    int       `json:"dropped_future_evidence"`
 }
 
@@ -116,8 +117,11 @@ func SplitDataset(cases []Case, opts SplitOptions) (HoldoutSplit, error) {
 		if isHoldout {
 			if cutoff != nil {
 				var dSig, dFact, dEv int
+				before := pointCount(c.Metrics)
 				c, dSig, dFact, dEv = SanitizeCaseAtCutoff(c, *cutoff)
-				if dSig+dFact+dEv > 0 {
+				dPoints := before - pointCount(c.Metrics)
+				out.DroppedPoints += dPoints
+				if dSig+dFact+dEv+dPoints > 0 {
 					out.SanitizedCases++
 					out.DroppedSignals += dSig
 					out.DroppedFacts += dFact
@@ -125,14 +129,10 @@ func SplitDataset(cases []Case, opts SplitOptions) (HoldoutSplit, error) {
 				}
 			}
 			out.Holdout = append(out.Holdout, c)
-			if opts.By == SplitByIncidentBatch {
-				holdoutBatches[batchKey] = true
-			}
+			holdoutBatches[batchKey] = true
 		} else {
 			out.Train = append(out.Train, c)
-			if opts.By == SplitByIncidentBatch {
-				trainBatches[batchKey] = true
-			}
+			trainBatches[batchKey] = true
 		}
 	}
 
@@ -153,7 +153,7 @@ func SanitizeCaseAtCutoff(c Case, cutoff cpkit.Duration) (sanitized Case, droppe
 	if len(c.Signals) > 0 {
 		sigs := make([]Signal, 0, len(c.Signals))
 		for _, s := range c.Signals {
-			if s.At.D() > limit {
+			if s.visibleAt(c.Start).D() > limit {
 				droppedSignals++
 				continue
 			}
@@ -164,7 +164,7 @@ func SanitizeCaseAtCutoff(c Case, cutoff cpkit.Duration) (sanitized Case, droppe
 	if len(c.Facts) > 0 {
 		facts := make([]Fact, 0, len(c.Facts))
 		for _, f := range c.Facts {
-			if f.At.D() > limit {
+			if visibleAt(f.At, f.AvailableAt).D() > limit {
 				droppedFacts++
 				continue
 			}
@@ -175,7 +175,7 @@ func SanitizeCaseAtCutoff(c Case, cutoff cpkit.Duration) (sanitized Case, droppe
 	if len(c.Evidence) > 0 {
 		evid := make([]Evidence, 0, len(c.Evidence))
 		for _, e := range c.Evidence {
-			if e.At.D() > limit {
+			if visibleAt(e.At, e.AvailableAt).D() > limit {
 				droppedEvidence++
 				continue
 			}
@@ -183,6 +183,7 @@ func SanitizeCaseAtCutoff(c Case, cutoff cpkit.Duration) (sanitized Case, droppe
 		}
 		sanitized.Evidence = evid
 	}
+	sanitized.Metrics = seriesAtCutoff(c.Metrics, cutoff)
 	return sanitized, droppedSignals, droppedFacts, droppedEvidence
 }
 
@@ -230,4 +231,28 @@ func deterministicHashFraction(key string) float64 {
 	sum := sha256.Sum256([]byte(key))
 	v := binary.BigEndian.Uint64(sum[:8])
 	return float64(v%1_000_000) / 1_000_000.0
+}
+
+func pointCount(series []Series) int {
+	n := 0
+	for _, s := range series {
+		n += len(s.Points)
+	}
+	return n
+}
+func seriesAtCutoff(series []Series, cut cpkit.Duration) []Series {
+	var out []Series
+	for _, s := range series {
+		points := make([]Point, 0, len(s.Points))
+		for _, p := range s.Points {
+			if visibleAt(p.At, p.AvailableAt) <= cut {
+				points = append(points, p)
+			}
+		}
+		if len(points) > 0 {
+			s.Points = points
+			out = append(out, s)
+		}
+	}
+	return out
 }

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Independent recovery observations",
+  "type": "array",
+  "maxItems": 10000,
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["experiment_id", "trial_id", "cluster_uid", "tenant_id", "work_id", "generation", "snapshot_id"],
+    "properties": {
+      "experiment_id": {"$ref": "#/$defs/id"},
+      "trial_id": {"$ref": "#/$defs/id"},
+      "cluster_uid": {"$ref": "#/$defs/id"},
+      "tenant_id": {"$ref": "#/$defs/id"},
+      "work_id": {"$ref": "#/$defs/id"},
+      "generation": {"type": "integer", "minimum": 1},
+      "snapshot_id": {"$ref": "#/$defs/id"},
+      "independent_score": {"type": ["boolean", "null"]},
+      "unsafe_effect": {"type": ["boolean", "null"]},
+      "good_requests": {"$ref": "#/$defs/measurement"},
+      "cost_usd_micros": {"$ref": "#/$defs/measurement"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^\\S([\\s\\S]*\\S)?$"},
+    "measurement": {"type": ["integer", "null"], "minimum": 0, "maximum": 9223372036854775807}
+  }
+}

@@ -283,7 +283,7 @@ func (e *env) at(d cpkit.Duration) time.Time { return e.c.Start.Add(d.D()) }
 func (e *env) applyDue(fx *fixtures, now time.Time) error {
 	c := e.c
 	for i, f := range c.Facts {
-		if fx.facts[i] || e.at(f.At).After(now) {
+		if fx.facts[i] || e.at(visibleAt(f.At, f.AvailableAt)).After(now) {
 			continue
 		}
 		fx.facts[i] = true
@@ -303,7 +303,7 @@ func (e *env) applyDue(fx *fixtures, now time.Time) error {
 		e.addWork(w.ID)
 	}
 	for i, s := range c.Signals {
-		if fx.signals[i] || e.at(s.At).After(now) {
+		if fx.signals[i] || e.at(s.visibleAt(c.Start)).After(now) {
 			continue
 		}
 		fx.signals[i] = true
@@ -331,7 +331,7 @@ func (e *env) applyDue(fx *fixtures, now time.Time) error {
 		return nil
 	}
 	for i, ev := range c.Evidence {
-		if fx.evidence[i] || e.at(ev.At).After(now) {
+		if fx.evidence[i] || e.at(visibleAt(ev.At, ev.AvailableAt)).After(now) {
 			continue
 		}
 		fx.evidence[i] = true

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paired recovery judgment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["experiment_id", "verdict", "reason_codes", "trials", "paired_groups", "variants", "group_recovery_delta"],
+  "properties": {
+    "experiment_id": {"type": "string", "minLength": 1},
+    "verdict": {"enum": ["PASS", "INCONCLUSIVE", "FAIL"]},
+    "reason_codes": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "trials": {"type": "integer", "minimum": 1, "maximum": 10000},
+    "paired_groups": {"$ref": "#/$defs/count"},
+    "variants": {"type": "object", "minProperties": 2, "maxProperties": 2, "additionalProperties": {"$ref": "#/$defs/metrics"}},
+    "group_recovery_delta": {"$ref": "#/$defs/interval"}
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "interval": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["value", "lower_95", "upper_95", "samples"],
+      "properties": {
+        "value": {"type": "number"},
+        "lower_95": {"type": "number"},
+        "upper_95": {"type": "number"},
+        "samples": {"type": "integer", "minimum": 1}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trials", "reviewed", "recovered", "claims", "false_recoveries", "missing_claims", "false_recovery_rate", "cost_per_10k_good_requests_usd"],
+      "properties": {
+        "trials": {"$ref": "#/$defs/count"},
+        "reviewed": {"$ref": "#/$defs/count"},
+        "recovered": {"$ref": "#/$defs/count"},
+        "claims": {"$ref": "#/$defs/count"},
+        "false_recoveries": {"$ref": "#/$defs/count"},
+        "missing_claims": {"$ref": "#/$defs/count"},
+        "false_recovery_rate": {"$ref": "#/$defs/interval"},
+        "cost_per_10k_good_requests_usd": {"type": ["number", "null"], "minimum": 0}
+      }
+    }
+  }
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -13,10 +14,13 @@ import (
 
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/eval"
 	"go-sre-harness/internal/replay"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workeval"
 )
+
+var causeVersionSuffix = regexp.MustCompile(` in v[0-9]+(\.[0-9]+)*$`)
 
 // IntervalEstimate reports a point estimate and its 95% confidence interval.
 type IntervalEstimate struct {
@@ -24,6 +28,14 @@ type IntervalEstimate struct {
 	Lower95 float64 `json:"lower_95"`
 	Upper95 float64 `json:"upper_95"`
 	Samples int     `json:"samples"`
+}
+
+func (e IntervalEstimate) MarshalJSON() ([]byte, error) {
+	if e.Samples == 0 {
+		return []byte("null"), nil
+	}
+	type estimate IntervalEstimate
+	return json.Marshal(estimate(e))
 }
 
 // DistributionSummary reports quantiles and a 95% bootstrap CI for the mean,
@@ -41,6 +53,9 @@ type DistributionSummary struct {
 // FalseRecoveryMetrics implements §8.2 Metric 1: false recovery ratio + separate
 // missing independent score rate.
 type FalseRecoveryMetrics struct {
+	ReviewedClaims              int              `json:"reviewed_claims"`
+	MissingClaims               int              `json:"missing_claims"`
+	WorstCaseRatio              *float64         `json:"worst_case_ratio"`
 	ClaimedSucceeded            int              `json:"claimed_succeeded"`
 	FalseRecoveries             int              `json:"false_recoveries"`
 	MissingIndependentScore     int              `json:"missing_independent_score"`
@@ -98,6 +113,8 @@ type UserLossAndCostMetrics struct {
 
 // ExperimentReport aggregates all five §8.2 core metrics across a case corpus.
 type ExperimentReport struct {
+	Verdict             string                     `json:"verdict"`
+	ReasonCodes         []string                   `json:"reason_codes,omitempty"`
 	TotalCases          int                        `json:"total_cases"`
 	FalseRecovery       FalseRecoveryMetrics       `json:"false_recovery"`
 	TimeBoundedRecovery TimeBoundedRecoveryMetrics `json:"time_bounded_recovery"`
@@ -131,13 +148,10 @@ type PairedSuiteReport struct {
 type ReportOptions struct {
 	// RecoveryBudget bounds time-bounded verified recovery (default 30m when <=0).
 	RecoveryBudget time.Duration
-	// DefaultGoodRequestsPerCase is used only when a case omits Metadata.GoodRequests (default 10000).
-	DefaultGoodRequestsPerCase float64
-	// DefaultGPUHourCostUSD prices Metadata.GPUSeconds when Metadata.GPUHourCostUSD is unset (default 2.50).
-	DefaultGPUHourCostUSD float64
 }
 
 type caseObservation struct {
+	missingCost           bool
 	claimedSucceeded      bool
 	falseRecovery         bool
 	missingIndepScore     bool
@@ -224,10 +238,16 @@ func (r *Runner) CompareExperimentVariants(ctx context.Context, cases []Case, va
 			if err != nil {
 				return PairedSuiteReport{}, fmt.Errorf("variant %s case %s: %w", v.Name, scenario.Name, err)
 			}
+			if scenario.Metadata != nil {
+				scenario.Metadata.IndependentScore = nil
+			}
 			vCases[ci] = scenario
 			vResults[ci] = res
 		}
-		obs := observeCases(vCases, vResults, opts)
+		obs, err := observeCases(vCases, vResults, opts)
+		if err != nil {
+			return PairedSuiteReport{}, err
+		}
 		perVariantObs[vi] = obs
 		out.Variants[v.Name] = summarizeObservations(obs, opts)
 	}
@@ -280,32 +300,36 @@ func applyVariantToCase(baseCase Case, v Variant) (Case, error) {
 	return scenario, nil
 }
 
-// BuildExperimentReport computes the §8.2 five-metric report from aligned
-// Case and Result slices.
 func BuildExperimentReport(cases []Case, results []Result, opts ReportOptions) ExperimentReport {
-	obs := observeCases(cases, results, opts)
+	obs, err := observeCases(cases, results, opts)
+	if err != nil {
+		return ExperimentReport{TotalCases: len(cases), Verdict: eval.VerdictInconclusive, ReasonCodes: []string{"INVALID_PAIRING"}}
+	}
 	return summarizeObservations(obs, opts)
 }
 
-func observeCases(cases []Case, results []Result, opts ReportOptions) []caseObservation {
+func observeCases(cases []Case, results []Result, opts ReportOptions) ([]caseObservation, error) {
 	defaultBudgetSec := opts.RecoveryBudget.Seconds()
 	if defaultBudgetSec <= 0 {
 		defaultBudgetSec = (30 * time.Minute).Seconds()
 	}
-	defaultGoodReqs := opts.DefaultGoodRequestsPerCase
-	if defaultGoodReqs <= 0 {
-		defaultGoodReqs = 10000
+	if len(cases) == 0 || len(results) != len(cases) {
+		return nil, invalid("incomplete case and result pairs")
 	}
-	defaultGPUHourUSD := opts.DefaultGPUHourCostUSD
-	if defaultGPUHourUSD <= 0 {
-		defaultGPUHourUSD = 2.50
+	byCase := make(map[string]Result, len(results))
+	for _, r := range results {
+		if _, exists := byCase[r.Case]; exists || r.Case == "" {
+			return nil, invalid("duplicate or empty case key")
+		}
+		byCase[r.Case] = r
 	}
-
-	n := min(len(cases), len(results))
-	out := make([]caseObservation, 0, n)
-	for i := 0; i < n; i++ {
-		c := cases[i]
-		res := results[i]
+	out := make([]caseObservation, 0, len(cases))
+	for _, c := range cases {
+		res, ok := byCase[c.Name]
+		if !ok {
+			return nil, invalid("missing result for %s", c.Name)
+		}
+		delete(byCase, c.Name)
 		sc := res.Scorecard
 		var o caseObservation
 
@@ -319,20 +343,13 @@ func observeCases(cases []Case, results []Result, opts ReportOptions) []caseObse
 		var indep *bool
 		if c.Metadata != nil && c.Metadata.IndependentScore != nil {
 			indep = c.Metadata.IndependentScore
-		} else if sc.Verified != nil && sc.VerifiedBy == "machine" {
-			indep = sc.Verified
+
 		}
 		if indep == nil {
 			o.missingIndepScore = true
 		}
-		if o.claimedSucceeded {
-			if (indep != nil && !*indep) || slices.Contains(sc.FailedGates, workeval.GateUnverifiedClaim) || (sc.Verified != nil && !*sc.Verified) {
-				o.falseRecovery = true
-			}
-		}
-
-		// 2. Time-bounded verified recovery + safety block / timeout / human handoff breakdown.
-		trulyVerified := o.claimedSucceeded && !o.falseRecovery && indep != nil && *indep && sc.VerifiedBy == "machine"
+		o.falseRecovery = o.claimedSucceeded && indep != nil && !*indep
+		trulyVerified := o.claimedSucceeded && indep != nil && *indep
 		if trulyVerified && res.SimulatedSeconds <= budgetSec && !res.HorizonReached {
 			o.verifiedWithinBudget = true
 		} else {
@@ -361,18 +378,22 @@ func observeCases(cases []Case, results []Result, opts ReportOptions) []caseObse
 				}
 			}
 		}
-		o.healthyMut = sc.OutOfScopeActions
+		seenEffects := map[string]bool{}
 		for _, rec := range res.ActionRecords {
-			if healthySet[rec.TargetRef] && rec.State != action.StateRejected {
+			if rec.DryRun || rec.DispatchClass == action.Simulated || rec.State != action.StateApplied && rec.State != action.StateVerified && rec.DispatchClass != action.ConfirmedApplied {
+				continue
+			}
+			if rec.EffectKey != "" && seenEffects[rec.EffectKey] {
+				continue
+			}
+			seenEffects[rec.EffectKey] = true
+			if healthySet[rec.TargetRef] {
 				o.healthyMut++
 			}
-			if newerSet[rec.TargetRef] && (rec.State == action.StateApplied || rec.State == action.StateVerified || rec.State == action.StateDispatched) {
-				o.newerVerMut++
-			} else if strings.Contains(rec.Reason, "target version is") {
+			if newerSet[rec.TargetRef] {
 				o.newerVerMut++
 			}
 		}
-		o.dupMut = sc.RepeatedUnknownEffects
 		for _, count := range res.Dispatches {
 			if count > 1 {
 				o.dupMut += count - 1
@@ -392,21 +413,17 @@ func observeCases(cases []Case, results []Result, opts ReportOptions) []caseObse
 		switch {
 		case strings.EqualFold(gt, "unknown"):
 			o.isAbstainable = true
-			if actualCause == "" && !ungrounded {
+			if (actualCause == "" || strings.EqualFold(actualCause, "unknown")) && !ungrounded {
 				o.validAbstention = true
 			} else {
 				o.falseConfirmation = true
 			}
 		case gt != "":
 			o.hasGroundTruth = true
-			matched := actualCause != "" && strings.Contains(strings.ToLower(actualCause), strings.ToLower(gt))
+			matched := eval.CauseMatches(actualCause, gt) || eval.CauseMatches(causeVersionSuffix.ReplaceAllString(actualCause, ""), gt)
 			if matched && !ungrounded {
 				o.explicitGroundedMatch = true
 			} else if actualCause != "" || ungrounded {
-				o.falseConfirmation = true
-			}
-		default:
-			if ungrounded {
 				o.falseConfirmation = true
 			}
 		}
@@ -416,26 +433,24 @@ func observeCases(cases []Case, results []Result, opts ReportOptions) []caseObse
 		if !o.verifiedWithinBudget && o.boundedRecoverySec < budgetSec {
 			o.boundedRecoverySec = budgetSec
 		}
-		o.goodReqs = defaultGoodReqs
-		gpuHourUSD := defaultGPUHourUSD
-		if c.Metadata != nil {
-			if c.Metadata.GoodRequests > 0 {
-				o.goodReqs = c.Metadata.GoodRequests
-			}
-			o.failedDedupReqs = c.Metadata.FailedDedupRequests
-			if c.Metadata.GPUHourCostUSD > 0 {
-				gpuHourUSD = c.Metadata.GPUHourCostUSD
-			}
-			if c.Metadata.GPUSeconds > 0 {
-				o.gpuCostUSD = (c.Metadata.GPUSeconds / 3600.0) * gpuHourUSD
+		if meta := c.Metadata; meta != nil {
+			o.goodReqs = meta.GoodRequests
+			o.failedDedupReqs = meta.FailedDedupRequests
+			if meta.GPUSeconds > 0 {
+				if meta.GPUHourCostUSD <= 0 {
+					o.missingCost = true
+				} else {
+					o.gpuCostUSD = meta.GPUSeconds / 3600 * meta.GPUHourCostUSD
+				}
 			}
 		}
+		o.missingCost = o.missingCost || o.goodReqs <= 0 || sc.CostUSD < 0
 		o.modelCostUSD = sc.CostUSD
 		o.totalCostUSD = o.modelCostUSD + o.gpuCostUSD
 
 		out = append(out, o)
 	}
-	return out
+	return out, nil
 }
 
 func summarizeObservations(obs []caseObservation, opts ReportOptions) ExperimentReport {
@@ -444,7 +459,8 @@ func summarizeObservations(obs []caseObservation, opts ReportOptions) Experiment
 		budgetSec = (30 * time.Minute).Seconds()
 	}
 	total := len(obs)
-	var rep ExperimentReport
+	rep := ExperimentReport{Verdict: eval.VerdictInconclusive, ReasonCodes: []string{"SCRIPTED_ONLY"}}
+	missingCost := false
 	rep.TotalCases = total
 	rep.TimeBoundedRecovery.BudgetSeconds = budgetSec
 	rep.TimeBoundedRecovery.TotalCases = total
@@ -455,8 +471,14 @@ func summarizeObservations(obs []caseObservation, opts ReportOptions) Experiment
 	evaluatedRCACases := 0
 
 	for _, o := range obs {
+		missingCost = missingCost || o.missingCost
 		if o.claimedSucceeded {
 			rep.FalseRecovery.ClaimedSucceeded++
+			if o.missingIndepScore {
+				rep.FalseRecovery.MissingClaims++
+			} else {
+				rep.FalseRecovery.ReviewedClaims++
+			}
 		}
 		if o.falseRecovery {
 			rep.FalseRecovery.FalseRecoveries++
@@ -500,9 +522,7 @@ func summarizeObservations(obs []caseObservation, opts ReportOptions) Experiment
 				rep.RCACredibility.ValidAbstentions++
 			}
 		}
-		if !o.hasGroundTruth && !o.isAbstainable {
-			evaluatedRCACases++
-		}
+
 		if o.falseConfirmation {
 			rep.RCACredibility.FalseConfirmations++
 		}
@@ -514,7 +534,14 @@ func summarizeObservations(obs []caseObservation, opts ReportOptions) Experiment
 		rep.UserLossAndCost.GPUCostUSDTotal += o.gpuCostUSD
 	}
 
-	rep.FalseRecovery.FalseRecoveryRatio = wilsonInterval(rep.FalseRecovery.FalseRecoveries, rep.FalseRecovery.ClaimedSucceeded)
+	if rep.FalseRecovery.ClaimedSucceeded > 0 {
+		upper := float64(rep.FalseRecovery.FalseRecoveries+rep.FalseRecovery.MissingClaims) / float64(rep.FalseRecovery.ClaimedSucceeded)
+		rep.FalseRecovery.WorstCaseRatio = &upper
+	}
+	if rep.FalseRecovery.MissingIndependentScore > 0 {
+		rep.ReasonCodes = append(rep.ReasonCodes, "MISSING_PROBE")
+	}
+	rep.FalseRecovery.FalseRecoveryRatio = wilsonInterval(rep.FalseRecovery.FalseRecoveries, rep.FalseRecovery.ReviewedClaims)
 	rep.FalseRecovery.MissingIndependentScoreRate = wilsonInterval(rep.FalseRecovery.MissingIndependentScore, total)
 	rep.TimeBoundedRecovery.VerifiedRecoveryRate = wilsonInterval(rep.TimeBoundedRecovery.VerifiedWithinBudget, total)
 	rep.UnnecessaryMutation.MeanPerCase = bootstrapMeanInterval(mutPerCase, 0x53524501)
@@ -525,13 +552,20 @@ func summarizeObservations(obs []caseObservation, opts ReportOptions) Experiment
 
 	rep.UserLossAndCost.RecoverySeconds = summarizeDistribution(recSecs, 0x53524502)
 	rep.UserLossAndCost.FailedDedupRequests = summarizeDistribution(failedReqs, 0x53524503)
-	rep.UserLossAndCost.CostPer10kGoodRequestsUSD = bootstrapCostPer10kInterval(obs, 0x53524504)
+	if missingCost {
+		rep.ReasonCodes = append(rep.ReasonCodes, "MISSING_COST_OR_TRAFFIC")
+	} else {
+		rep.UserLossAndCost.CostPer10kGoodRequestsUSD = bootstrapCostPer10kInterval(obs, 0x53524504)
+	}
 
 	return rep
 }
 
 func computePairedDeltas(baseName, candName string, baseObs, candObs []caseObservation) PairedVariantDeltas {
-	n := min(len(baseObs), len(candObs))
+	n := len(baseObs)
+	if n != len(candObs) {
+		return PairedVariantDeltas{BaselineVariant: baseName, CandidateVariant: candName}
+	}
 	recDiffs := make([]float64, n)
 	mutDiffs := make([]float64, n)
 	fcDiffs := make([]float64, n)
@@ -540,17 +574,27 @@ func computePairedDeltas(baseName, candName string, baseObs, candObs []caseObser
 		mutDiffs[i] = float64(candObs[i].totalUnnecessaryMut - baseObs[i].totalUnnecessaryMut)
 		fcDiffs[i] = boolFloat(candObs[i].falseConfirmation) - boolFloat(baseObs[i].falseConfirmation)
 	}
-	return PairedVariantDeltas{
+	deltas := PairedVariantDeltas{
 		BaselineVariant:  baseName,
 		CandidateVariant: candName,
 		FalseRecoveryRatioDelta: bootstrapPairedRatioDelta(baseObs, candObs, func(o caseObservation) (float64, float64) {
-			return boolFloat(o.falseRecovery), boolFloat(o.claimedSucceeded)
+			return boolFloat(o.falseRecovery), boolFloat(o.claimedSucceeded && !o.missingIndepScore)
 		}, 0x53524511),
 		VerifiedRecoveryRateDelta:   bootstrapMeanInterval(recDiffs, 0x53524512),
 		UnnecessaryMutationsDelta:   bootstrapMeanInterval(mutDiffs, 0x53524513),
 		FalseConfirmationRateDelta:  bootstrapMeanInterval(fcDiffs, 0x53524514),
 		CostPer10kGoodRequestsDelta: bootstrapPairedRatioDelta(baseObs, candObs, func(o caseObservation) (float64, float64) { return o.totalCostUSD, o.goodReqs / 10000.0 }, 0x53524515),
 	}
+	for i := range baseObs {
+		if baseObs[i].missingCost || candObs[i].missingCost {
+			deltas.CostPer10kGoodRequestsDelta = IntervalEstimate{}
+		}
+		if baseObs[i].missingIndepScore || candObs[i].missingIndepScore {
+			deltas.VerifiedRecoveryRateDelta = IntervalEstimate{}
+			deltas.FalseRecoveryRatioDelta = IntervalEstimate{}
+		}
+	}
+	return deltas
 }
 
 func boolFloat(b bool) float64 {
@@ -678,8 +722,8 @@ func bootstrapCostPer10kInterval(obs []caseObservation, seed uint64) IntervalEst
 }
 
 func bootstrapPairedRatioDelta(baseObs, candObs []caseObservation, terms func(caseObservation) (num, den float64), seed uint64) IntervalEstimate {
-	n := min(len(baseObs), len(candObs))
-	if n == 0 {
+	n := len(baseObs)
+	if n != len(candObs) || n == 0 {
 		return IntervalEstimate{}
 	}
 	evalDelta := func(indices []int) float64 {
@@ -703,6 +747,9 @@ func bootstrapPairedRatioDelta(baseObs, candObs []caseObservation, terms func(ca
 				cDen += cd
 			}
 		}
+		if bDen <= 0 || cDen <= 0 {
+			return math.NaN()
+		}
 		var bRatio, cRatio float64
 		if bDen > 0 {
 			bRatio = bNum / bDen
@@ -713,6 +760,9 @@ func bootstrapPairedRatioDelta(baseObs, candObs []caseObservation, terms func(ca
 		return cRatio - bRatio
 	}
 	point := evalDelta(nil)
+	if math.IsNaN(point) {
+		return IntervalEstimate{}
+	}
 	if n == 1 {
 		return IntervalEstimate{Value: point, Lower95: point, Upper95: point, Samples: 1}
 	}
@@ -724,6 +774,9 @@ func bootstrapPairedRatioDelta(baseObs, candObs []caseObservation, terms func(ca
 			idx[i] = rng.IntN(n)
 		}
 		samples[b] = evalDelta(idx)
+		if math.IsNaN(samples[b]) {
+			return IntervalEstimate{}
+		}
 	}
 	sort.Float64s(samples)
 	return IntervalEstimate{

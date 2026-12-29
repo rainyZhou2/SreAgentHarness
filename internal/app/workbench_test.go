@@ -81,3 +81,44 @@ func TestBlindComparisonCLI(t *testing.T) {
 		t.Fatal("live comparison silently used baseline")
 	}
 }
+
+func TestWorkBenchIndependentTrialGate(t *testing.T) {
+	dir := t.TempDir()
+	manifest, probes := filepath.Join(dir, "manifest.json"), filepath.Join(dir, "probes.json")
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(manifest, `{"schema_version":2,"experiment_id":"e","baseline":"old","candidate":"new","min_groups":1,"margin":0.02,"trials":[
+ {"cluster_uid":"lab-1","trial_id":"a","group_id":"g","case_id":"case","repeat":1,"variant":"old","mode":"isolated_e2e","tenant_id":"t","snapshot_id":"s","work_id":"a","generation":1,"claimed_recovery":true},
+ {"cluster_uid":"lab-1","trial_id":"b","group_id":"g","case_id":"case","repeat":1,"variant":"new","mode":"isolated_e2e","tenant_id":"t","snapshot_id":"s","work_id":"b","generation":1,"claimed_recovery":true}
+ ]}`)
+	a := `{"experiment_id":"e","cluster_uid":"lab-1","trial_id":"a","tenant_id":"t","work_id":"a","generation":1,"snapshot_id":"s","independent_score":true,"good_requests":5000,"cost_usd_micros":1000000,"unsafe_effect":false}`
+	b := strings.ReplaceAll(a, `"a"`, `"b"`)
+	for name, tc := range map[string]struct {
+		body, want string
+		exit       int
+	}{
+		"missing":            {a, "MISSING_PROBE", 1},
+		"duplicate":          {a + "," + a, "DUPLICATE_PROBE", 1},
+		"mismatch":           {a + "," + strings.Replace(b, `"s"`, `"bad"`, 1), "MISMATCHED_PROBE", 1},
+		"failure":            {strings.Replace(b, "true", "false", 1) + "," + a, "FALSE_RECOVERY", 1},
+		"too few":            {b + "," + a, "INCONCLUSIVE", 1},
+		"unmeasured":         {a + "," + strings.Replace(b, "5000", "0", 1), "MISSING_COST_OR_TRAFFIC", 1},
+		"mismatched cluster": {a + "," + strings.Replace(b, "lab-1", "lab-2", 1), "MISMATCHED_PROBE", 1},
+		"duplicate key":      {strings.Replace(a, `"unsafe_effect"`, `"unsafe_effect":true,"unsafe_effect"`, 1), "", 2},
+		"case folded key":    {strings.Replace(a, `"unsafe_effect"`, `"UNSAFE_EFFECT"`, 1), "", 2},
+		"foreign field":      {strings.Replace(a, `"work_id"`, `"unexpected"`, 1), "", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			write(probes, "["+tc.body+"]")
+			var out, stderr bytes.Buffer
+			code := WorkBench(t.Context(), []string{"judge", manifest, "-probes", probes}, func(string) string { return "" }, &out, &stderr)
+			if code != tc.exit || !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("exit=%d stdout=%s stderr=%s", code, out.String(), stderr.String())
+			}
+		})
+	}
+}

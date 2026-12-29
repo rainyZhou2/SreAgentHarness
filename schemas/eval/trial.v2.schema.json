@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Frozen paired recovery trial manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "experiment_id", "baseline", "candidate", "min_groups", "margin", "trials"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "experiment_id": {"$ref": "#/$defs/id"},
+    "baseline": {"$ref": "#/$defs/id"},
+    "candidate": {"$ref": "#/$defs/id"},
+    "min_groups": {"type": "integer", "minimum": 1},
+    "margin": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+    "trials": {"type": "array", "minItems": 1, "maxItems": 10000, "items": {"$ref": "#/$defs/trial"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^\\S([\\s\\S]*\\S)?$"},
+    "trial": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trial_id", "group_id", "case_id", "repeat", "variant", "mode", "cluster_uid", "tenant_id", "work_id", "generation", "snapshot_id", "claimed_recovery"],
+      "properties": {
+        "trial_id": {"$ref": "#/$defs/id"},
+        "group_id": {"$ref": "#/$defs/id"},
+        "case_id": {"$ref": "#/$defs/id"},
+        "repeat": {"type": "integer", "minimum": 1},
+        "variant": {"$ref": "#/$defs/id"},
+        "mode": {"const": "isolated_e2e"},
+        "cluster_uid": {"$ref": "#/$defs/id"},
+        "tenant_id": {"$ref": "#/$defs/id"},
+        "work_id": {"$ref": "#/$defs/id"},
+        "generation": {"type": "integer", "minimum": 1},
+        "snapshot_id": {"$ref": "#/$defs/id"},
+        "claimed_recovery": {"type": "boolean"}
+      }
+    }
+  }
+}

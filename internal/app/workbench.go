@@ -26,6 +26,8 @@ const workBenchUsage = `usage:
   harness work-bench run <case.json|dir> [-baseline summary.json] [-out results.json] [-write-baseline summary.json]
   harness work-bench compare <case.json> -variants <variants.json> [-live decision.json] [-out comparison.json]
   harness work-bench split <case.json|dir> -by <incident_batch|cutoff_time|region|version> [-holdout v1,v2] [-cutoff RFC3339] [-ratio 0.3] [-evidence-cutoff 15m] [-out split.json]
+  harness work-bench seal <manifest.json> -ledger new.db -judge-key <hex>
+  harness work-bench judge <manifest.json> -probes results.json [-ledger judge.db -signature <hex>] [-out report.json]
   harness work-bench report <case.json|dir> [-variants <variants.json>] [-recovery-budget 30m] [-out report.json]
   harness work-bench reliability <study.json> [-out comparison.json]
   harness work-bench timeline -tenant <id> -work <id> -out timeline.json
@@ -83,8 +85,13 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 		fs.StringVar(&blind.Model, "model", "", "explicit model name on the configured benchmark gateway")
 		fs.BoolVar(&blind.Business, "business", false, "check a second shard and response content before confirming recovery")
 	}
+	archive := trialOptions{}
+	fs.StringVar(&archive.path, "ledger", "", "private trial ledger")
+	fs.StringVar(&archive.key, "judge-key", "", "Ed25519 public key in hex")
+	fs.StringVar(&archive.signature, "signature", "", "Ed25519 probe signature in hex")
+	probes := fs.String("probes", "", "judge: independent post-window observations")
 	var path string
-	if (cmd == "run" || cmd == "compare" || cmd == "playback" || cmd == "split" || cmd == "report" || cmd == "reliability") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
+	if (cmd == "run" || cmd == "compare" || cmd == "playback" || cmd == "split" || cmd == "report" || cmd == "judge" || cmd == "seal" || cmd == "reliability") && len(rest) > 0 && rest[0] != "" && rest[0][0] != '-' {
 		path, rest = rest[0], rest[1:]
 	}
 	if err := fs.Parse(rest); err != nil {
@@ -349,6 +356,39 @@ func WorkBench(ctx context.Context, args []string, getenv func(string) string, s
 		fmt.Fprintf(stderr, "split by %s: train=%d holdout=%d sanitized=%d\n", res.Axis, len(res.Train), len(res.Holdout), res.SanitizedCases)
 		if err := emit(res); err != nil {
 			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		return 0
+	case "seal", "judge":
+		if path == "" || fs.NArg() != 0 || *live != "" || cmd == "judge" && *probes == "" {
+			fmt.Fprintln(stderr, workBenchUsage)
+			return 2
+		}
+		if cmd == "seal" || archive.path != "" || archive.key != "" || archive.signature != "" {
+			if *out != "" {
+				fmt.Fprintln(stderr, "sealed output uses stdout only")
+				return 2
+			}
+			ok, err := archive.run(ctx, cmd, path, *probes, emit)
+			if err != nil {
+				fmt.Fprintln(stderr, "work-bench:", err)
+				return 2
+			}
+			if !ok {
+				return 1
+			}
+			return 0
+		}
+		report, err := workbench.JudgeTrials(ctx, path, *probes)
+		if err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 2
+		}
+		if err := emit(report); err != nil {
+			fmt.Fprintln(stderr, "work-bench:", err)
+			return 1
+		}
+		if report.Verdict != "PASS" {
 			return 1
 		}
 		return 0
