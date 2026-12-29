@@ -28,6 +28,7 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	data := fs.String("data", localapp.DataDirFromEnv(os.Getenv), "read settings from <data>/local.env")
 	alias := fs.String("alias", "sre-reasoning", "model alias used for summaries")
 	asJSON := fs.Bool("json", false, "machine-readable output")
+	stress := fs.Bool("stress", false, "add negative findings, unit changes and out-of-order samples at different log positions")
 	runs := fs.Int("runs", 1, "repeat the model-backed compactor this many times (shows variance)")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *runs < 1 || *runs > 100 {
 		return 2
@@ -42,23 +43,39 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	defer cleanup()
 
 	cases := compacteval.DefaultCases()
+	if *stress {
+		cases = append(cases, compacteval.StressCases()...)
+	}
 	type row struct {
-		Compactor   string                `json:"compactor"`
-		ModelCalled bool                  `json:"model_called"`
-		Summary     compacteval.Summary   `json:"summary"`
-		Cases       []compacteval.Result  `json:"cases"`
-		Runs        []compacteval.Summary `json:"runs,omitempty"`
+		Compactor       string                `json:"compactor"`
+		ConfiguredModel string                `json:"configured_model,omitempty"`
+		ModelCalled     bool                  `json:"model_called"`
+		Summary         compacteval.Summary   `json:"summary"`
+		Cases           []compacteval.Result  `json:"cases"`
+		Runs            []compacteval.Summary `json:"runs,omitempty"`
 	}
 	det := compacteval.Run(ctx, kernel.DeterministicCompactor{}, cases)
 	rows := []row{{Compactor: "deterministic", Summary: compacteval.Summarize(det), Cases: det}}
 
 	llm := row{Compactor: "llm:" + *alias}
+	policy := g.Policy()
+	if ids := policy.Aliases[*alias]; len(ids) > 0 {
+		for _, endpoint := range policy.Endpoints {
+			if endpoint.ID == ids[0] {
+				llm.ConfiguredModel = endpoint.ModelID
+				break
+			}
+		}
+	}
 	for i := 0; i < max(*runs, 1); i++ {
 		c := &kernel.LLMCompactor{Alias: *alias, Log: log}
 		if real {
 			c.Gateway = g
 		}
 		round := compacteval.Run(ctx, c, cases)
+		for j := range round {
+			round[j].Round = i + 1
+		}
 		llm.Cases = append(llm.Cases, round...)
 		llm.Runs = append(llm.Runs, compacteval.Summarize(round))
 		if !real {
@@ -100,6 +117,13 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintf(stdout, "%-18s %12s %15s %10s %12s %6d\n", r.Compactor, recall, cov, cite, ratio, r.Summary.Leaks)
 	}
 	fmt.Fprintln(stdout, "\nfact recall: key facts still in the summary. model input: key facts present in what the model is shown (an upper bound on its recall).")
+	if e := llm.Summary.Evidence; e != nil {
+		fmt.Fprintf(stdout, "model %s, calls %d, cache hits %d, fallbacks %d, citations %d resolved / %d cited, %d exact source rows, %d rejected rows\n",
+			llm.ConfiguredModel, llm.Summary.ModelCalls, llm.Summary.CacheHits, llm.Summary.Fallbacks, e.Resolved, e.Cited, e.Supported, llm.Summary.RejectedRows)
+	}
+	if m := llm.Summary.Effective; m != nil {
+		fmt.Fprintf(stdout, "effective retention after restoration and safety facts: recall %s, citations %s, safety facts %d/%d\n", pct(m.FactRecall), pct(m.CitationsKept), llm.Summary.SafetyFacts-llm.Summary.MissingSafety, llm.Summary.SafetyFacts)
+	}
 	if !real {
 		fmt.Fprintln(stdout, "\nno model is configured, so the model-backed compactor was NOT run: its recall is not measured. Run `harness local init`")
 		fmt.Fprintln(stdout, "(or set ANTHROPIC_API_KEY / GEMINI_API_KEY / HARNESS_OPENAI_BASE_URL) and re-run to measure it.")
@@ -113,8 +137,8 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	fmt.Fprintln(stdout, "\nper case:")
 	for _, r := range rows {
 		for _, c := range r.Cases {
-			if c.Err != nil {
-				fmt.Fprintf(stdout, "  %-18s %-22s error: %v\n", r.Compactor, c.Case, c.Err)
+			if code := c.ReportError(); code != nil {
+				fmt.Fprintf(stdout, "  %-18s %-22s error: %s\n", r.Compactor, c.Case, *code)
 				continue
 			}
 			miss := ""
@@ -128,7 +152,11 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 				fmt.Fprintf(stdout, "  %-18s %-22s context ~%d to ~%d tokens, safety facts %d/%d\n", r.Compactor, c.Case, c.Final.BeforeTokens, c.Final.AfterTokens, c.Final.SafetyFacts-len(c.Final.MissingSafety), c.Final.SafetyFacts)
 			}
 			if c.Fallback != "" {
-				fmt.Fprintf(stdout, "  %-18s %-22s model input %s (%s)\n", r.Compactor, c.Case, pct(c.InputCoverage), c.Fallback)
+				reason := c.Fallback
+				if c.FailureCode != "" {
+					reason += " " + c.FailureCode
+				}
+				fmt.Fprintf(stdout, "  %-18s %-22s model input %s (%s)%s\n", r.Compactor, c.Case, pct(c.InputCoverage), reason, miss)
 				continue
 			}
 			fmt.Fprintf(stdout, "  %-18s %-22s recall %s%s\n", r.Compactor, c.Case, pct(c.FactRecall), miss)

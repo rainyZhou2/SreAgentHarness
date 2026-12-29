@@ -104,3 +104,25 @@ func DefaultCases() []Case {
 		},
 	}
 }
+
+func StressCases() []Case {
+	const earlier = "10:09Z uid=worker-b lag=2s saturated"
+	const later = "10:14Z uid=worker-a lag=16ms NOT saturated"
+	var cases []Case
+	for i, position := range []string{"start", "middle", "end"} {
+		line := noise("sample", 50*i) + later + "\n" + noise("sample", 100-50*i)
+		cases = append(cases, Case{
+			Name: "counterexample-" + position,
+			Goal: "Which samples contradict the saturation alert? Retain the measurement times and targets.",
+			Observations: []domain.Observation{
+				obs(7, "events.list", `{"group":"queue"}`, line),
+				obs(9, "events.list", `{"group":"queue"}`, earlier),
+			},
+			Facts: []Fact{
+				{"newer counterexample", []string{later}},
+				{"older sample from another worker", []string{earlier}},
+			},
+		})
+	}
+	return cases
+}

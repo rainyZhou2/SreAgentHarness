@@ -122,11 +122,15 @@ func (c DeterministicCompactor) Compact(_ context.Context, in CompactInput) (str
 			flags = untrusted.Scan(body)
 		}
 		if len(flags) > 0 {
-			fmt.Fprintf(&b, " [%s; excerpt withheld, see step %d output]", untrusted.FlagNote(flags), o.StepSeq)
+			note := "injection_suspected"
+			if !c.Salient {
+				note = untrusted.FlagNote(flags)
+			}
+			fmt.Fprintf(&b, " [%s; excerpt withheld, see step %d output]", note, o.StepSeq)
 			body = ""
 		}
 		if c.Salient {
-			body = salientExcerpt(body, max)
+			body = compactRow(salientExcerpt(body, max))
 		} else {
 			if d := jsonDigest(body, max); d != "" {
 				body = d
@@ -137,11 +141,15 @@ func (c DeterministicCompactor) Compact(_ context.Context, in CompactInput) (str
 			fmt.Fprintf(&b, ": %s", body)
 		}
 		if o.Note != "" {
-			fmt.Fprintf(&b, " (note: %s)", o.Note)
+			fmt.Fprintf(&b, " (note: %s)", compactRow(o.Note))
 		}
 		b.WriteString("\n")
 	}
 	return b.String(), nil
+}
+
+func compactRow(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r", " "), "\n", " | ")
 }
 
 const safetyHeader = "Safety-relevant facts (never repeat a denied action; executed actions already took effect):"

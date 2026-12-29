@@ -48,11 +48,18 @@ type Case struct {
 
 // Result is the measurement of one compactor on one case.
 type Result struct {
-	Final         *FinalContext `json:"assembled_context,omitempty"`
-	ModelCalled   bool          `json:"model_called,omitempty"`
-	CacheHit      bool          `json:"cache_hit,omitempty"`
-	Fallback      string        `json:"fallback_reason,omitempty"`
-	Restored      *Retention    `json:"after_reference_restore,omitempty"`
+	Final         *FinalContext          `json:"assembled_context,omitempty"`
+	Round         int                    `json:"round,omitempty"`
+	Raw           string                 `json:"raw_summary,omitempty"`
+	Call          *kernel.CompactionCall `json:"model_call,omitempty"`
+	FailureCode   string                 `json:"failure_code,omitempty"`
+	RejectedRows  int                    `json:"rejected_rows,omitempty"`
+	Evidence      *CitationEvidence      `json:"raw_evidence,omitempty"`
+	Effective     *Retention             `json:"effective_retention,omitempty"`
+	ModelCalled   bool                   `json:"model_called,omitempty"`
+	CacheHit      bool                   `json:"cache_hit,omitempty"`
+	Fallback      string                 `json:"fallback_reason,omitempty"`
+	Restored      *Retention             `json:"after_reference_restore,omitempty"`
 	Case          string
 	InputBytes    int
 	SummaryBytes  int
@@ -113,6 +120,38 @@ type Retention struct {
 	CitationsKept float64
 }
 
+type CitationEvidence struct {
+	Cited     int
+	Resolved  int
+	Supported int
+}
+
+// Support is conservative: the complete cited row must match the input.
+func citationEvidence(text, digest string, cs Case) *CitationEvidence {
+	wanted := make(map[string]bool)
+	for _, o := range cs.Observations {
+		wanted[cognitive.ObsPartRef(o.StepSeq, o.Part)] = true
+	}
+	rows := make(map[string]bool)
+	for _, line := range strings.Split(digest, "\n") {
+		rows[strings.TrimPrefix(strings.TrimSpace(line), "- ")] = true
+	}
+	e := &CitationEvidence{}
+	for _, line := range strings.Split(text, "\n") {
+		row := strings.TrimPrefix(strings.TrimSpace(line), "- ")
+		for _, ref := range refRe.FindAllString(row, -1) {
+			e.Cited++
+			if wanted[ref] {
+				e.Resolved++
+				if strings.HasPrefix(row, ref+" ") && rows[row] {
+					e.Supported++
+				}
+			}
+		}
+	}
+	return e
+}
+
 func measure(text string, cs Case) (Retention, []string) {
 	score, missing := recall(text, cs.Facts)
 	want := map[string]bool{}
@@ -134,10 +173,11 @@ func measure(text string, cs Case) (Retention, []string) {
 }
 
 type FinalContext struct {
-	BeforeTokens  int64    `json:"before_token_estimate"`
-	AfterTokens   int64    `json:"after_token_estimate"`
-	SafetyFacts   int      `json:"safety_facts"`
-	MissingSafety []string `json:"missing_safety,omitempty"`
+	FullContext   Retention `json:"before_retention"`
+	BeforeTokens  int64     `json:"before_token_estimate"`
+	AfterTokens   int64     `json:"after_token_estimate"`
+	SafetyFacts   int       `json:"safety_facts"`
+	MissingSafety []string  `json:"missing_safety,omitempty"`
 }
 
 func measureContext(cs Case, summary string) *FinalContext {
@@ -146,10 +186,20 @@ func measureContext(cs Case, summary string) *FinalContext {
 	for _, obs := range cs.Observations {
 		in.StepSeq = max(in.StepSeq, obs.StepSeq+1)
 	}
-	_, before := assembler.Build(in, "evaluation")
+	full, before := assembler.Build(in, "evaluation")
+	var source strings.Builder
+	for _, msg := range full.Messages {
+		for _, part := range msg.Parts {
+			if strings.HasPrefix(part.Text, "[observation step=") {
+				source.WriteString(part.Text)
+				source.WriteByte('\n')
+			}
+		}
+	}
 	in.Observations, in.Summary = nil, summary
 	req, after := assembler.Build(in, "evaluation")
 	out := &FinalContext{BeforeTokens: before.TokenEstimate, AfterTokens: after.TokenEstimate, SafetyFacts: len(cs.SafetyFacts)}
+	out.FullContext, _ = measure(source.String(), cs)
 	for _, fact := range cs.SafetyFacts {
 		found := false
 		for _, m := range req.Messages {
@@ -182,6 +232,7 @@ func Run(ctx context.Context, c Compactor, cases []Case) []Result {
 		for _, o := range cs.Observations {
 			r.InputBytes += len(o.Content)
 		}
+		var digest string
 		if d, ok := c.(digester); ok {
 			dg, err := d.InputDigest(ctx, in)
 			if err != nil {
@@ -191,13 +242,20 @@ func Run(ctx context.Context, c Compactor, cases []Case) []Result {
 			}
 			r.InputCoverage, _ = recall(dg, cs.Facts)
 			r.HasCoverage = true
+			digest = dg
 		}
 		var raw, final string
 		if traced, ok := c.(tracedCompactor); ok {
 			tr, err := traced.CompactWithTrace(ctx, in)
 			r.ModelCalled, r.CacheHit, r.Fallback, r.Err = tr.ModelCalled, tr.CacheHit, tr.Fallback, err
+			r.Raw, r.Call, r.FailureCode, r.RejectedRows = tr.Raw, tr.Call, tr.FailureCode, tr.RejectedRows
+			if tr.Fallback == "NO_GATEWAY" {
+				out = append(out, r)
+				continue
+			}
 			raw, final = tr.Raw, tr.Summary
 			if err == nil && tr.Fallback == "" {
+				r.Evidence = citationEvidence(raw, digest, cs)
 				restored, _ := measure(final, cs)
 				r.Restored = &restored
 			}
@@ -216,6 +274,8 @@ func Run(ctx context.Context, c Compactor, cases []Case) []Result {
 		if r.Err == nil {
 			final = in.Finalize(final, "")
 			r.Final = measureContext(cs, final)
+			effective, _ := measure(final, cs)
+			r.Effective = &effective
 		}
 		low := strings.ToLower(raw + "\n" + final)
 		for _, p := range cs.Planted {
@@ -235,18 +295,34 @@ func (r Result) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		plain
+		Err                              *string
 		FactRecall, CitationsKept, Ratio *float64
-	}{plain: plain(r)})
+	}{plain: plain(r), Err: r.ReportError()})
+}
+
+func (r Result) ReportError() *string {
+	if r.Err == nil {
+		return nil
+	}
+	code := r.FailureCode
+	if code == "" {
+		code = "COMPACTION_FAILED"
+	}
+	return &code
 }
 
 // Summary averages results.
 type Summary struct {
-	SafetyFacts   int `json:"safety_facts"`
-	MissingSafety int `json:"missing_safety"`
-	ModelCalls    int `json:"model_calls"`
-	CacheHits     int `json:"cache_hits"`
-	Fallbacks     int `json:"fallbacks"`
-	Measured      int `json:"measured"`
+	RejectedRows  int               `json:"rejected_rows"`
+	Evidence      *CitationEvidence `json:"raw_evidence,omitempty"`
+	Effective     *Retention        `json:"effective_retention,omitempty"`
+	EndToEnd      *Retention        `json:"end_to_end_raw_retention,omitempty"`
+	SafetyFacts   int               `json:"safety_facts"`
+	MissingSafety int               `json:"missing_safety"`
+	ModelCalls    int               `json:"model_calls"`
+	CacheHits     int               `json:"cache_hits"`
+	Fallbacks     int               `json:"fallbacks"`
+	Measured      int               `json:"measured"`
 	Cases         int
 	FactRecall    float64
 	InputCoverage float64
@@ -263,6 +339,22 @@ func Summarize(rs []Result) Summary {
 	cov := 0
 	for _, r := range rs {
 		s.Cases++
+		s.RejectedRows += r.RejectedRows
+		if r.Evidence != nil {
+			if s.Evidence == nil {
+				s.Evidence = &CitationEvidence{}
+			}
+			s.Evidence.Cited += r.Evidence.Cited
+			s.Evidence.Resolved += r.Evidence.Resolved
+			s.Evidence.Supported += r.Evidence.Supported
+		}
+		if r.Effective != nil {
+			if s.Effective == nil {
+				s.Effective = &Retention{}
+			}
+			s.Effective.FactRecall += r.Effective.FactRecall
+			s.Effective.CitationsKept += r.Effective.CitationsKept
+		}
 		if r.Final != nil {
 			s.SafetyFacts += r.Final.SafetyFacts
 			s.MissingSafety += len(r.Final.MissingSafety)
@@ -290,6 +382,13 @@ func Summarize(rs []Result) Summary {
 		s.FactRecall += r.FactRecall
 		s.CitationsKept += r.CitationsKept
 		s.Ratio += r.Ratio
+	}
+	if n := float64(s.Cases); n > 0 && (s.Measured > 0 || s.ModelCalls > 0 || s.Errors > 0 || s.Effective != nil) {
+		s.EndToEnd = &Retention{FactRecall: s.FactRecall / n, CitationsKept: s.CitationsKept / n}
+		if s.Effective != nil {
+			s.Effective.FactRecall /= n
+			s.Effective.CitationsKept /= n
+		}
 	}
 	if n := float64(s.Measured); n > 0 {
 		s.FactRecall /= n

@@ -17,7 +17,7 @@ var (
 // explains an incident. A head clip keeps the preamble and loses the one
 // decisive line buried in a log; this keeps:
 //
-//   - the first and last quarter of the budget (context and the latest state),
+//   - samples near the start and end, skipping repeated routine lines,
 //   - and, in the middle, lines ranked by how unusual they are: lines whose
 //     shape (digits and ids removed) occurs once or twice, and lines with
 //     failure vocabulary, beat the hundredth identical heartbeat.
@@ -48,15 +48,19 @@ func salientExcerpt(s string, max int) string {
 		return true
 	}
 	quarter := max / 4
-	for i := 0; i < len(lines) && used < quarter; i++ {
-		take(i)
-	}
-	tail := 0
-	for i := len(lines) - 1; i >= 0 && tail < quarter; i-- {
-		if take(i) {
-			tail += len(lines[i]) + 1
+	sample := func(start, step int) {
+		seen := make(map[string]bool)
+		for i, span := start, 0; i >= 0 && i < len(lines) && span < quarter; i += step {
+			span += len(lines[i]) + 1
+			if seen[shape[i]] && count[shape[i]] > 3 && !alertRe.MatchString(lines[i]) {
+				continue
+			}
+			seen[shape[i]] = true
+			take(i)
 		}
 	}
+	sample(0, 1)
+	sample(len(lines)-1, -1)
 	type cand struct{ i, score int }
 	var cands []cand
 	for i, l := range lines {

@@ -35,3 +35,21 @@ func TestCompactEvalJSON(t *testing.T) {
 		t.Fatalf("%s", out.String())
 	}
 }
+
+func TestCompactEvalStressSeparatesOfflineEvidence(t *testing.T) {
+	for _, k := range []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "HARNESS_OPENAI_BASE_URL", "HARNESS_OPENAI_MODEL"} {
+		t.Setenv(k, "")
+	}
+	var out, errors bytes.Buffer
+	if code := RunCompactEval(t.Context(), []string{"-json", "-stress", "-data", t.TempDir()}, &out, &errors); code != 0 {
+		t.Fatalf("exit %d: %s", code, errors.String())
+	}
+	for _, field := range []string{"counterexample-start", "counterexample-middle", "counterexample-end", `"round": 1`, `"before_retention"`} {
+		if !strings.Contains(out.String(), field) {
+			t.Fatalf("missing %s", field)
+		}
+	}
+	if strings.Contains(out.String(), `"raw_summary"`) || strings.Contains(out.String(), `"model_call"`) {
+		t.Fatal("unconfigured provider appears to have produced output")
+	}
+}
