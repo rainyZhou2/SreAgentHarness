@@ -33,6 +33,8 @@ scripts/release/package-harness.sh sre-harness-acceptance:cached "linux/$(go env
 HARNESS_CHART_IMAGE=sre-harness-acceptance:cached scripts/release/check-chart.sh --kind-local
 ```
 
+镜像标签可以包含提交号。第三个参数是插件核心版本，默认值为 `dev`，也可传 `v0.0.0` 或带预发布标识的版本。裸提交号和 `+` 构建元数据会使插件兼容性检查失败，打包脚本会在构建前拒绝这两种格式。
+
 ## Helm
 
 [Chart values](../deploy/helm/sre-agent-harness/values.yaml) · [Token schema](../deploy/tokens.example.json) · [PostgreSQL rollback](reference.md#postgresql-runtime-rollback)

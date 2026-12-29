@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 if [[ $# -lt 1 || $# -gt 3 || $1 == -* || ! $1 =~ :[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
-  echo "Usage: $0 repository:tag [linux/amd64|linux/arm64] [version]" >&2
+  echo "Usage: $0 repository:tag [linux/amd64|linux/arm64] [dev|vMAJOR.MINOR.PATCH[-prerelease]]" >&2
   exit 2
 fi
 export GOPROXY=off GOWORK=off
@@ -13,7 +13,13 @@ case "$platform" in
   linux/arm64|linux/amd64) ;;
   *) echo "Unsupported platform $platform" >&2; exit 2 ;;
 esac
-[[ $version =~ ^[[:alnum:]][[:alnum:]_.+-]{0,127}$ ]] || exit 2
+number='(0|[1-9][0-9]*)'
+identifier="($number|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+core="^v?$number\\.$number\\.$number(-$identifier(\\.$identifier)*)?$"
+if [[ $version != dev && ( ${#version} -gt 128 || ! $version =~ $core ) ]]; then
+  echo "Invalid plugin core version. Use dev or vMAJOR.MINOR.PATCH with an optional prerelease." >&2
+  exit 2
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 go mod verify
