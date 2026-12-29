@@ -146,13 +146,16 @@ func (s *Store) ClaimModelSend(ctx context.Context, sc gw.Scope, a gw.AttemptRec
 		if _, err := s.lockLeased(ctx, tx, leaseOf(sc)); err != nil {
 			return err
 		}
+		if err := reserveProviderWindow(ctx, tx, sc, a); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `UPDATE model_budget_hold h SET state='SENDING',version=h.version+1,updated_at=clock_timestamp()
    FROM model_request_attempts a JOIN model_requests q ON q.tenant_id=a.tenant_id AND q.id=a.model_request_id
    JOIN agent_runs r ON r.id=q.run_id AND r.tenant_id=q.tenant_id JOIN step_attempts t ON t.tenant_id=q.tenant_id AND t.id=q.step_attempt_id
    WHERE h.tenant_id=$1 AND h.attempt_id=$2 AND h.run_id=$3 AND h.state='HELD' AND h.version=1
-   AND a.id=h.attempt_id AND a.tenant_id=h.tenant_id AND a.status='PREPARED' AND q.id=$4 AND q.run_id=h.run_id AND q.status='INFLIGHT'
+   AND a.id=h.attempt_id AND a.tenant_id=h.tenant_id AND a.status='PREPARED' AND a.provider_id=$9 AND q.id=$4 AND q.run_id=h.run_id AND q.status='INFLIGHT'
    AND q.step_id=$5 AND q.step_attempt_id=$6 AND q.fence_token=$7 AND t.step_id=q.step_id AND t.run_id=q.run_id AND t.worker_id=$8 AND t.fence_token=$7 AND t.status='RUNNING'
-   AND r.desired_state='RUNNING' AND r.lease_until>clock_timestamp() AND h.bill_day=(clock_timestamp() AT TIME ZONE 'UTC')::date`, sc.TenantID, a.ID, sc.RunID, a.ModelRequestID, sc.StepID, sc.StepAttemptID, sc.FenceToken, sc.WorkerID)
+   AND r.desired_state='RUNNING' AND r.lease_until>clock_timestamp() AND h.bill_day=(clock_timestamp() AT TIME ZONE 'UTC')::date`, sc.TenantID, a.ID, sc.RunID, a.ModelRequestID, sc.StepID, sc.StepAttemptID, sc.FenceToken, sc.WorkerID, a.ProviderID)
 		if err != nil {
 			return err
 		}
@@ -179,64 +182,66 @@ func appendModelUsage(ctx context.Context, tx pgx.Tx, tenant string, u gw.UsageR
 }
 
 func (s *Store) RecordModelOutcome(ctx context.Context, sc gw.Scope, o gw.ModelOutcome) error {
+	return s.inKernelTx(ctx, func(tx pgx.Tx) error { return recordModelOutcome(ctx, tx, sc, o) })
+}
+
+func recordModelOutcome(ctx context.Context, tx pgx.Tx, sc gw.Scope, o gw.ModelOutcome) error {
 	result := o.Result
-	return s.inKernelTx(ctx, func(tx pgx.Tx) error {
-		var b modelBuckets
-		if err := tx.QueryRow(ctx, `SELECT bill_day FROM model_budget_hold WHERE tenant_id=$1 AND attempt_id=$2 AND run_id=$3`, sc.TenantID, result.ID, sc.RunID).Scan(&b.date); err != nil {
-			return err
-		}
-		if err := b.lock(ctx, tx, sc); err != nil {
-			return err
-		}
-		var prev gw.BudgetHold
-		var version int64
-		var previousID, priceRev, providerReceipt string
-		if err := tx.QueryRow(ctx, `SELECT h.state,h.upper_micros,COALESCE(h.actual_micros,0),h.usage_revision,COALESCE(h.receipt_digest,''),h.version,u.id,h.price_rev,COALESCE(a.provider_request_id,'')
+	var b modelBuckets
+	if err := tx.QueryRow(ctx, `SELECT bill_day FROM model_budget_hold WHERE tenant_id=$1 AND attempt_id=$2 AND run_id=$3`, sc.TenantID, result.ID, sc.RunID).Scan(&b.date); err != nil {
+		return err
+	}
+	if err := b.lock(ctx, tx, sc); err != nil {
+		return err
+	}
+	var prev gw.BudgetHold
+	var version int64
+	var previousID, priceRev, providerReceipt string
+	if err := tx.QueryRow(ctx, `SELECT h.state,h.upper_micros,COALESCE(h.actual_micros,0),h.usage_revision,COALESCE(h.receipt_digest,''),h.version,u.id,h.price_rev,COALESCE(a.provider_request_id,'')
   FROM model_budget_hold h JOIN model_request_attempts a ON a.id=h.attempt_id AND a.tenant_id=h.tenant_id
   JOIN model_usage_ledger u ON u.tenant_id=h.tenant_id AND u.model_attempt_id=h.attempt_id AND u.revision=h.usage_revision
   WHERE h.tenant_id=$1 AND h.attempt_id=$2 AND a.model_request_id=$3 AND h.run_id=$4 FOR UPDATE OF h`, sc.TenantID, result.ID, result.ModelRequestID, sc.RunID).
-			Scan(&prev.State, &prev.Upper, &prev.Actual, &prev.Revision, &prev.ReceiptDigest, &version, &previousID, &priceRev, &providerReceipt); err != nil {
+		Scan(&prev.State, &prev.Upper, &prev.Actual, &prev.Revision, &prev.ReceiptDigest, &version, &previousID, &priceRev, &providerReceipt); err != nil {
+		return err
+	}
+	if priceRev != o.Usage.PricingVersion || providerReceipt != "" && providerReceipt != result.ProviderRequestID {
+		return errors.New("model receipt identity mismatch")
+	}
+	next, err := prev.Next(o)
+	if err != nil || next == prev {
+		return err
+	}
+	for _, bucket := range []*gw.Balance{&b.day, &b.run} {
+		if err := bucket.Apply(prev, next); err != nil {
 			return err
 		}
-		if priceRev != o.Usage.PricingVersion || providerReceipt != "" && providerReceipt != result.ProviderRequestID {
-			return errors.New("model receipt identity mismatch")
-		}
-		next, err := prev.Next(o)
-		if err != nil || next == prev {
-			return err
-		}
-		for _, bucket := range []*gw.Balance{&b.day, &b.run} {
-			if err := bucket.Apply(prev, next); err != nil {
-				return err
-			}
-		}
-		tag, err := tx.Exec(ctx, `UPDATE model_budget_hold SET state=$3,actual_micros=CASE WHEN $3='SETTLED' THEN $4::bigint END,
+	}
+	tag, err := tx.Exec(ctx, `UPDATE model_budget_hold SET state=$3,actual_micros=CASE WHEN $3='SETTLED' THEN $4::bigint END,
   version=version+1,usage_revision=$5,receipt_digest=$6,updated_at=now(),next_check_at=CASE WHEN $3='UNKNOWN' THEN now()+interval '5 minutes' END
   WHERE tenant_id=$1 AND attempt_id=$2 AND version=$7 AND state=$8`, sc.TenantID, result.ID, next.State, next.Actual, next.Revision, next.ReceiptDigest, version, prev.State)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return errors.New("model settlement version changed")
-		}
-		u := o.Usage
-		if u.SupersedesID != "" && u.SupersedesID != previousID {
-			return errors.New("model usage revision mismatch")
-		}
-		u.SupersedesID = previousID
-		if err := appendModelUsage(ctx, tx, sc.TenantID, u); err != nil {
-			return err
-		}
-		if err := b.save(ctx, tx, sc); err != nil {
-			return err
-		}
-		if u.State == gw.UsageReconciled {
-			_, err = tx.Exec(ctx, `UPDATE model_request_attempts SET provider_request_id=$3 WHERE tenant_id=$1 AND id=$2`, sc.TenantID, result.ID, result.ProviderRequestID)
-		} else {
-			_, err = tx.Exec(ctx, `UPDATE model_request_attempts SET status=$2,provider_request_id=$3,response_ref=$4,
-   finish_reason=$5,error_code=$6,ttft_ms=$7,ended_at=now() WHERE id=$1 AND tenant_id=$8`,
-				result.ID, result.Status, nullable(result.ProviderRequestID), nullable(result.ResponseRef), nullable(result.FinishReason), nullable(result.ErrorCode), result.TTFT.Milliseconds(), sc.TenantID)
-		}
+	if err != nil {
 		return err
-	})
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("model settlement version changed")
+	}
+	u := o.Usage
+	if u.SupersedesID != "" && u.SupersedesID != previousID {
+		return errors.New("model usage revision mismatch")
+	}
+	u.SupersedesID = previousID
+	if err := appendModelUsage(ctx, tx, sc.TenantID, u); err != nil {
+		return err
+	}
+	if err := b.save(ctx, tx, sc); err != nil {
+		return err
+	}
+	if u.State == gw.UsageReconciled {
+		_, err = tx.Exec(ctx, `UPDATE model_request_attempts SET provider_request_id=$3 WHERE tenant_id=$1 AND id=$2`, sc.TenantID, result.ID, result.ProviderRequestID)
+	} else {
+		_, err = tx.Exec(ctx, `UPDATE model_request_attempts SET status=$2,provider_request_id=$3,response_ref=$4,
+   finish_reason=$5,error_code=$6,ttft_ms=$7,ended_at=now() WHERE id=$1 AND tenant_id=$8`,
+			result.ID, result.Status, nullable(result.ProviderRequestID), nullable(result.ResponseRef), nullable(result.FinishReason), nullable(result.ErrorCode), result.TTFT.Milliseconds(), sc.TenantID)
+	}
+	return err
 }

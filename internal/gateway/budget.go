@@ -216,6 +216,9 @@ func (g *Gateway) reservation(sc Scope, rec RequestRecord, att AttemptRecord, ep
 	if maxOut == 0 || ep.MaxOutput > 0 && maxOut > ep.MaxOutput {
 		maxOut = ep.MaxOutput
 	}
+	if ep.ContextWindow > 0 && maxOut > 0 && ep.ContextWindow <= math.MaxInt64-maxOut {
+		att.TokenUpper = ep.ContextWindow + maxOut
+	}
 	p := ep.Pricing
 	if dayLimit < 0 || runLimit < 0 || maxOut < 0 {
 		return Reservation{}, errf(ErrRejectedByPolicy, false, "invalid model budget or token cap")

@@ -28,6 +28,9 @@ func (g *Gateway) prepareSend(ctx context.Context, sc Scope, r Reservation, secu
 	}
 	// A lost commit acknowledgement can leave SENDING. Release only if the
 	// ledger still proves no send right has been granted.
+	if ge, ok := AsError(err); ok {
+		code = ge.Code
+	}
 	release := newOutcome(r)
 	release.ExpectedState = Held
 	release.Result.Status = "FAILED"
@@ -173,6 +176,15 @@ func newOutcome(r Reservation) ModelOutcome {
 	a, u := r.Attempt, r.Estimate
 	return ModelOutcome{Delivery: DeliveryUnknown, Result: AttemptResult{ID: a.ID, ModelRequestID: a.ModelRequestID, CostMicros: u.CostMicros},
 		Usage: UsageRecord{ID: uuid.NewString(), AttemptID: a.ID, Revision: 2, SupersedesID: u.ID, State: UsageUnknown, PricingVersion: u.PricingVersion, CostMicros: u.CostMicros}}
+}
+
+func UnsentOnLeaseLoss(attempt, request, price string) ModelOutcome {
+	o := newOutcome(Reservation{Attempt: AttemptRecord{ID: attempt, ModelRequestID: request}, Estimate: UsageRecord{PricingVersion: price}})
+	o.ExpectedState = Held
+	o.Result.Status = "FAILED"
+	o.Result.ErrorCode = string(ErrFenceLost)
+	o.noCharge(NotSent)
+	return o
 }
 
 func (o *ModelOutcome) noCharge(d Delivery) {

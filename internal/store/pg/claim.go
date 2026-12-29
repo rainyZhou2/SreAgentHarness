@@ -378,6 +378,10 @@ func (s *Store) recoverExpired(ctx context.Context, r *runTx) error {
 		return err
 	}
 
+	unresolved, err := recoverModelClaims(ctx, r, attemptID)
+	if err != nil {
+		return err
+	}
 	unsafe := false
 	if kind == domain.StepTool {
 		var state string
@@ -395,13 +399,17 @@ func (s *Store) recoverExpired(ctx context.Context, r *runTx) error {
 			}
 		}
 	}
-	if unsafe {
+	if unsafe || unresolved {
 		if _, err := r.tx.Exec(ctx, `UPDATE agent_steps SET status='UNKNOWN', updated_at=now() WHERE id=$1`, stepID); err != nil {
 			return err
 		}
 		r.setStatus(domain.RunNeedsHuman)
+		reason := "worker lost after dispatching a side-effecting tool"
+		if unresolved {
+			reason = "worker lost after model send authorization; reconcile original attempt"
+		}
 		return r.event(ctx, "step.unknown", "system", "", &stepID, &attemptID,
-			map[string]string{"reason": "worker lost after dispatching a side-effecting tool"})
+			map[string]string{"reason": reason})
 	}
 	if attemptNo >= s.cfg.MaxAttempts {
 		if _, err := r.tx.Exec(ctx, `UPDATE agent_steps SET status='FAILED', updated_at=now() WHERE id=$1`, stepID); err != nil {

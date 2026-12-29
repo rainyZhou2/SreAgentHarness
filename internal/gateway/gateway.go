@@ -37,6 +37,7 @@ type RequestRecord struct {
 }
 
 type AttemptRecord struct {
+	TokenUpper     int64
 	ID             string
 	ModelRequestID string
 	AttemptNo      int
