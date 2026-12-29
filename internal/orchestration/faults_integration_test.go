@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go-sre-harness/internal/action"
@@ -100,13 +101,20 @@ func (c *chaosDownstream) Inspect(_ context.Context, p action.Plan) (action.Insp
 
 // lossyActions loses commits: the write succeeds, the caller sees an error.
 type lossyActions struct {
-	action.Store
+	*cpsql.Store
 	mu  sync.Mutex
 	rnd *rand.Rand
 }
 
 func (l *lossyActions) UpdateAction(ctx context.Context, r action.Record, prev int64) (action.Record, error) {
-	out, err := l.Store.UpdateAction(ctx, r, prev)
+	return l.loseResult(l.Store.UpdateAction(ctx, r, prev))
+}
+
+func (l *lossyActions) ClaimDispatch(ctx context.Context, r action.Record, prev int64, claim action.DispatchClaim) (action.Record, error) {
+	return l.loseResult(l.Store.ClaimDispatch(ctx, r, prev, claim))
+}
+
+func (l *lossyActions) loseResult(out action.Record, err error) (action.Record, error) {
 	l.mu.Lock()
 	lose := l.rnd.Intn(8) == 0
 	l.mu.Unlock()
@@ -125,15 +133,34 @@ func chaosStores(t *testing.T) map[string]*cpsql.Store {
 	t.Cleanup(func() { s.Close() })
 	out["sqlite"] = s
 	if url := os.Getenv("HARNESS_PG_TEST_URL"); url != "" {
-		pool, err := pgxpool.New(context.Background(), url)
+		admin, err := pgxpool.New(t.Context(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(admin.Close)
+		schema := pgx.Identifier{"chaos_" + cpkit.NewID()}.Sanitize()
+		if _, err := admin.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := admin.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+				t.Error(err)
+			}
+		})
+		cfg := admin.Config()
+		cfg.ConnConfig.RuntimeParams["search_path"] = schema
+		pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(pool.Close)
-		if err := migrations.Apply(context.Background(), pool); err != nil {
+		if err := migrations.Apply(t.Context(), pool); err != nil {
 			t.Fatal(err)
 		}
 		out["postgres"] = cpsql.OpenPostgres(pgdriver.Wrap(pool))
+		t.Cleanup(func() { out["postgres"].Close() })
 	}
 	return out
 }
@@ -247,7 +274,18 @@ func runChaos(t *testing.T, s *cpsql.Store, seed int64) {
 				}
 			}
 		}
-		clock.Add(time.Duration(5+roll(40)) * time.Second)
+		elapsed := time.Duration(5+roll(40)) * time.Second
+		clock.Add(elapsed)
+		if s.Dialect() == cpsql.Postgres {
+			// PostgreSQL uses its own clock. Age only this fixture's deadlines between passes.
+			if _, err := s.DB().ExecContext(t.Context(), `UPDATE agent_works SET
+				lease_until=lease_until-$1::bigint * interval '1 microsecond',
+				wake_at=CASE WHEN wake_at <= $2 THEN LEAST(wake_at,clock_timestamp()) ELSE wake_at END
+				WHERE tenant_id=$3 AND (lease_until IS NOT NULL OR wake_at <= $2)`,
+				elapsed.Microseconds(), clock.Now(), tenant); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
 	// Invariants (RFC §24.5 hard gates).
@@ -266,8 +304,16 @@ func runChaos(t *testing.T, s *cpsql.Store, seed int64) {
 	// No action that needed an approval reached the downstream without one
 	// (the global gauge is Backlog.UnapprovedDispatches; this is per tenant).
 	for _, id := range ids {
-		as, _ := s.ListActions(ctx, tenant, id)
+		as, err := s.ListActions(ctx, tenant, id)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, a := range as {
+			if a.State == action.StateVerified || a.State == action.StateApplied {
+				if down.dispatches[a.EffectKey] != 1 || down.applied[a.EffectKey] != 1 {
+					t.Errorf("action %s has no matching downstream effect", a.ID)
+				}
+			}
 			if a.MayHaveDispatched && a.Approvals > 0 && len(a.ApprovalLog) == 0 && a.BreakGlass == nil {
 				t.Errorf("action %s dispatched without its approval", a.ID)
 			}

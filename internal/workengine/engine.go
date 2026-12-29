@@ -74,7 +74,8 @@ type Config struct {
 
 // Flags are the rollout switches.
 type Flags struct {
-	Actions bool
+	DispatchRegion string
+	Actions        bool
 	// RequireDistinctApprover forbids a Work owner to approve its actions.
 	RequireDistinctApprover bool
 	// RequireKnownTarget rejects action targets the world does not know.
@@ -160,7 +161,7 @@ func FlagsFromEnv(getenv func(string) string) Flags {
 		}
 		return def
 	}
-	f := Flags{Actions: actionEnabled(getenv), RequireDistinctApprover: b("HARNESS_REQUIRE_DISTINCT_APPROVER", true),
+	f := Flags{DispatchRegion: getenv("HARNESS_DISPATCH_REGION"), Actions: actionEnabled(getenv), RequireDistinctApprover: b("HARNESS_REQUIRE_DISTINCT_APPROVER", true),
 		RequireKnownTarget: b("HARNESS_ACTION_REQUIRE_KNOWN_TARGET", true),
 		ApprovalTTL:        30 * time.Minute, EvidencePlanning: b("HARNESS_EVIDENCE_PLANNING", true)}
 	if d, err := time.ParseDuration(getenv("HARNESS_ACTION_APPROVAL_TTL")); err == nil && d > 0 {
@@ -383,6 +384,10 @@ func New(o Options) (*Engine, error) {
 	if o.Flags.Actions && !o.Flags.ActionDryRun && o.ActionSecurity == nil {
 		return nil, errors.New("workengine: action dispatch requires unified authorization")
 	}
+	if o.Flags.DispatchRegion != "" && (o.Store.Dialect() != cpsql.Postgres || o.Deployment.BuildSHA == "" || strings.TrimSpace(o.Flags.DispatchRegion) != o.Flags.DispatchRegion) {
+		return nil, errors.New("regional dispatch requires PostgreSQL, a region and a pinned build")
+	}
+	o.Store.DispatchRegion, o.Store.DispatchBuild = o.Flags.DispatchRegion, o.Deployment.BuildSHA
 	o.Store.ActionSecurityTier = o.Deployment.Tier
 	o.Store.RequireActionAuthorization = production || o.ActionSecurity != nil
 	if o.Flags.Actions || production {

@@ -275,14 +275,14 @@ func (o *Orchestrator) process(ctx context.Context, w work.Work) {
 	}
 	ctx, sp := obs.Tracer().Start(ctx, "work.resume", trace.WithAttributes(attribute.String("work_id", w.ID),
 		attribute.String("work.kind", string(w.Kind)), attribute.String("work.status", string(w.Status)),
-		attribute.Int("work.stage", w.Stage), attribute.Int("work.generation", w.Generation)))
+		attribute.Int64("work.lease_epoch", w.LeaseEpoch), attribute.Int("work.stage", w.Stage), attribute.Int("work.generation", w.Generation)))
 	defer sp.End()
 	d := &driver{o: o, w: w}
 	defer func() {
 		if p := recover(); p != nil {
 			o.log().Error("work processing panicked", "work_id", w.ID, "panic", p, "stack", string(debug.Stack()))
 			o.Metrics.tick("panic")
-			_ = o.Store.ReleaseWork(context.WithoutCancel(ctx), w.TenantID, w.ID, o.Owner, o.now().Add(time.Minute))
+			o.releaseWork(ctx, w, o.now().Add(time.Minute))
 		}
 	}()
 	err := d.run(ctx)
@@ -294,13 +294,13 @@ func (o *Orchestrator) process(ctx context.Context, w work.Work) {
 		// A resource pool is full: retry later without noise.
 		o.Metrics.tick("deferred")
 		o.Metrics.poolDeferred(def.pool)
-		_ = o.Store.ReleaseWork(context.WithoutCancel(ctx), w.TenantID, w.ID, o.Owner, o.now().Add(def.after))
+		o.releaseWork(ctx, w, o.now().Add(def.after))
 	case errors.Is(err, work.ErrLeaseLost), errors.Is(err, work.ErrVersionConflict):
 		// Someone else changed the Work (a command, another replica). Its
 		// own wake decides what happens next; drop our lease if we still
 		// hold it.
 		o.Metrics.tick("conflict")
-		_ = o.Store.ReleaseWork(context.WithoutCancel(ctx), w.TenantID, w.ID, o.Owner, o.now())
+		o.releaseWork(ctx, w, time.Time{})
 	default:
 		o.Metrics.tick("error")
 		o.log().Warn("work step failed; retrying", "tenant", w.TenantID, "work_id", w.ID, "stage", d.w.Stage, "err", err)
@@ -309,7 +309,15 @@ func (o *Orchestrator) process(ctx context.Context, w work.Work) {
 		if errors.As(err, &re) && re.RetryAfter > 0 {
 			backoff = re.RetryAfter
 		}
-		_ = o.Store.ReleaseWork(context.WithoutCancel(ctx), w.TenantID, w.ID, o.Owner, o.now().Add(backoff))
+		o.releaseWork(ctx, w, o.now().Add(backoff))
+	}
+}
+
+func (o *Orchestrator) releaseWork(ctx context.Context, w work.Work, retryAt time.Time) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := o.Store.ReleaseWork(ctx, w.TenantID, w.ID, o.Owner, w.LeaseEpoch, retryAt); err != nil && !errors.Is(err, work.ErrLeaseLost) {
+		o.log().Warn("work lease release failed", "tenant", w.TenantID, "work_id", w.ID, "epoch", w.LeaseEpoch, "err", err)
 	}
 }
 
@@ -414,7 +422,8 @@ func (d *driver) run(ctx context.Context) error {
 
 func (d *driver) apply(ctx context.Context, m work.Mutation) error {
 	m.TenantID, m.WorkID, m.ExpectedVersion = d.w.TenantID, d.w.ID, d.w.Version
-	m.LeaseOwner, m.ActorType, m.ActorID, m.Now = d.o.Owner, "system", "orchestrator", d.o.now()
+	m.LeaseOwner, m.LeaseEpoch = d.o.Owner, d.w.LeaseEpoch
+	m.ActorType, m.ActorID, m.Now = "system", "orchestrator", d.o.now()
 	from := d.w.Status
 	cctx, sp := obs.Tracer().Start(ctx, "work.commit", trace.WithAttributes(attribute.String("work_id", d.w.ID),
 		attribute.Int("work.events", len(m.Events)), attribute.Int("work.links", len(m.Links))))
@@ -952,7 +961,7 @@ func (d *driver) runStage(ctx context.Context, stage work.Stage, st stageState) 
 		}
 		if rs.Status == "PENDING_ACTIVATION" {
 			if err := d.o.Runs.ActivateRun(ctx, work.RunActivation{TenantID: w.TenantID, WorkID: w.ID,
-				RunID: r.RunID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: d.o.Owner}); err != nil {
+				RunID: r.RunID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: d.o.Owner, LeaseEpoch: w.LeaseEpoch}); err != nil {
 				return step{}, fmt.Errorf("activate linked run %s: %w", r.RunID, err)
 			}
 		}
@@ -1515,8 +1524,10 @@ func (d *driver) actionStage(ctx context.Context, stage work.Stage, st stageStat
 		if !ok {
 			return d.queued("actions", "queued: production action pool is full", 5*time.Second)
 		}
-		res, err := rt.Execute(ctx, w.TenantID, rec.ID)
-		release()
+		defer release()
+		res, err := rt.ExecuteClaimed(ctx, w.TenantID, rec.ID, action.WorkAuthority{
+			WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: d.o.Owner, LeaseEpoch: w.LeaseEpoch,
+		})
 		switch {
 		case errors.Is(err, quota.ErrExhausted):
 			wake := now.Add(15 * time.Second)

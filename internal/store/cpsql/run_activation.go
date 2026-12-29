@@ -56,8 +56,8 @@ func CheckActivationTx[R rowScanner](ctx context.Context, s *Store, query rowQue
 	if n != 1 {
 		return time.Time{}, fmt.Errorf("%w: run reservation has no matching owner link", work.ErrInvalid)
 	}
-	if w.LeaseOwner != req.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(s.now()) {
-		return time.Time{}, work.ErrLeaseLost
+	if err := checkWorkLease(ctx, s, query, w, req.LeaseOwner, req.LeaseEpoch); err != nil {
+		return time.Time{}, err
 	}
 	return *w.LeaseUntil, nil
 }

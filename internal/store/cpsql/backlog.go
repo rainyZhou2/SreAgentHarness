@@ -71,9 +71,9 @@ func (s *Store) Backlog(ctx context.Context, now time.Time) (Backlog, error) {
 		WHERE status IN ('WAITING','BLOCKED','SUSPENDED') GROUP BY status`); err != nil {
 		return b, err
 	}
-	if err := group(b.Due, `SELECT queue, count(*), min(wake_at) FROM agent_works WHERE wake_at IS NOT NULL AND wake_at <= ?
-		AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until < ?)
-		GROUP BY queue`, s.t(now), s.t(now)); err != nil {
+	due, args := s.workDue(now)
+	if err := group(b.Due, `SELECT queue, count(*), min(wake_at) FROM agent_works WHERE wake_at IS NOT NULL AND `+due+`
+		AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') GROUP BY queue`, args...); err != nil {
 		return b, err
 	}
 	if err := group(b.Inbox, `SELECT processing_state, count(*), min(received_at) FROM event_inbox

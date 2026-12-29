@@ -264,20 +264,22 @@ func PermanentDeliveryError(err error) error { return eventsink.Permanent(err) }
 // ---- control plane (Works, actions, outcomes, world) ----
 
 type (
-	WorkExtension    = plugin.WorkExtension
-	WorkRunner       = plugin.WorkRunner
-	WorkEnv          = plugin.WorkEnv
-	ActionExecutor   = action.Executor
-	ActionDescriptor = action.Descriptor
-	ActionPlan       = action.Plan
-	ActionPreflight  = action.PreflightResult
-	ActionInspection = action.InspectResult
-	MetricSource     = outcome.MetricSource
-	MetricQuery      = outcome.MetricQuery
-	MetricResult     = outcome.MetricResult
-	MetricSample     = outcome.Sample
-	WorldFact        = world.Fact
-	EventEnvelope    = eventing.Envelope
+	WorkExtension        = plugin.WorkExtension
+	WorkRunner           = plugin.WorkRunner
+	WorkEnv              = plugin.WorkEnv
+	ActionExecutor       = action.Executor
+	FencedActionExecutor = action.FencedExecutor
+	DispatchPermit       = action.DispatchPermit
+	ActionDescriptor     = action.Descriptor
+	ActionPlan           = action.Plan
+	ActionPreflight      = action.PreflightResult
+	ActionInspection     = action.InspectResult
+	MetricSource         = outcome.MetricSource
+	MetricQuery          = outcome.MetricQuery
+	MetricResult         = outcome.MetricResult
+	MetricSample         = outcome.Sample
+	WorldFact            = world.Fact
+	EventEnvelope        = eventing.Envelope
 )
 
 // WorkExt registers WorkExtension plugins (config: plugins.work_extension).

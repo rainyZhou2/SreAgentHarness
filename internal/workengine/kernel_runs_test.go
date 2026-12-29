@@ -123,11 +123,11 @@ func TestKernelActivationOrdersCancellation(t *testing.T) {
 					t.Fatal(err)
 				}
 				active, cancelled := work.StatusActive, work.StatusCancelled
-				w, err = cp.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: "activation-driver", ActorType: "system", ActorID: "activation-driver", Status: &active, Links: []work.RunLink{{RunID: runID, Role: work.RoleOwner, Generation: w.Generation, StageID: stage.ID}}})
+				w, err = cp.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: "activation-driver", LeaseEpoch: w.LeaseEpoch, ActorType: "system", ActorID: "activation-driver", Status: &active, Links: []work.RunLink{{RunID: runID, Role: work.RoleOwner, Generation: w.Generation, StageID: stage.ID}}})
 				if err != nil {
 					t.Fatal(err)
 				}
-				req := work.RunActivation{TenantID: tenant, WorkID: w.ID, RunID: runID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "activation-driver"}
+				req := work.RunActivation{TenantID: tenant, WorkID: w.ID, RunID: runID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "activation-driver", LeaseEpoch: w.LeaseEpoch}
 				cancelWork := func(c context.Context) error {
 					_, err := cp.ApplyWork(c, work.Mutation{TenantID: tenant, WorkID: w.ID, ExpectedVersion: w.Version, ActorType: "system", ActorID: "operator", Status: &cancelled})
 					return err
@@ -237,12 +237,12 @@ func TestKernelRunDurableHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	activation := work.RunActivation{TenantID: "t", WorkID: w.ID, RunID: id, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver"}
+	activation := work.RunActivation{TenantID: "t", WorkID: w.ID, RunID: id, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", LeaseEpoch: w.LeaseEpoch}
 	if err := k.ActivateRun(ctx, activation); err == nil {
 		t.Fatal("unlinked run activated")
 	}
 	active := work.StatusActive
-	w, err = cp.ApplyWork(ctx, work.Mutation{TenantID: "t", WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", ActorType: "system", ActorID: "driver", Status: &active,
+	w, err = cp.ApplyWork(ctx, work.Mutation{TenantID: "t", WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", LeaseEpoch: w.LeaseEpoch, ActorType: "system", ActorID: "driver", Status: &active,
 		Links: []work.RunLink{{RunID: id, Role: work.RoleOwner, Generation: w.Generation, StageID: stage.ID}}})
 	if err != nil {
 		t.Fatal(err)

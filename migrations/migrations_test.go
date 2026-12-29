@@ -183,3 +183,24 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+// Seed the historical layout directly. Current store queries require post-baseline columns.
+func legacyIncident(t *testing.T, pool *pgxpool.Pool, tenant, key string, at time.Time) work.Work {
+	t.Helper()
+	for _, tpl := range work.Builtin() {
+		if tpl.ID != "incident" {
+			continue
+		}
+		if err := tpl.Normalize(); err != nil {
+			t.Fatal(err)
+		}
+		id := uuid.NewString()
+		execSQL(t, pool, `INSERT INTO agent_works (id,tenant_id,kind,status,title,goal,goal_hash,template,template_id,template_version,
+ queue,wake_at,create_idempotency_key,create_request_hash,created_at,updated_at)
+ VALUES ($1,$2,'incident','ACTIVE',$3,$4,'sha256:g',$5,'incident',1,'incident-investigate',$6,$3,'sha256:r',$6,$6)`,
+			id, tenant, key, mustJSON(t, work.GoalSpec{Intent: key}), mustJSON(t, tpl), at)
+		return work.Work{ID: id, TenantID: tenant}
+	}
+	t.Fatal("missing incident template")
+	return work.Work{}
+}

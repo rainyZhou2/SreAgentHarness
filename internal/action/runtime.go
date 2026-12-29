@@ -719,12 +719,20 @@ func (rt *Runtime) Expire(ctx context.Context, tenantID, actionID string) (Recor
 	return rt.Store.UpdateAction(ctx, rec, prev)
 }
 
-// Execute dispatches a READY action exactly once. It re-checks expiry,
-// policy, target version and freshness against a fresh snapshot, takes the
-// target lock, commits DISPATCHED, and only then calls the executor.
 const actionResultTimeout = 10 * time.Second
 
-func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out Record, err error) {
+func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (Record, error) {
+	return rt.execute(ctx, tenantID, actionID, nil)
+}
+
+func (rt *Runtime) ExecuteClaimed(ctx context.Context, tenantID, actionID string, authority WorkAuthority) (Record, error) {
+	if authority.WorkID == "" || authority.ExpectedVersion <= 0 || authority.LeaseOwner == "" || authority.LeaseEpoch <= 0 {
+		return Record{}, fmt.Errorf("%w: incomplete Work authority", ErrPrecondition)
+	}
+	return rt.execute(ctx, tenantID, actionID, &authority)
+}
+
+func (rt *Runtime) execute(ctx context.Context, tenantID, actionID string, authority *WorkAuthority) (out Record, err error) {
 	ctx, sp := span(ctx, "action.execute", attribute.String("action_id", actionID))
 	defer func() { endSpan(sp, &out, &err) }()
 	if err := ctx.Err(); err != nil {
@@ -737,41 +745,61 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	if rec.State != StateReady {
 		return rec, errState(rec, StateReady)
 	}
+	dispatchStore, atomicDispatch := rt.Store.(DispatchStore)
+	saveRefusal := rt.Store.UpdateAction
+	if authority != nil {
+		store, ok := rt.Store.(ClaimedDispatchStore)
+		if !ok || authority.WorkID != rec.WorkID {
+			return rec, fmt.Errorf("%w: scheduler execution requires atomic dispatch for the owning Work", ErrPrecondition)
+		}
+		saveRefusal = func(ctx context.Context, record Record, version int64) (Record, error) {
+			return store.RejectDispatch(ctx, record, version, *authority)
+		}
+	}
+	reject := func(record Record, reason string) (Record, error) {
+		rt.obs().Denied(rejectClass(reason))
+		record.State, record.Reason, record.UpdatedAt = StateRejected, reason, rt.now()
+		out, err := saveRefusal(ctx, record, record.Version)
+		if err != nil {
+			return record, err
+		}
+		return out, fmt.Errorf("%w: %s", ErrPrecondition, reason)
+	}
 	compensating := rec.CompensatesID != ""
 	if compensating && (rec.RestoreEffectKey == "" || rec.TargetUID == "" || rec.TargetVersion == "" || rec.BreakGlass != nil) {
-		return rt.reject(ctx, rec, "precondition failed: compensation has no approved provider evidence")
+		return reject(rec, "precondition failed: compensation has no approved provider evidence")
 	}
 	if len(rt.Allowed) > 0 && !slices.Contains(rt.Allowed, rec.ActionName) {
-		return rt.reject(ctx, rec, "policy: action is no longer enabled at this rollout stage")
+		return reject(rec, "policy: action is no longer enabled at this rollout stage")
 	}
 	if !rt.allowsTarget(rec.TargetRef) {
-		return rt.reject(ctx, rec, "policy: target is no longer inside the enabled resource scope")
+		return reject(rec, "policy: target is no longer inside the enabled resource scope")
 	}
 	exec, ok := rt.Registry.Lookup(rec.ActionName)
 	if !ok || exec.Descriptor().Version != rec.ActionVersion {
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "refused")
-		return rt.reject(ctx, rec, "action implementation changed since the plan was approved")
+		return reject(rec, "action implementation changed since the plan was approved")
 	}
 	desc := exec.Descriptor()
 	if rec.DescriptorHash != "" && desc.ContractHash() != rec.DescriptorHash {
 		// Same version string, different contract (schema, risk,
 		// idempotency): the approved plan must not be read as new arguments.
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "refused")
-		return rt.reject(ctx, rec, "action implementation changed since the plan was approved (descriptor contract differs)")
+		return reject(rec, "action implementation changed since the plan was approved (descriptor contract differs)")
 	}
 	now := rt.now()
 	if !now.Before(rec.ExpiresAt) {
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "refused")
-		return rt.reject(ctx, rec, "plan expired before dispatch")
+		return reject(rec, "plan expired before dispatch")
 	}
 	if g := rec.BreakGlass; g != nil && !g.ExpiresAt.IsZero() && !now.Before(g.ExpiresAt) {
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "refused")
-		return rt.reject(ctx, rec, "plan expired before dispatch: the break-glass grant lapsed")
+		return reject(rec, "plan expired before dispatch: the break-glass grant lapsed")
 	}
 	// Policy re-check: a stricter policy since approval wins.
 	d := rt.evaluatePolicy(ctx, desc, rec.Plan, now)
 	if d.Verdict == policy.Deny || d.PolicyVersion != rec.PolicyVersion || d.Risk != rec.Risk {
-		return rt.reject(ctx, rec, "policy changed since the plan was approved: "+d.Reason)
+		return reject(rec, "policy changed since the plan was approved: "+d.Reason)
 	}
 	required := max(d.RequiredApprovals, rec.Approvals)
 	preauthorized := !compensating && rt.preauthorized(ProposeRequest{WritesMode: "preauthorized"}, desc, d)
@@ -798,15 +826,15 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 			rt.qualityProblems(ctx, tenantID, rec.TargetRef, required, &snap)...)
 		if len(probs) > 0 {
 			rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "refused")
-			return rt.reject(ctx, rec, "precondition failed: "+strings.Join(probs, "; "))
+			return reject(rec, "precondition failed: "+strings.Join(probs, "; "))
 		}
 		if desc.VersionFact != "" {
 			f, _, conflict := snap.Value(rec.TargetRef, desc.VersionFact)
 			if conflict && rt.Quality == nil {
-				return rt.reject(ctx, rec, "precondition failed: sources disagree on "+desc.VersionFact)
+				return reject(rec, "precondition failed: sources disagree on "+desc.VersionFact)
 			}
 			if f.Value != rec.TargetVersion {
-				return rt.reject(ctx, rec, fmt.Sprintf("precondition failed: target version is %q, plan was for %q",
+				return reject(rec, fmt.Sprintf("precondition failed: target version is %q, plan was for %q",
 					f.Value, rec.TargetVersion))
 			}
 		}
@@ -816,7 +844,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	id, refs, effectTargets, err := rt.identity(ctx, tenantID, rec.TargetRef)
 	if err != nil {
 		if errors.Is(err, ErrAmbiguousTarget) {
-			return rt.reject(ctx, rec, "precondition failed: "+err.Error())
+			return reject(rec, "precondition failed: "+err.Error())
 		}
 		return rec, err
 	}
@@ -824,27 +852,26 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		// Same name, different resource (recreated, re-pointed alias): the
 		// approval was for the old one.
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "refused")
-		return rt.reject(ctx, rec, "precondition failed: target identity changed since the plan was approved")
+		return reject(rec, "precondition failed: target identity changed since the plan was approved")
 	}
 	lockKey := rec.LockKey()
 	if rt.Identity != nil {
 		lockKey = id.Ref
 	}
-	dispatchStore, atomicDispatch := rt.Store.(DispatchStore)
 	var decisionID string
 	if rt.Security != nil && desc.Risk.HasSideEffects() {
 		if !rt.allowsTarget(lockKey) {
-			return rt.reject(ctx, rec, "policy: resolved target is outside the enabled resource scope")
+			return reject(rec, "policy: resolved target is outside the enabled resource scope")
 		}
 		if !rt.DryRun && (!atomicDispatch || (rt.productionSecurity() && (id.UID == "" || rec.TargetUID != id.UID))) {
-			return rt.reject(ctx, rec, "production dispatch requires an atomic store and a pinned provider identity")
+			return reject(rec, "production dispatch requires an atomic store and a pinned provider identity")
 		}
 		decision, err := rt.authorize(ctx, rec.Plan, lockKey, rt.now())
 		if err != nil {
 			return rec, err
 		}
 		if decision.Effect != security.Allow && decision.Effect != security.RequireApproval {
-			return rt.reject(ctx, rec, "action authorization denied")
+			return reject(rec, "action authorization denied")
 		}
 		required = max(required, decision.RequiredApprovals)
 		if rt.productionSecurity() {
@@ -852,7 +879,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		}
 		decisionID = decision.DecisionID
 		if decisionID == "" {
-			return rt.reject(ctx, rec, "action authorization was not recorded")
+			return reject(rec, "action authorization was not recorded")
 		}
 	}
 	for _, ap := range rec.ApprovalLog {
@@ -860,18 +887,18 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 			continue
 		}
 		if !preauthorized || ap.Recommendation == nil || !slices.Contains(rt.Reviewed, rec.ActionName) {
-			return rt.reject(ctx, rec, "reviewed authorization policy changed")
+			return reject(rec, "reviewed authorization policy changed")
 		}
 		current, err := rt.recommend(ctx, rec.Plan)
 		if err != nil {
 			return rec, err
 		}
 		if current == nil || cpkit.MustHash(current) != cpkit.MustHash(ap.Recommendation) {
-			return rt.reject(ctx, rec, "reviewed recovery evidence changed")
+			return reject(rec, "reviewed recovery evidence changed")
 		}
 	}
 	if !rec.ApprovalsSatisfied(required, preauthorized, distinct, nil, rt.now()) {
-		return rt.reject(ctx, rec, "current policy requires a valid approval quorum")
+		return reject(rec, "current policy requires a valid approval quorum")
 	}
 	if uf, ok := rt.Store.(UnsettledFinder); ok && (!atomicDispatch || rt.DryRun) {
 		// An unknown effect outlives its lock: while one is open on the
@@ -910,7 +937,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		rec.State, rec.DryRun, rec.DispatchClass, rec.UpdatedAt = StateRejected, true, DefinitelyNotSent, now
 		rec.Reason = "dry-run: the plan passed every dispatch check; dispatch is simulated at this rollout stage"
 		rt.obs().Dispatch(rec.ActionName, string(rec.Risk), "dry_run")
-		out, err := rt.Store.UpdateAction(ctx, rec, prev)
+		out, err := saveRefusal(ctx, rec, prev)
 		if err != nil {
 			return rec, err
 		}
@@ -919,11 +946,11 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	var resources []quota.Quote
 	if len(rec.Resources) > 0 {
 		if !atomicDispatch {
-			return rt.reject(ctx, rec, "resource reservations require an atomic dispatch store")
+			return reject(rec, "resource reservations require an atomic dispatch store")
 		}
 		resources, err = refreshResources(ctx, exec, rec.Plan)
 		if errors.Is(err, ErrPrecondition) {
-			return rt.reject(ctx, rec, err.Error())
+			return reject(rec, err.Error())
 		}
 		if err != nil {
 			return rec, err
@@ -955,6 +982,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 	rec.DispatchedAt, rec.DispatchDeadline, rec.UpdatedAt = &dispatchedAt, &dispatchDeadline, dispatchedAt
 	if atomicDispatch {
 		rec, err = dispatchStore.ClaimDispatch(ctx, rec, prev, DispatchClaim{
+			Authority: authority,
 			Resources: resources, TargetRefs: refs, KernelTargets: effectTargets, LockUntil: now.Add(lockTTL),
 			DecisionID: decisionID, RequiredApprovals: required,
 			Preauthorized: preauthorized, DistinctApprover: distinct,
@@ -970,7 +998,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		if errors.Is(err, ErrPrecondition) {
 			// The Work authority check rolled back before dispatch. Persist a
 			// refusal so an old generation cannot spin forever as READY.
-			out, rejectErr := rt.reject(ctx, ready, "precondition failed: "+err.Error())
+			out, rejectErr := reject(ready, "precondition failed: "+err.Error())
 			if errors.Is(rejectErr, ErrPrecondition) {
 				rt.unlockTarget(ctx, tenantID, lockKey, ready.ID)
 			}
@@ -998,7 +1026,7 @@ func (rt *Runtime) Execute(ctx context.Context, tenantID, actionID string) (out 
 		xerr = fmt.Errorf("%w: execution deadline elapsed before sending", ErrNotApplied)
 	default:
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remaining)
-		result, xerr = exec.Execute(cctx, rec.Plan, rec.EffectKey)
+		result, xerr = rt.send(cctx, exec, rec, authority)
 		cancel()
 	}
 	done := rt.now()
@@ -1089,17 +1117,6 @@ func boundJSON(b json.RawMessage) json.RawMessage {
 		return json.RawMessage(`{"truncated":true}`)
 	}
 	return b
-}
-
-func (rt *Runtime) reject(ctx context.Context, rec Record, reason string) (Record, error) {
-	rt.obs().Denied(rejectClass(reason))
-	prev := rec.Version
-	rec.State, rec.Reason, rec.UpdatedAt = StateRejected, reason, rt.now()
-	out, err := rt.Store.UpdateAction(ctx, rec, prev)
-	if err != nil {
-		return rec, err
-	}
-	return out, fmt.Errorf("%w: %s", ErrPrecondition, reason)
 }
 
 // rejectClass maps a dispatch-time rejection to a bounded metric label.

@@ -234,6 +234,7 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		if stored.Version != expectedVersion || stored.PlanHash != r.PlanHash || stored.EffectKey != r.EffectKey {
 			return action.ErrVersionConflict
 		}
+		r.Permit = stored.Permit
 		if claim != nil && stored.State != action.StateReady {
 			return action.ErrInvalidState
 		}
@@ -245,6 +246,18 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 		if err != nil {
 			return err
 		}
+		requireLease := w.LeaseEpoch > 0 || w.LeaseOwner != ""
+		if claim != nil && claim.Authority != nil {
+			auth := claim.Authority
+			if auth.WorkID != w.ID || auth.ExpectedVersion != w.Version {
+				return work.ErrVersionConflict
+			}
+			if err := checkWorkLease(ctx, s, tx.QueryRowContext, w, auth.LeaseOwner, auth.LeaseEpoch); err != nil {
+				return err
+			}
+		} else if requireLease && stored.State == action.StateReady && r.State == action.StateRejected {
+			return work.ErrLeaseLost
+		}
 		if r.State == action.StateDispatched && stored.State != action.StateDispatched {
 			if stored.State != action.StateReady {
 				return action.ErrInvalidState
@@ -255,6 +268,13 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 				}
 			}
 			preauthorized, err := s.validateActionDispatch(ctx, tx, w, stored)
+			if err != nil {
+				return err
+			}
+			if requireLease && (claim == nil || claim.Authority == nil) {
+				return work.ErrLeaseLost
+			}
+			r.Permit, err = s.dispatchPermit(ctx, tx, stored)
 			if err != nil {
 				return err
 			}
@@ -310,7 +330,13 @@ func (s *Store) updateAction(ctx context.Context, r action.Record, expectedVersi
 				return err
 			}
 		}
-		return s.settleCompensationResult(ctx, tx, &w, r)
+		if err := s.settleCompensationResult(ctx, tx, &w, r); err != nil {
+			return err
+		}
+		if claim != nil && claim.Authority != nil {
+			return checkWorkLease(ctx, s, tx.QueryRowContext, w, claim.Authority.LeaseOwner, claim.Authority.LeaseEpoch)
+		}
+		return nil
 	})
 	return r, err
 }

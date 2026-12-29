@@ -11,7 +11,6 @@ import (
 	"go-sre-harness/internal/action"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/cpsql/pgdriver"
-	"go-sre-harness/internal/work"
 )
 
 func TestUpgradePreservesCompensationBindings(t *testing.T) {
@@ -19,18 +18,7 @@ func TestUpgradePreservesCompensationBindings(t *testing.T) {
 	ctx := t.Context()
 	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
 	t.Cleanup(func() { _ = store.Close() })
-	var template work.Template
-	for _, candidate := range work.Builtin() {
-		if candidate.ID == "incident" {
-			template = candidate
-		}
-	}
-	w, _, err := store.CreateWork(ctx, work.NewWork{TenantID: uuid.NewString(), Kind: work.KindIncident,
-		Title: "Recover a scale", Goal: work.GoalSpec{Intent: "Recover a scale"},
-		Template: template, IdempotencyKey: uuid.NewString(), Now: time.Now()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	w := legacyIncident(t, pool, uuid.NewString(), "Recover a scale", time.Now())
 	create := func(record string) (string, error) {
 		t.Helper()
 		id := uuid.NewString()
@@ -66,7 +54,7 @@ func TestUpgradePreservesCompensationBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	claimed, err := store.ClaimQueue(ctx, "scheduler", "", time.Now().Add(time.Second), time.Minute, 1)
-	if err != nil || len(claimed) != 1 || claimed[0].ID != w.ID {
+	if err != nil || len(claimed) != 1 || claimed[0].ID != w.ID || claimed[0].LeaseEpoch != 1 {
 		t.Fatalf("scheduler did not claim the Work: %+v (%v)", claimed, err)
 	}
 	_, err = pool.Exec(ctx, `UPDATE work_actions SET state='DISPATCHED', record=record-'restore_effect_key' WHERE id=$1`, guarded)

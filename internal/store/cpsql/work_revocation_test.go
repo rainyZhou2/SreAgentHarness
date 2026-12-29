@@ -12,7 +12,7 @@ import (
 )
 
 func TestAncestorCancelRevokesDescendantAuthorityAfterReopen(t *testing.T) {
-	forEachStore(t, func(t *testing.T, s *Store) {
+	runStoreContract(t, true, func(t *testing.T, s *Store) {
 		ctx, tn := context.Background(), tenant()
 		root := mustCreate(t, s, tn)
 		child, _, err := s.CreateChild(ctx, work.NewChild{ParentID: root.ID, Work: newWork(tn, cpkit.NewID())})
@@ -34,6 +34,10 @@ func TestAncestorCancelRevokesDescendantAuthorityAfterReopen(t *testing.T) {
 		if _, err := s.ClaimDueWorks(ctx, "test-worker", now.Add(time.Second), time.Minute, 200); err != nil {
 			t.Fatal(err)
 		}
+		leaf, err = s.GetWork(ctx, tn, leaf.ID)
+		if err != nil || leaf.LeaseEpoch == 0 {
+			t.Fatalf("leaf not claimed: %v", err)
+		}
 		pending := readyAction(t, s, leaf)
 		root, err = s.ApplyWork(ctx, work.Mutation{TenantID: tn, WorkID: root.ID, ActorType: "user",
 			Status: st(work.StatusCancelled)})
@@ -50,7 +54,7 @@ func TestAncestorCancelRevokesDescendantAuthorityAfterReopen(t *testing.T) {
 		}
 
 		req := work.RunActivation{TenantID: tn, WorkID: leaf.ID, RunID: runID, Generation: leaf.Generation,
-			StageID: stage.ID, LeaseOwner: "test-worker", ExpectedVersion: leaf.Version}
+			StageID: stage.ID, LeaseOwner: "test-worker", LeaseEpoch: leaf.LeaseEpoch, ExpectedVersion: leaf.Version}
 		if err := s.CheckRunActivation(ctx, req); err == nil {
 			t.Error("revoked leaf authorized activation")
 		}

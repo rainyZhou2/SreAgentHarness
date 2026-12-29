@@ -20,7 +20,7 @@ var _ work.Store = (*Store)(nil)
 
 const workCols = `id, tenant_id, kind, status, title, goal, goal_hash, template, generation, stage, stage_state,
 	replans, runs_started, cost_micros, reason, priority, owner_actor, source_event, version, last_event_seq,
-	wake_at, lease_owner, lease_until, created_at, updated_at, closed_at, queue, parent_work_id, root_work_id, depth`
+	wake_at, lease_owner, lease_epoch, lease_until, created_at, updated_at, closed_at, queue, parent_work_id, root_work_id, depth`
 
 // Work rows use microseconds in both stores. Command snapshots must round-trip at the same precision.
 func workTimestamp(t time.Time) time.Time {
@@ -35,7 +35,7 @@ func scanWork(r rowScanner) (work.Work, error) {
 	var kind, status, queue string
 	err := r.Scan(&w.ID, &w.TenantID, &kind, &status, &w.Title, &goal, &w.GoalHash, &tpl, &w.Generation, &w.Stage,
 		&state, &w.Replans, &w.RunsStarted, &w.CostMicros, &reason, &w.Priority, &owner, &source, &w.Version,
-		&w.LastSeq, &wake, &leaseOwner, &leaseUntil, &created, &updated, &closed, &queue, &parent, &root, &w.Depth)
+		&w.LastSeq, &wake, &leaseOwner, &w.LeaseEpoch, &leaseUntil, &created, &updated, &closed, &queue, &parent, &root, &w.Depth)
 	if errors.Is(err, sql.ErrNoRows) {
 		return w, work.ErrNotFound
 	}
@@ -365,7 +365,7 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 		if m.ExpectedVersion != 0 && m.ExpectedVersion != w.Version {
 			return fmt.Errorf("%w: expected %d, current %d", work.ErrVersionConflict, m.ExpectedVersion, w.Version)
 		}
-		if m.LeaseOwner != "" && (w.LeaseOwner != m.LeaseOwner || w.LeaseUntil == nil || !w.LeaseUntil.After(now)) {
+		if m.LeaseOwner != "" && (w.LeaseOwner != m.LeaseOwner || w.LeaseEpoch != m.LeaseEpoch || w.LeaseUntil == nil) {
 			return work.ErrLeaseLost
 		}
 		if m.RequireOpenLifecycle {
@@ -614,16 +614,29 @@ func (s *Store) applyWork(ctx context.Context, m work.Mutation, propagateCancell
 		if len(w.StageState) > 0 {
 			state = string(w.StageState)
 		}
-		res, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET status=?, reason=?, stage=?, stage_state=?, generation=?,
-			replans=?, runs_started=?, cost_micros=?, wake_at=?, lease_owner=?, lease_until=?, version=?,
-			last_event_seq=?, updated_at=?, closed_at=?, goal=?, goal_hash=?, queue=? WHERE tenant_id=? AND id=? AND version=?`),
+		args := []any{
 			string(w.Status), nullStr(w.Reason), w.Stage, state, w.Generation, w.Replans, w.RunsStarted, w.CostMicros,
 			s.tp(w.WakeAt), nullStr(w.LeaseOwner), s.tp(w.LeaseUntil), w.Version, w.LastSeq, s.t(w.UpdatedAt), s.tp(w.ClosedAt),
-			js(w.Goal), w.GoalHash, string(w.Queue), w.TenantID, w.ID, w.Version-1)
+			js(w.Goal), w.GoalHash, string(w.Queue), w.TenantID, w.ID, w.Version - 1,
+		}
+		var guard string
+		if m.LeaseOwner != "" {
+			var leaseArgs []any
+			guard, leaseArgs = s.workLeaseGuard(m.LeaseOwner, m.LeaseEpoch)
+			args = append(args, leaseArgs...)
+		}
+		res, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET status=?, reason=?, stage=?, stage_state=?, generation=?,
+			replans=?, runs_started=?, cost_micros=?, wake_at=?, lease_owner=?, lease_until=?, version=?,
+			last_event_seq=?, updated_at=?, closed_at=?, goal=?, goal_hash=?, queue=? WHERE tenant_id=? AND id=? AND version=?`+guard), args...)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			if m.LeaseOwner != "" {
+				return work.ErrLeaseLost
+			}
 			return work.ErrVersionConflict
 		}
 		if w.IsImprovement() && (goalChanged || w.Status.Terminal() || w.Reason == work.ImprovementOverdueReason || w.Reason == work.ImprovementReviewReason || from.Terminal()) {
@@ -832,6 +845,9 @@ const queueRank = `CASE queue WHEN 'critical-mitigation' THEN 0 WHEN 'incident-i
 // ClaimQueue leases up to limit due Works of one queue (empty: all queues,
 // most urgent queue first), by priority then wake time.
 func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, now time.Time, lease time.Duration, limit int) ([]work.Work, error) {
+	if strings.TrimSpace(owner) == "" || lease < time.Microsecond {
+		return nil, fmt.Errorf("%w: lease requires an owner and at least one microsecond", work.ErrInvalid)
+	}
 	if limit <= 0 {
 		limit = 16
 	}
@@ -841,19 +857,13 @@ func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, 
 	var out []work.Work
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		out = out[:0]
-		where, order := "", queueRank+", "
-		args := []any{s.t(now), s.t(now)}
-		if queue != "" {
-			where, order = " AND queue=?", ""
-			args = append(args, string(queue))
+		query, args := s.workCandidates(queue, now, limit)
+		if s.d == Postgres {
+			var err error
+			out, err = s.claimPostgresBatch(ctx, tx, query, args, owner, lease)
+			return err
 		}
-		args = append(args, limit)
-		fair, fairArgs := s.fairOrder(now)
-		args = append(args[:len(args)-1], append(fairArgs, limit)...)
-		rows, err := tx.QueryContext(ctx, s.q(`SELECT id FROM agent_works w WHERE wake_at IS NOT NULL AND wake_at <= ?
-			AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until < ?)
-			AND NOT EXISTS (SELECT 1 FROM work_revocations r WHERE r.tenant_id=w.tenant_id AND r.work_id=w.id AND r.generation>=w.generation)`+where+`
-			ORDER BY `+order+fair+`, wake_at LIMIT ?`+s.skipLocked()), args...)
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -870,12 +880,8 @@ func (s *Store) ClaimQueue(ctx context.Context, owner string, queue work.Queue, 
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		until := now.Add(lease)
 		for _, id := range ids {
-			row := tx.QueryRowContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=?
-				WHERE id=? AND (lease_until IS NULL OR lease_until < ?) RETURNING `+workCols),
-				owner, s.t(until), id, s.t(now))
-			w, err := scanWork(row)
+			w, err := s.claimWork(ctx, tx, id, owner, now, lease)
 			if errors.Is(err, work.ErrNotFound) {
 				continue
 			}
@@ -911,44 +917,6 @@ type Fairness struct {
 	FairTenants bool
 }
 
-// fairOrder renders the ORDER BY terms of the claim query and their args.
-func (s *Store) fairOrder(now time.Time) (string, []any) {
-	f := s.Fairness
-	prio := "priority"
-	var args []any
-	if f.Aging > 0 && f.MaxBoost > 0 {
-		waited := "(? - wake_at) / 1000000.0"
-		if s.d == Postgres {
-			waited = "EXTRACT(EPOCH FROM (?::timestamptz - wake_at))"
-		}
-		prio = "(priority + CASE WHEN " + waited + " / ? > ? THEN ? ELSE CAST(" + waited + " / ? AS INTEGER) END)"
-		secs := f.Aging.Seconds()
-		args = append(args, s.t(now), secs, f.MaxBoost, f.MaxBoost, s.t(now), secs)
-	}
-	out := prio + " DESC"
-	if f.FairTenants || len(f.TenantWeights) > 0 {
-		weight := "1.0"
-		if len(f.TenantWeights) > 0 {
-			weight = "CASE w.tenant_id"
-			for tenant, wgt := range f.TenantWeights {
-				if wgt <= 0 {
-					continue
-				}
-				weight += " WHEN ? THEN ?"
-				args = append(args, tenant, float64(wgt))
-			}
-			weight += " ELSE 1.0 END"
-			if weight == "CASE w.tenant_id ELSE 1.0 END" {
-				weight = "1.0"
-			}
-		}
-		out += `, (SELECT count(*) FROM agent_works x WHERE x.tenant_id = w.tenant_id AND x.queue = w.queue
-			AND x.lease_until IS NOT NULL AND x.lease_until >= ?) / ` + weight
-		args = append(args, s.t(now))
-	}
-	return out, args
-}
-
 // WorkByIdempotencyKey returns the Work created under a key (ErrNotFound
 // when the key is unused).
 func (s *Store) WorkByIdempotencyKey(ctx context.Context, tenantID, key string) (work.Work, error) {
@@ -960,9 +928,9 @@ func (s *Store) WorkByIdempotencyKey(ctx context.Context, tenantID, key string) 
 // shedding looks at it before admitting batch and background Works).
 func (s *Store) QueueDepth(ctx context.Context, queue work.Queue, now time.Time) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM agent_works WHERE queue=? AND wake_at IS NOT NULL AND wake_at <= ?
-		AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until < ?)`),
-		string(queue), s.t(now), s.t(now)).Scan(&n)
+	due, args := s.workDue(now)
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT count(*) FROM agent_works WHERE queue=? AND wake_at IS NOT NULL AND `+due+`
+		AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED')`), append([]any{string(queue)}, args...)...).Scan(&n)
 	return n, err
 }
 
@@ -979,9 +947,14 @@ func (s *Store) WakeDeferred(ctx context.Context, tenantID string, now time.Time
 	var ids []string
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		ids = ids[:0]
+		if s.d == Postgres {
+			if err := tx.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+				return err
+			}
+		}
 		rows, err := tx.QueryContext(ctx, s.q(`SELECT id FROM agent_works
 			WHERE tenant_id=? AND reason LIKE 'queued: %' AND wake_at IS NOT NULL AND wake_at > ?
-			AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until < ?)
+			AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') AND (lease_until IS NULL OR lease_until <= ?)
 			ORDER BY `+queueRank+`, priority DESC, wake_at LIMIT ?`+s.skipLocked()), tenantID, s.t(now), s.t(now), limit)
 		if err != nil {
 			return err
@@ -1084,38 +1057,6 @@ func (s *Store) ActiveWorkRuns(ctx context.Context, tenantID string) (map[work.Q
 		out[work.Queue(q)] = n
 	}
 	return out, rows.Err()
-}
-
-// ReleaseWork drops a lease without changing the Work (e.g. after a
-// processing error); the wake time stays, so it is retried.
-func (s *Store) ReleaseWork(ctx context.Context, tenantID, workID, owner string, retryAt time.Time) error {
-	// PostgreSQL cannot infer the type of a bare parameter inside CASE (it
-	// falls back to text), so the timestamp is cast there.
-	at := "?"
-	if s.d == Postgres {
-		at = "CAST(? AS TIMESTAMPTZ)"
-	}
-	now := s.now()
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=NULL, lease_until=NULL,
-			wake_at=CASE WHEN status IN ('SUCCEEDED','FAILED','CANCELLED') THEN NULL ELSE `+at+` END
-			WHERE tenant_id=? AND id=? AND lease_owner=?`), s.t(retryAt), tenantID, workID, owner)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil || n == 0 || retryAt.After(now) {
-			return err
-		}
-		var status work.Status
-		if err := tx.QueryRowContext(ctx, s.q(`SELECT status FROM agent_works WHERE tenant_id=? AND id=?`), tenantID, workID).Scan(&status); err != nil {
-			return err
-		}
-		if status.Terminal() {
-			return nil
-		}
-		return s.enqueueWorkWake(ctx, tx, tenantID, workID, now)
-	})
 }
 
 // WakeWork asks the orchestrator to look at a Work now (e.g. an approval

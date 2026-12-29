@@ -239,6 +239,7 @@ type Work struct {
 	LastSeq     int64           `json:"last_event_seq"`
 	WakeAt      *time.Time      `json:"wake_at,omitempty"`
 	LeaseOwner  string          `json:"-"`
+	LeaseEpoch  int64           `json:"-"`
 	LeaseUntil  *time.Time      `json:"-"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`

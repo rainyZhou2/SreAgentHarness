@@ -176,8 +176,9 @@ type Mutation struct {
 	ActorType       string
 	ActorID         string
 	Now             time.Time
-	// LeaseOwner, when set, requires the caller to still hold the Work lease.
+	// A scheduler pass retains the owner and epoch returned by its claim.
 	LeaseOwner string
+	LeaseEpoch int64
 	// Lifecycle checkpoints serialize on the Work row but do not advance its version.
 	RequireOpenLifecycle bool
 
@@ -224,6 +225,14 @@ type Mutation struct {
 func CheckMutation(m *Mutation) error {
 	if m.TenantID == "" || m.WorkID == "" {
 		return invalidf("tenant and work id are required")
+	}
+	if m.LeaseOwner != "" || m.LeaseEpoch != 0 || m.ReleaseLease {
+		if m.LeaseOwner == "" || m.LeaseEpoch <= 0 {
+			return ErrLeaseLost
+		}
+		if m.ExpectedVersion <= 0 {
+			return invalidf("leased mutation requires an expected Work version")
+		}
 	}
 	causal, err := CausalLinks(m.Subjects)
 	if err != nil {
@@ -331,6 +340,7 @@ type RunActivation struct {
 	StageID         string
 	ExpectedVersion int64
 	LeaseOwner      string
+	LeaseEpoch      int64
 }
 
 // PrepareOutcome binds omitted legacy identity fields without modifying the

@@ -176,12 +176,12 @@ func TestReleaseWorkDropsLease(t *testing.T) {
 		ctx, tn := context.Background(), "rel-"+cpkit.NewID()[24:]
 		w := mustCreate(t, s, tn)
 		now := s.now()
-		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=? WHERE tenant_id=? AND id=?`),
+		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=?, lease_epoch=1 WHERE tenant_id=? AND id=?`),
 			"o1", s.t(now.Add(time.Minute)), tn, w.ID); err != nil {
 			t.Fatal(err)
 		}
 		retry := now.Add(10 * time.Second).Truncate(time.Microsecond)
-		if err := s.ReleaseWork(ctx, tn, w.ID, "o1", retry); err != nil {
+		if err := s.ReleaseWork(ctx, tn, w.ID, "o1", 1, retry); err != nil {
 			t.Fatalf("release: %v", err)
 		}
 		got, err := s.GetWork(ctx, tn, w.ID)

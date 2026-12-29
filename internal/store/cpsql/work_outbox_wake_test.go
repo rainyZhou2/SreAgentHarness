@@ -35,11 +35,11 @@ func TestReleaseWorkPublishesImmediateRetry(t *testing.T) {
 		w := mustCreate(t, s, tn)
 		publishPendingWorkMessages(t, s)
 		now := s.now()
-		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=? WHERE tenant_id=? AND id=?`),
+		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=?, lease_epoch=1 WHERE tenant_id=? AND id=?`),
 			"owner", s.t(now.Add(time.Minute)), tn, w.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.ReleaseWork(ctx, tn, w.ID, "owner", now); err != nil {
+		if err := s.ReleaseWork(ctx, tn, w.ID, "owner", 1, now); err != nil {
 			t.Fatal(err)
 		}
 		msgs := publishPendingWorkMessages(t, s)

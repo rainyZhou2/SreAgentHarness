@@ -266,8 +266,37 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 				return kernel.NewWorker(kernel.Config{ID: id, Memory: &memory.Retriever{Store: ks, Artifacts: arts, Embedder: memory.HashingEmbedder{}}}, ks, arts, continuousInvestigator{}, tools.NewRegistry(probe), policy.Engine{Environment: "production"}, nil)
 			}
 			worker := newWorker("kernel-a")
-			if _, err := orch.Tick(ctx); err != nil {
-				t.Fatal(err)
+			if cp.Dialect() == cpsql.Postgres && phase == "recover" {
+				res, err := cp.DB().ExecContext(ctx, `UPDATE agent_works SET lease_until=lease_until-interval '3 minutes'
+					WHERE tenant_id=$1 AND id=$2 AND lease_owner=$3 AND lease_epoch=$4 AND lease_until IS NOT NULL`,
+					tenant, w.ID, orch.Owner, w.LeaseEpoch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("missing crashed scheduler lease: %d, %v", n, err)
+				}
+			}
+			tickWork := func() {
+				t.Helper()
+				// Only wakes due on the scenario clock may advance to the PostgreSQL clock.
+				if cp.Dialect() == cpsql.Postgres {
+					if _, err := cp.DB().ExecContext(ctx, `UPDATE agent_works SET wake_at=clock_timestamp()
+						WHERE tenant_id=$1 AND id=$2 AND wake_at <= $3 AND wake_at > clock_timestamp()`,
+						tenant, w.ID, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := orch.Tick(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tickWork()
+			if process && phase == "recover" {
+				current, err := cp.GetWork(ctx, tenant, w.ID)
+				if err != nil || w.LeaseEpoch <= 0 || current.LeaseEpoch != w.LeaseEpoch+1 {
+					t.Fatalf("scheduler takeover epoch %d -> %d: %v", w.LeaseEpoch, current.LeaseEpoch, err)
+				}
 			}
 			var oldApproval string
 			var crashed bool
@@ -281,9 +310,7 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 					}
 				}
 				for tick := 0; tick < 40; tick++ {
-					if _, err := orch.Tick(ctx); err != nil {
-						t.Fatal(err)
-					}
+					tickWork()
 					links, err := cp.ListRunLinks(ctx, tenant, w.ID)
 					if err != nil {
 						t.Fatal(err)
@@ -293,11 +320,13 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 							continue
 						}
 						if cycle == 2 && !crashed {
-							lease, err := ks.ClaimStep(ctx, link.RunID, "dead-worker", time.Millisecond)
+							lease, err := ks.ClaimStep(ctx, link.RunID, "dead-worker", time.Minute)
 							if err != nil {
 								t.Fatal(err)
 							}
-							time.Sleep(5 * time.Millisecond)
+							if _, err := ks.RenewLease(ctx, lease, 0); err != nil {
+								t.Fatal(err)
+							}
 							worker = newWorker("kernel-b")
 							orch.Owner = "work-b"
 							if err := worker.ExecuteOne(ctx, link.RunID); err != nil {
@@ -367,6 +396,15 @@ func TestContinuousWorkKernelFailover(t *testing.T) {
 				keys := strings.Fields(string(b))
 				if len(keys) != 2 || keys[0] == keys[1] {
 					t.Fatalf("effects repeated or missing after process exit: %q", b)
+				}
+				actions, err := cp.ListActions(ctx, tenant, w.ID)
+				if err != nil || len(actions) != len(keys) {
+					t.Fatalf("unexpected dispatch count %d after recovery: %v", len(actions), err)
+				}
+				for i, a := range actions {
+					if a.Generation != i+1 || a.EffectKey != keys[i] || a.State != action.StateVerified {
+						t.Fatalf("cycle %d does not match its verified downstream effect: %s", i+1, a.State)
+					}
 				}
 			}
 			if !crashed || exec.calls != wantCalls || probe.calls != wantCalls || w.RunsStarted != 2 {

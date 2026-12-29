@@ -15,7 +15,7 @@ func TestRunActivationAuthority(t *testing.T) {
 		ctx, tn := context.Background(), tenant()
 		now := time.Now().UTC()
 		w := mustCreate(t, s, tn)
-		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=? WHERE tenant_id=? AND id=?`),
+		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE agent_works SET lease_owner=?, lease_until=?, lease_epoch=1 WHERE tenant_id=? AND id=?`),
 			"driver", s.t(now.Add(time.Minute)), tn, w.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -26,13 +26,13 @@ func TestRunActivationAuthority(t *testing.T) {
 		stage, _ := w.CurrentStage()
 		runID := cpkit.NewID()
 		w, err = s.ApplyWork(ctx, work.Mutation{TenantID: tn, WorkID: w.ID, ExpectedVersion: w.Version,
-			LeaseOwner: "driver", ActorType: "system", ActorID: "driver", Status: st(work.StatusActive),
+			LeaseOwner: "driver", LeaseEpoch: w.LeaseEpoch, ActorType: "system", ActorID: "driver", Status: st(work.StatusActive),
 			Links: []work.RunLink{{RunID: runID, Role: work.RoleOwner, StageID: stage.ID, Generation: w.Generation}}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		req := work.RunActivation{TenantID: tn, WorkID: w.ID, RunID: runID, Generation: w.Generation,
-			StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver"}
+			StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", LeaseEpoch: w.LeaseEpoch}
 		if err := s.CheckRunActivation(ctx, req); err != nil {
 			t.Fatal(err)
 		}
@@ -51,6 +51,7 @@ func TestRunActivationAuthority(t *testing.T) {
 		}{
 			{"tenant", func(r *work.RunActivation) { r.TenantID = "other" }, work.ErrNotFound},
 			{"version", func(r *work.RunActivation) { r.ExpectedVersion++ }, work.ErrVersionConflict},
+			{"epoch", func(r *work.RunActivation) { r.LeaseEpoch++ }, work.ErrLeaseLost},
 			{"lease", func(r *work.RunActivation) { r.LeaseOwner = "stale" }, work.ErrLeaseLost},
 			{"generation", func(r *work.RunActivation) { r.Generation++ }, work.ErrInvalid},
 			{"stage", func(r *work.RunActivation) { r.StageID = "old" }, work.ErrInvalid},
@@ -66,6 +67,13 @@ func TestRunActivationAuthority(t *testing.T) {
 			})
 		}
 		s.Clock = func() time.Time { return now.Add(2 * time.Minute) }
+		if s.d == Postgres {
+			if err := s.CheckRunActivation(ctx, req); err != nil {
+				t.Fatalf("application clock invalidated live PostgreSQL lease: %v", err)
+			}
+			expireWorkLease(t, s, w)
+			s.Clock = func() time.Time { return time.Unix(0, 0) }
+		}
 		if err := s.CheckRunActivation(ctx, req); !errors.Is(err, work.ErrLeaseLost) {
 			t.Fatalf("expired owner authorized activation: %v", err)
 		}

@@ -390,6 +390,7 @@ type Approval struct {
 // Record is the persisted action (the Work-level effect ledger entry).
 type Record struct {
 	Plan
+	Permit                *DispatchPermit       `json:"dispatch_permit,omitempty"`
 	ReadySince            *time.Time            `json:"ready_since,omitempty"`
 	RecommendCompensation bool                  `json:"recommend_compensation,omitempty"`
 	State                 State                 `json:"state"`

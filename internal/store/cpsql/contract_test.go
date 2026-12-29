@@ -440,7 +440,7 @@ func TestWatchFiresOnce(t *testing.T) {
 // T07: due works are leased to one owner; an expired lease can be claimed;
 // a stale owner cannot write.
 func TestClaimDueWorks(t *testing.T) {
-	forEachStore(t, func(t *testing.T, s *Store) {
+	runStoreContract(t, true, func(t *testing.T, s *Store) {
 		ctx, tn := context.Background(), tenant()
 		w := mustCreate(t, s, tn)
 		a, err := s.ClaimDueWorks(ctx, "owner-a", t0.Add(time.Second), time.Minute, 100)
@@ -454,13 +454,16 @@ func TestClaimDueWorks(t *testing.T) {
 		if containsWork(b, w.ID) {
 			t.Fatal("lease not exclusive")
 		}
-		c, _ := s.ClaimDueWorks(ctx, "owner-b", t0.Add(2*time.Minute), time.Minute, 100)
-		if !containsWork(c, w.ID) {
-			t.Fatal("expired lease not reclaimed")
+		if s.d == Postgres {
+			expireWorkLease(t, s, w)
+		}
+		c, err := s.ClaimDueWorks(ctx, "owner-b", t0.Add(2*time.Minute), time.Minute, 100)
+		if err != nil || !containsWork(c, w.ID) {
+			t.Fatalf("expired lease not reclaimed: %v", err)
 		}
 		cur, _ := s.GetWork(ctx, tn, w.ID)
 		if _, err := s.ApplyWork(ctx, work.Mutation{ActorType: "system", ActorID: "test", TenantID: tn, WorkID: w.ID, ExpectedVersion: cur.Version,
-			Now: t0.Add(2 * time.Minute), LeaseOwner: "owner-a", Status: st(work.StatusActive)}); !errors.Is(err, work.ErrLeaseLost) {
+			Now: t0.Add(2 * time.Minute), LeaseOwner: "owner-a", LeaseEpoch: cur.LeaseEpoch, Status: st(work.StatusActive)}); !errors.Is(err, work.ErrLeaseLost) {
 			t.Fatalf("stale owner: %v", err)
 		}
 	})

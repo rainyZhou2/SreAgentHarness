@@ -8,7 +8,6 @@ import (
 
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/cpsql/pgdriver"
-	"go-sre-harness/internal/work"
 )
 
 func TestUpgradeRecoversCancelledGenerationAfterReopen(t *testing.T) {
@@ -18,30 +17,14 @@ func TestUpgradeRecoversCancelledGenerationAfterReopen(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	tenant := uuid.NewString()
 	start := time.Now().Add(-time.Hour).UTC()
-	var tpl work.Template
-	for _, candidate := range work.Builtin() {
-		if candidate.ID == "incident" {
-			tpl = candidate
-		}
-	}
-	create := func(key string, at time.Time) work.Work {
-		w, _, err := store.CreateWork(ctx, work.NewWork{TenantID: tenant, Kind: work.KindIncident,
-			Title: key, Goal: work.GoalSpec{Intent: key}, Template: tpl, IdempotencyKey: key, Now: at})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return w
-	}
-	parent := create("parent", start)
-	older := create("existing child", start.Add(time.Minute))
-	newer := create("new child", start.Add(4*time.Minute))
+	parent := legacyIncident(t, pool, tenant, "parent", start)
+	older := legacyIncident(t, pool, tenant, "existing child", start.Add(time.Minute))
+	newer := legacyIncident(t, pool, tenant, "new child", start.Add(4*time.Minute))
 	execSQL(t, pool, `UPDATE agent_works SET parent_work_id=$1, root_work_id=$1, depth=1 WHERE tenant_id=$2 AND id=$3`, parent.ID, tenant, older.ID)
-	if _, err := store.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: parent.ID, ActorType: "user", Status: ptr(work.StatusCancelled)}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: parent.ID, ActorType: "user", Status: ptr(work.StatusActive), Generation: ptr(2), Command: &work.CommandRecord{Key: "reopen", RequestHash: "reopen", Type: work.CmdReopen}}); err != nil {
-		t.Fatal(err)
-	}
+	execSQL(t, pool, `UPDATE agent_works SET status='CANCELLED', version=2 WHERE tenant_id=$1 AND id=$2`, tenant, parent.ID)
+	execSQL(t, pool, `INSERT INTO work_revocations (tenant_id,work_id,generation,source_work_id,source_generation,created_at,next_attempt_at)
+ SELECT tenant_id,id,generation,$2,1,$3,$3 FROM agent_works WHERE tenant_id=$1 AND (id=$2 OR parent_work_id=$2)`, tenant, parent.ID, start.Add(2*time.Minute))
+	execSQL(t, pool, `UPDATE agent_works SET status='ACTIVE',generation=2,version=3 WHERE tenant_id=$1 AND id=$2`, tenant, parent.ID)
 	execSQL(t, pool, `UPDATE agent_works SET parent_work_id=$1, root_work_id=$1, depth=1 WHERE tenant_id=$2 AND id=$3`, parent.ID, tenant, newer.ID)
 	execSQL(t, pool, `INSERT INTO admission_budgets (tenant_id,queue,resource,capacity,reserved)
 		VALUES ($1,'test','model_run',2,2)`, tenant)
@@ -57,6 +40,10 @@ func TestUpgradeRecoversCancelledGenerationAfterReopen(t *testing.T) {
 		tenant, overlapReservation, newer.ID, "stage:"+newer.ID+":g1:diagnose:queue", start.Add(time.Hour))
 	if err := AdoptBaseline(ctx, pool); err != nil {
 		t.Fatal(err)
+	}
+	reopened, err := store.GetWork(ctx, tenant, parent.ID)
+	if err != nil || reopened.Generation != 2 || reopened.LeaseEpoch != 0 {
+		t.Fatalf("reopened work lost generation or gained a claim: %+v (%v)", reopened, err)
 	}
 	var generation int
 	for _, id := range []string{oldReservation, overlapReservation} {

@@ -12,7 +12,15 @@ import (
 	"go-sre-harness/internal/security"
 )
 
+type WorkAuthority struct {
+	WorkID          string
+	ExpectedVersion int64
+	LeaseOwner      string
+	LeaseEpoch      int64
+}
+
 type DispatchClaim struct {
+	Authority         *WorkAuthority
 	Resources         []quota.Quote
 	TargetRefs        []string
 	KernelTargets     []string
@@ -25,6 +33,11 @@ type DispatchClaim struct {
 
 type DispatchStore interface {
 	ClaimDispatch(context.Context, Record, int64, DispatchClaim) (Record, error)
+}
+
+type ClaimedDispatchStore interface {
+	DispatchStore
+	RejectDispatch(context.Context, Record, int64, WorkAuthority) (Record, error)
 }
 
 func (rt *Runtime) evaluatePolicy(ctx context.Context, desc Descriptor, plan Plan, now time.Time) policy.Decision {

@@ -90,7 +90,7 @@ func TestTeamActivationWithSingleConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE agent_works SET lease_owner='driver',lease_until=clock_timestamp()+interval '1 minute' WHERE tenant_id=$1 AND id=$2`, tenant, w.ID); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE agent_works SET lease_owner='driver',lease_epoch=1,lease_until=clock_timestamp()+interval '1 minute' WHERE tenant_id=$1 AND id=$2`, tenant, w.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := kernel.EnsureProfile(ctx, tenant, "p", 1, []byte("{}")); err != nil {
@@ -103,12 +103,12 @@ func TestTeamActivationWithSingleConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	active := work.StatusActive
-	w, err = control.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", ActorType: "system", ActorID: "driver", Status: &active,
+	w, err = control.ApplyWork(ctx, work.Mutation{TenantID: tenant, WorkID: w.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", LeaseEpoch: 1, ActorType: "system", ActorID: "driver", Status: &active,
 		Links: []work.RunLink{{RunID: run.ID, Role: work.RoleOwner, StageID: stage.ID, Generation: w.Generation}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := work.RunActivation{TenantID: tenant, WorkID: w.ID, RunID: run.ID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver"}
+	req := work.RunActivation{TenantID: tenant, WorkID: w.ID, RunID: run.ID, Generation: w.Generation, StageID: stage.ID, ExpectedVersion: w.Version, LeaseOwner: "driver", LeaseEpoch: 1}
 	runs := workengine.KernelRuns{Server: &api.Server{Store: kernel}, SharedActivation: teamActivation(kernel, control)}
 	stale := req
 	stale.ExpectedVersion++

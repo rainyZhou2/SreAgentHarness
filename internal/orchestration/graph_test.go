@@ -1,6 +1,7 @@
 package orchestration
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -169,7 +170,7 @@ func TestRunWakerWakesOwningWork(t *testing.T) {
 		t.Fatalf("links: %d", len(links))
 	}
 	// Park the Work far in the future, as a long poll interval would.
-	if err := h.store.ReleaseWork(h.ctx, "t1", w.ID, "nobody", h.clock.Now()); err != nil {
+	if err := h.store.ReleaseWork(h.ctx, "t1", w.ID, "nobody", 1, h.clock.Now()); !errors.Is(err, work.ErrLeaseLost) {
 		t.Fatal(err)
 	}
 	if _, err := h.store.DB().Exec(`UPDATE agent_works SET wake_at=? WHERE id=?`, h.clock.Now().Add(time.Hour).UnixMicro(), w.ID); err != nil {

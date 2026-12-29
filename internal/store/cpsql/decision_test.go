@@ -147,10 +147,10 @@ func TestDecisionBatchRejectsStaleAndForeignWrites(t *testing.T) {
 				case "stale work CAS":
 					m.ExpectedVersion++
 				case "lost lease":
-					m.LeaseOwner = "absent"
+					m.LeaseOwner, m.LeaseEpoch = "absent", 1
 				case "expired lease":
-					m.LeaseOwner = "owner"
-					if _, err := s.db.ExecContext(context.Background(), s.q(`UPDATE agent_works SET lease_owner=?, lease_until=? WHERE tenant_id=? AND id=?`), "owner", s.t(t0.Add(-time.Second)), w.TenantID, w.ID); err != nil {
+					m.LeaseOwner, m.LeaseEpoch = "owner", 1
+					if _, err := s.db.ExecContext(context.Background(), s.q(`UPDATE agent_works SET lease_owner=?, lease_until=?, lease_epoch=1 WHERE tenant_id=? AND id=?`), "owner", s.t(t0.Add(-time.Second)), w.TenantID, w.ID); err != nil {
 						t.Fatal(err)
 					}
 				case "stale generation":

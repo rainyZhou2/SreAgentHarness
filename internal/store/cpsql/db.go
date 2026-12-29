@@ -53,10 +53,11 @@ type Store struct {
 	TxRetries                     int
 	LockTimeout, StatementTimeout time.Duration
 	// Fairness orders Works at claim time (aging, tenant fairness).
-	Fairness                   Fairness
-	RequireActionAuthorization bool
-	ActionSecurityTier         governance.Tier
-	ownsDB                     bool
+	Fairness                      Fairness
+	DispatchRegion, DispatchBuild string
+	RequireActionAuthorization    bool
+	ActionSecurityTier            governance.Tier
+	ownsDB                        bool
 }
 
 func OpenPostgres(db *sql.DB, constraintName func(error) string) *Store {

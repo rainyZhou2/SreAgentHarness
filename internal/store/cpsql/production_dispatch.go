@@ -18,7 +18,14 @@ import (
 	"go-sre-harness/internal/security"
 )
 
-var _ action.DispatchStore = (*Store)(nil)
+var _ action.ClaimedDispatchStore = (*Store)(nil)
+
+func (s *Store) RejectDispatch(ctx context.Context, record action.Record, version int64, authority action.WorkAuthority) (action.Record, error) {
+	if record.State != action.StateRejected {
+		return record, action.ErrInvalidState
+	}
+	return s.updateAction(ctx, record, version, &action.DispatchClaim{Authority: &authority}, 0)
+}
 
 func (s *Store) ClaimDispatch(ctx context.Context, record action.Record, version int64, claim action.DispatchClaim) (action.Record, error) {
 	if record.State != action.StateDispatched {
