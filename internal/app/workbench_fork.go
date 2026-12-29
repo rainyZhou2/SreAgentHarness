@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,15 +12,20 @@ import (
 	"go-sre-harness/internal/workbench"
 )
 
-func workBenchFork(args []string, out, stderr io.Writer) int {
+func workBenchFork(ctx context.Context, args []string, out, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fork", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	digest := fs.String("digest", "", "expected recording digest")
-	step := fs.Int64("step", 0, "last committed tool step")
+	step := fs.Int64("step", -1, "committed cutoff step")
 	against := fs.String("against", "", "comparison recording")
 	other := fs.String("other-digest", "", "comparison digest")
 	html := fs.Bool("html", false, "render local HTML")
-	if len(args) == 0 || fs.Parse(args[1:]) != nil || fs.NArg() != 0 || (*against == "") != (*other == "") || *digest == "" || *step <= 0 {
+	model := fs.String("local-model", "", "opt in to one read-only local model review")
+	endpoint := fs.String("endpoint", "", "loopback chat completions URL")
+	socket := fs.String("model-socket", "", "absolute path to the Docker Model Runner socket")
+	ledger := fs.String("ledger", "", "fresh local model ledger directory")
+	if len(args) == 0 || fs.Parse(args[1:]) != nil || fs.NArg() != 0 || (*against == "") != (*other == "") || *digest == "" || *step < 0 ||
+		(*model == "") != (*ledger == "") || (*model == "") != (*endpoint == "" && *socket == "") || *endpoint != "" && *socket != "" {
 		fmt.Fprintln(stderr, workBenchUsage)
 		return 2
 	}
@@ -46,11 +52,14 @@ func workBenchFork(args []string, out, stderr io.Writer) int {
 	if err == nil {
 		var fork workbench.ForkReport
 		fork, err = workbench.ForkRecording(raw, *digest, *step, second, *other)
-		if err == nil {
+		if err == nil && *model != "" {
+			err = reviewFork(ctx, &fork, *model, *endpoint, *socket, *ledger)
+		}
+		if err == nil || fork.Inference != nil {
 			if *html {
-				err = fork.HTML(out)
+				err = errors.Join(err, fork.HTML(out))
 			} else {
-				err = json.NewEncoder(out).Encode(fork)
+				err = errors.Join(err, json.NewEncoder(out).Encode(fork))
 			}
 		}
 	}
