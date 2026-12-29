@@ -54,6 +54,16 @@ spec:
         {{- end }}
       {{- end }}
       topologySpreadConstraints:
+        {{- if $.Values.zoneSpread }}
+        - maxSkew: 1
+          minDomains: 3
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- toYaml $selector | nindent 14 }}
+        {{- end }}
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           {{- if $.Values.strictSpread }}
@@ -83,6 +93,9 @@ spec:
             - secretRef: {name: {{ . | quote }}}
           {{- end }}
           env:
+            {{- if $.Values.databaseBudget.maxConnections }}
+            - {name: HARNESS_DB_POOL_MAX, value: {{ index $.Values.databaseBudget $role | quote }}}
+            {{- end }}
             - name: HARNESS_DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: {{ $.Values.runtimeSecret | quote }}, key: database-url}

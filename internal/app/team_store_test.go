@@ -19,6 +19,7 @@ import (
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/cpsql/pgdriver"
 	"go-sre-harness/internal/store/pg"
+	"go-sre-harness/internal/store/pgmetrics"
 	"go-sre-harness/internal/work"
 	"go-sre-harness/internal/workengine"
 	"go-sre-harness/migrations"
@@ -173,7 +174,7 @@ func TestTeamPoolSaturationAndCleanup(t *testing.T) {
 		t.Fatal("control plane missed overrides")
 	}
 	reg := obs.NewRegistry()
-	collectPoolMetrics(reg, pool)
+	pgmetrics.Pool(reg, pool)
 	func() {
 		conn, err := pool.Acquire(t.Context())
 		if err != nil {

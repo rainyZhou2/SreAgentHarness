@@ -9,9 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/orchestration"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/store/pgmetrics"
 	"go-sre-harness/internal/work"
 )
 
@@ -31,6 +34,16 @@ func TestDashboardsReferenceExportedMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := obs.NewMetrics()
+	pool, err := pgxpool.New(t.Context(), "postgres://localhost/metrics?pool_min_conns=0&pool_min_idle_conns=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	pgmetrics.Pool(m.Reg, pool)
+	pgmetrics.Recovery(m.Reg, func(context.Context) (int64, float64, error) { return 1, 2, nil }, func(context.Context) (cpsql.ControlHealth, error) {
+		age := 1.0
+		return cpsql.ControlHealth{CheckpointAge: &age}, nil
+	})
 	om := orchestration.NewMetrics(m.Reg, s)
 	om.GuardDenied("scope", "x") // counters export once touched
 	// Current control-plane metrics are exported once touched too.

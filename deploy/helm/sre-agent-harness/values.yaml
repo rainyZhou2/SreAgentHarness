@@ -10,6 +10,13 @@ replicas:
   scheduler: 2
 jetstreamReplicas: null
 strictSpread: false
+zoneSpread: false
+databaseBudget:
+  maxConnections: 0
+  reserved: 20
+  api: 8
+  worker: 12
+  scheduler: 6
 runtimeSecret: harness-runtime
 # Optional runtimeSecret keys mounted read-only as /auth/<key>.
 runtimeConfigKey: ""

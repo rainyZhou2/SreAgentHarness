@@ -1,0 +1,19 @@
+deploymentTier: production
+replicas:
+  api: 3
+  worker: 3
+  scheduler: 3
+strictSpread: true
+zoneSpread: true
+jetstreamReplicas: 3
+metrics:
+  enabled: true
+databaseBudget:
+  maxConnections: 160
+  reserved: 44
+artifactBackend: s3
+artifactClaim: ""
+runtimeConfigKey: config.yaml
+actions:
+  enabled: false
+  dryRun: true

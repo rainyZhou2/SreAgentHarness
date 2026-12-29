@@ -4,6 +4,25 @@
 groups:
   - name: harness-v2-safety
     rules:
+      - alert: HarnessRecoveryObservationFailed
+        expr: max by (job) (harness_recovery_scrape_failed) > 0
+        for: 2m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Unable to read dispatch or notification state"
+      - alert: HarnessRecoveryCheckpointStale
+        expr: max by (job) (harness_checkpoint_age_seconds) > 180
+        labels: {severity: page}
+        annotations:
+          summary: "The joint recovery point is more than three minutes old"
+          description: "Validate WAL replay, artifact checksums and key access. Regional dispatch closes after five minutes."
+      - alert: HarnessOutboxPublishDelay
+        expr: max by (job, stream) (harness_outbox_oldest_seconds) > 60
+        for: 2m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Delayed {{ $labels.stream }} notifications"
+          description: "Check JetStream quorum and the publisher before resuming queue intake."
       - alert: HarnessActionBudgetStalled
         expr: harness_action_budget_oldest_seconds > 900
         for: 2m

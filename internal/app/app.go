@@ -47,6 +47,7 @@ import (
 	"go-sre-harness/internal/securityapi"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/store/pg"
+	"go-sre-harness/internal/store/pgmetrics"
 	"go-sre-harness/internal/stream"
 	"go-sre-harness/internal/tools"
 	"go-sre-harness/internal/tools/artifactq"
@@ -273,7 +274,7 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	}
 
 	metrics := obs.NewMetrics()
-	collectPoolMetrics(metrics.Reg, pool)
+	pgmetrics.Pool(metrics.Reg, pool)
 	h := plugin.NewHost(mode, log)
 	control := db.control(pool)
 	h.Provide("inventory", control.Inventory())
@@ -307,11 +308,8 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 				emit("harness_runs", map[string]string{"status": st}, float64(n))
 			}
 		}
-		if n, err := store.OutboxBacklog(ctx); err == nil {
-			emit("harness_outbox_backlog", nil, float64(n))
-		}
 	})
-
+	pgmetrics.Recovery(metrics.Reg, store.OutboxHealth, control.ControlHealth)
 	h.CoreVersion = Version
 	h.Store, h.Metrics, h.Settings = store, metrics, cfgFile.Settings
 	h.MemoryAuthority = control

@@ -7,6 +7,18 @@
 {{- end }}
 
 {{- define "harness.validate" -}}
+{{- $budget := .Values.databaseBudget -}}
+{{- $required := int64 $budget.reserved -}}
+{{- range $role, $count := .Values.replicas -}}
+{{- if and $.Values.zoneSpread (lt (int $count) 3) -}}
+{{- fail (printf "zoneSpread requires at least three replicas for %s" $role) -}}
+{{- end -}}
+{{- /* Each role can surge by one pod. Each process also owns a LISTEN session. */ -}}
+{{- $required = add $required (mul (add1 $count) (add1 (index $budget $role))) -}}
+{{- end -}}
+{{- if and (gt (int64 $budget.maxConnections) 0) (gt $required (int64 $budget.maxConnections)) -}}
+{{- fail (printf "databaseBudget requires at least %d connections including reserve and rollout" $required) -}}
+{{- end -}}
 {{- if eq .Values.migrationSecret .Values.runtimeSecret -}}
 {{- fail "use a separate migration identity" -}}
 {{- end -}}

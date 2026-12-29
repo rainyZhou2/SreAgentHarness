@@ -25,10 +25,18 @@ type databaseSettings struct {
 	retries, maxRunning   int
 	admissionTimeout      time.Duration
 	admissionLimit        int
+	poolMax               int32
 }
 
 func databaseConfig(e Env) (databaseSettings, error) {
 	cfg := databaseSettings{idle: time.Minute, retries: pg.DefaultTxRetries, admissionTimeout: 45 * time.Second, admissionLimit: 128}
+	if raw := e("HARNESS_DB_POOL_MAX"); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 16)
+		if err != nil || n == 0 {
+			return databaseSettings{}, errors.New("HARNESS_DB_POOL_MAX must be between 1 and 65535")
+		}
+		cfg.poolMax = int32(n)
+	}
 	if raw := e("HARNESS_DB_ADMISSION_TIMEOUT"); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d < 0 || d > 5*time.Minute || d > 0 && d < time.Millisecond {
@@ -95,6 +103,12 @@ func (d databaseSettings) writer(url string) (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, errors.New("invalid HARNESS_DATABASE_URL")
 	}
+	if d.poolMax > 0 {
+		cfg.MaxConns = min(cfg.MaxConns, d.poolMax)
+		if max(cfg.MinConns, cfg.MinIdleConns) > cfg.MaxConns {
+			return nil, errors.New("database connection minimum exceeds pool budget")
+		}
+	}
 	pg.ConfigureWriter(cfg)
 	if d.idle > 0 {
 		cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
@@ -123,19 +137,4 @@ func teamActivation(kernel *pg.Store, control *cpsql.Store) func(context.Context
 	return kernel.AuthorizedActivation(func(ctx context.Context, tx pgx.Tx, req work.RunActivation) (time.Time, error) {
 		return cpsql.CheckActivationTx(ctx, control, tx.QueryRow, req)
 	})
-}
-
-func collectPoolMetrics(reg *obs.Registry, pool *pgxpool.Pool) {
-	reg.Collect("harness_db_pool_connections", "PostgreSQL connections per process.", func(_ context.Context, emit func(string, map[string]string, float64)) {
-		stat := pool.Stat()
-		emit("harness_db_pool_connections", map[string]string{"state": "acquired"}, float64(stat.AcquiredConns()))
-		emit("harness_db_pool_connections", map[string]string{"state": "idle"}, float64(stat.IdleConns()))
-		emit("harness_db_pool_connections", map[string]string{"state": "constructing"}, float64(stat.ConstructingConns()))
-		emit("harness_db_pool_limit", nil, float64(stat.MaxConns()))
-		emit("harness_db_pool_canceled_acquires", nil, float64(stat.CanceledAcquireCount()))
-		emit("harness_db_pool_wait_seconds", nil, stat.EmptyAcquireWaitTime().Seconds())
-	})
-	reg.Describe("harness_db_pool_limit", "Maximum PostgreSQL connections per process.")
-	reg.Describe("harness_db_pool_canceled_acquires", "Pool acquisitions canceled since process start.")
-	reg.Describe("harness_db_pool_wait_seconds", "Cumulative time waiting for a free database connection.")
 }

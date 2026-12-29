@@ -60,9 +60,8 @@ func (s *Store) RunsByStatus(ctx context.Context) (map[string]int64, error) {
 	return out, rows.Err()
 }
 
-// OutboxBacklog is the number of unpublished outbox rows.
-func (s *Store) OutboxBacklog(ctx context.Context) (int64, error) {
-	var n int64
-	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_messages WHERE published_at IS NULL`).Scan(&n)
-	return n, err
+func (s *Store) OutboxHealth(ctx context.Context) (count int64, oldest float64, err error) {
+	err = s.pool.QueryRow(ctx, `SELECT count(*),greatest(0,extract(epoch FROM statement_timestamp()-min(created_at)))::float8
+	FROM outbox_messages WHERE published_at IS NULL`).Scan(&count, &oldest)
+	return count, oldest, err
 }

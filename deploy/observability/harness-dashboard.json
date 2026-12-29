@@ -82,7 +82,7 @@
    },
    "targets": [
     {
-     "expr": "sum(harness_action_backlog{state=~\"EFFECT_UNKNOWN|MANUAL_RECOVERY\"})",
+     "expr": "sum(max by (state) (harness_action_backlog{state=~\"EFFECT_UNKNOWN|MANUAL_RECOVERY\"}))",
      "refId": "A"
     }
    ],
@@ -377,7 +377,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (state) (harness_action_backlog)",
+     "expr": "max by (state) (harness_action_backlog)",
      "legendFormat": "{{state}}",
      "refId": "A"
     }
@@ -749,7 +749,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (state) (harness_event_inbox_backlog)",
+     "expr": "max by (state) (harness_event_inbox_backlog)",
      "legendFormat": "{{state}}",
      "refId": "A"
     },
@@ -959,6 +959,174 @@
     }
    ],
    "id": 31
+  },
+  {
+   "type": "timeseries",
+   "title": "Oldest unpublished notification",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 65
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "max by (stream) (harness_outbox_oldest_seconds)",
+     "legendFormat": "{{stream}}",
+     "refId": "A"
+    }
+   ],
+   "id": 32
+  },
+  {
+   "type": "timeseries",
+   "title": "Oldest due Work",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 65
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "max by (queue) (harness_work_queue_due_oldest_seconds)",
+     "legendFormat": "{{queue}}",
+     "refId": "A"
+    }
+   ],
+   "id": 33
+  },
+  {
+   "type": "timeseries",
+   "title": "Rejected dispatch authority checks",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 65
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "sum(rate(harness_guard_denials_total{guard=\"action\",reason=\"dispatch_authority\"}[5m]))",
+     "legendFormat": "dispatch",
+     "refId": "A"
+    }
+   ],
+   "id": 34
+  },
+  {
+   "type": "timeseries",
+   "title": "Joint recovery checkpoint age",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 73
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "max(harness_checkpoint_age_seconds)",
+     "legendFormat": "checkpoint",
+     "refId": "A"
+    }
+   ],
+   "id": 35
+  },
+  {
+   "type": "timeseries",
+   "title": "Writer pool usage",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 73
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "max by (instance) (harness_db_pool_connections{state=\"acquired\"} / ignoring(state) harness_db_pool_limit)",
+     "legendFormat": "{{instance}}",
+     "refId": "A"
+    }
+   ],
+   "id": 36
+  },
+  {
+   "type": "timeseries",
+   "title": "Dispatch blocked",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "${datasource}"
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 73
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short"
+    },
+    "overrides": []
+   },
+   "targets": [
+    {
+     "expr": "max(harness_dispatch_frozen)",
+     "legendFormat": "blocked",
+     "refId": "A"
+    }
+   ],
+   "id": 37
   }
  ]
 }
