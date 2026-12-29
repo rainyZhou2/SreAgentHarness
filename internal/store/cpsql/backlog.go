@@ -33,6 +33,13 @@ type Backlog struct {
 // WatchGrace is how long a due watch may wait before it counts as overdue.
 const WatchGrace = time.Minute
 
+// Keep the pending and dead-letter index predicates distinct within one snapshot.
+const inboxBacklog = `SELECT processing_state, count(*), min(received_at) FROM event_inbox
+ WHERE processing_state IN ('NEW','FAILED') GROUP BY processing_state
+ UNION ALL
+ SELECT processing_state, count(*), min(received_at) FROM event_inbox
+ WHERE processing_state='DEAD' GROUP BY processing_state`
+
 // Backlog reads the control-plane backlog (all tenants: a metrics source).
 func (s *Store) Backlog(ctx context.Context, now time.Time) (Backlog, error) {
 	b := Backlog{Actions: map[string]BacklogItem{}, Works: map[string]BacklogItem{}, Inbox: map[string]BacklogItem{},
@@ -76,8 +83,7 @@ func (s *Store) Backlog(ctx context.Context, now time.Time) (Backlog, error) {
 		AND status NOT IN ('SUCCEEDED','FAILED','CANCELLED') GROUP BY queue`, args...); err != nil {
 		return b, err
 	}
-	if err := group(b.Inbox, `SELECT processing_state, count(*), min(received_at) FROM event_inbox
-		WHERE processing_state IN ('NEW','FAILED','DEAD') GROUP BY processing_state`); err != nil {
+	if err := group(b.Inbox, inboxBacklog); err != nil {
 		return b, err
 	}
 	var n int

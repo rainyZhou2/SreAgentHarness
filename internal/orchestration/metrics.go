@@ -3,6 +3,7 @@ package orchestration
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go-sre-harness/internal/action"
@@ -406,7 +407,10 @@ func (m *Metrics) FactAge(trust string, age time.Duration) {
 
 // registerBacklog exports the operator backlog (RFC §21.3) at scrape time.
 func registerBacklog(reg *obs.Registry, store *cpsql.Store) {
+	var collecting atomic.Bool
+	const success = "harness_backlog_scrape_success"
 	gauges := map[string]string{
+		success:                                 "One if all backlog queries completed for this scrape, zero if unavailable or already running.",
 		"harness_action_budget_holds":           "Active action reservations per resource.",
 		"harness_action_budget_oldest_seconds":  "Age of the oldest unresolved action reservation per resource.",
 		"harness_action_backlog":                "Work actions waiting for a decision, dispatch result, verification or recovery, by state.",
@@ -425,10 +429,19 @@ func registerBacklog(reg *obs.Registry, store *cpsql.Store) {
 		reg.Describe(n, h)
 	}
 	reg.Collect("harness_action_backlog", gauges["harness_action_backlog"], func(ctx context.Context, emit func(string, map[string]string, float64)) {
-		b, err := store.Backlog(ctx, time.Now())
-		if err != nil {
+		if !collecting.CompareAndSwap(false, true) {
+			emit(success, nil, 0)
 			return
 		}
+		defer collecting.Store(false)
+		query, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		b, err := store.Backlog(query, time.Now())
+		if err != nil {
+			emit(success, nil, 0)
+			return
+		}
+		emit(success, nil, 1)
 		emitItems := func(count, oldest, label string, items map[string]cpsql.BacklogItem, keys []string) {
 			for _, k := range keys {
 				it := items[k]
