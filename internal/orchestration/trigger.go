@@ -67,7 +67,15 @@ func (in *Ingestor) IngestTrigger(ctx context.Context, e trigger.Event) (eventin
 	env := eventing.Envelope{ID: e.ID, TenantID: e.TenantID, Source: triggerSource + e.Name, Type: typ, Trigger: true,
 		SubjectRef: triggerSubjects(e)[0], DedupKey: e.DedupKey, OccurredAt: e.Context.ReceivedAt, ObservedAt: e.Context.ReceivedAt,
 		CorrelationID: cpkit.Truncate(e.Context.Incident, eventing.MaxIDLen), Labels: map[string]string{"trigger": e.Name}, Payload: payload}
-	return in.ingest(ctx, env)
+	// Scheduled occurrences keep the originally rendered instruction when configuration changes.
+	if e.Scheduled {
+		if got, err := in.Store.GetEventByKey(ctx, env.TenantID, env.Source, env.ID); err == nil {
+			return got, false, nil
+		} else if !errors.Is(err, work.ErrNotFound) {
+			return eventing.Record{}, false, err
+		}
+	}
+	return in.accept(ctx, env, false)
 }
 
 func (in *Ingestor) routeTrigger(ctx context.Context, rec eventing.Record, dec *eventing.Decision) (string, string, string, error) {

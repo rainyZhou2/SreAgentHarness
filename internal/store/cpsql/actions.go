@@ -481,7 +481,7 @@ func (s *Store) AddEvidence(ctx context.Context, r evidence.Record) (evidence.Re
 		out, created = r, true
 		return nil
 	})
-	if errors.Is(err, errRetryCreate) {
+	if s.eventTx == nil && errors.Is(err, errRetryCreate) {
 		e, gerr := get(s.db)
 		return e, false, gerr
 	}

@@ -10,6 +10,7 @@ import (
 
 	"go-sre-harness/internal/alerting"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/work"
 )
 
@@ -18,14 +19,33 @@ type alertRowQuerier interface {
 }
 
 func (s *Store) ProjectAlert(ctx context.Context, in alerting.Input) (alerting.Projection, error) {
+	return s.projectAlert(ctx, nil, in)
+}
+
+func (s *Store) ProjectClaimAlert(ctx context.Context, rec eventing.Record, in alerting.Input) (alerting.Projection, error) {
+	if rec.InboxID != in.InboxID || rec.Envelope.TenantID != in.TenantID {
+		return alerting.Projection{}, work.ErrLeaseLost
+	}
+	return s.projectAlert(ctx, &rec, in)
+}
+
+func (s *Store) projectAlert(ctx context.Context, rec *eventing.Record, in alerting.Input) (alerting.Projection, error) {
 	if err := validateAlertInput(&in); err != nil {
 		return alerting.Projection{}, err
 	}
 	for attempt := 0; attempt < 4; attempt++ {
 		var out alerting.Projection
 		err := s.tx(ctx, func(tx *sql.Tx) error {
+			if rec != nil {
+				if err := s.lockClaim(ctx, tx, *rec); err != nil {
+					return err
+				}
+			}
 			var err error
 			out, err = s.projectAlertTx(ctx, tx, in)
+			if err == nil && rec != nil {
+				return s.lockClaim(ctx, tx, *rec)
+			}
 			return err
 		})
 		if err == nil {

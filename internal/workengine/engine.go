@@ -65,6 +65,7 @@ type Config struct {
 	// EventSources declares event sources: allowed types, signing key,
 	// lateness.
 	EventSources map[string]eventing.SourcePolicy `json:"event_sources,omitempty"`
+	EventInbox   *eventing.InboxPolicy            `json:"event_inbox,omitempty"`
 	// RequireSourcePolicy restricts external HTTP ingestion to declared sources.
 	RequireSourcePolicy bool `json:"require_source_policy,omitempty"`
 	// Authority names the authoritative sources per world predicate (adds
@@ -425,7 +426,13 @@ func New(o Options) (*Engine, error) {
 	}
 	runs := KernelRuns{Server: o.Server, SharedActivation: o.SharedActivation}
 	ing := &orchestration.Ingestor{Store: o.Store, Router: router, Catalog: cat, EventGoals: eventGoals, Clock: clock,
-		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws)}
+		Log: log, Metrics: m, Sources: o.Config.EventSources, Changes: o.Store, Neighbors: neighbors(ws), Artifacts: o.Server.Artifacts}
+	if o.Config.EventInbox != nil {
+		ing.Inbox = *o.Config.EventInbox
+		if ing.Inbox.OffloadBytes > 0 && ing.Artifacts == nil {
+			return nil, errors.New("work.event_inbox.offload_bytes requires an artifact store")
+		}
+	}
 	svc := &orchestration.Service{Store: o.Store, Runs: runs, Actions: recovery, Catalog: cat, Clock: clock, Log: log,
 		AllowInlineTemplates: o.Flags.InlineTemplates, Queues: queues}
 	sourceRecovery, err := newSourceRecovery(o, ing)
@@ -499,6 +506,9 @@ func (e *Engine) Run(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return e.Orch.Run(ctx) })
 	g.Go(func() error { return e.Reconciler.Run(ctx) })
+	if e.Ingestor != nil && e.Ingestor.Inbox.Async {
+		g.Go(func() error { return e.Ingestor.RunInbox(ctx) })
+	}
 	if len(e.dutyPolicies) > 0 {
 		g.Go(func() error {
 			sender := notify.NewIncidentRelay()

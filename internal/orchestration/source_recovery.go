@@ -77,8 +77,8 @@ func (r *SourceRecovery) reconcileOne(ctx context.Context, target SourceTarget, 
 	if err != nil || !acquired {
 		return err
 	}
-	opCtx, cancel := context.WithCancel(ctx)
-	heartbeatCtx, stopHeartbeat := context.WithCancel(context.Background())
+	opCtx, cancel := context.WithTimeout(ctx, r.Lease)
+	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
 	heartbeatDone := make(chan error, 1)
 	go r.heartbeat(heartbeatCtx, opCtx, cancel, cp, heartbeatDone)
 	defer func() {
@@ -115,7 +115,7 @@ func (r *SourceRecovery) reconcileOne(ctx context.Context, target SourceTarget, 
 		if policy, ok := r.Ingestor.Sources[target.Source]; ok && !policy.AllowsType(env.Type) {
 			return r.fail(ctx, cp, fmt.Errorf("%w: event type is outside source policy", eventing.ErrInvalidReconcilePage))
 		}
-		rec, _, err := r.Ingestor.Ingest(opCtx, env)
+		rec, _, err := r.Ingestor.Accept(opCtx, env, true)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -144,6 +144,18 @@ func validateSourcePage(current string, page eventing.SourceReconcilePage, now t
 	}
 	if len(page.Events) > limit {
 		return fmt.Errorf("%w: page exceeds the requested limit", eventing.ErrInvalidReconcilePage)
+	}
+	if page.EventIDs != nil {
+		if len(page.EventIDs) != len(page.Events) {
+			return fmt.Errorf("%w: source manifest count mismatch", eventing.ErrInvalidReconcilePage)
+		}
+		seen := make(map[string]bool, len(page.EventIDs))
+		for i, id := range page.EventIDs {
+			if id == "" || len(id) > eventing.MaxIDLen || seen[id] || page.Events[i].ID != id {
+				return fmt.Errorf("%w: inconsistent source manifest", eventing.ErrInvalidReconcilePage)
+			}
+			seen[id] = true
+		}
 	}
 	if page.ClosedWindow != nil && (!page.HighWatermark || !page.ClosedWindow.ValidAt(now)) {
 		return fmt.Errorf("%w: only a high watermark can attest a valid past window", eventing.ErrInvalidReconcilePage)

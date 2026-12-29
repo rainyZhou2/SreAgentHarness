@@ -111,6 +111,7 @@ func (a *API) routes() []route {
 		}},
 		{pattern: "POST /api/events", role: auth.Service, handler: a.ingest},
 		{pattern: "GET /api/events/{id}", role: auth.Viewer, handler: a.getEvent},
+		{pattern: "POST /api/events/{id}/replay", role: auth.Admin, handler: a.replayEvent},
 		{pattern: "GET /api/world/entities", role: auth.Viewer, handler: a.entities},
 		{pattern: "GET /api/world/facts", role: auth.Viewer, handler: a.facts},
 		{pattern: "POST /api/world/facts", role: auth.Operator, handler: a.assertFact},

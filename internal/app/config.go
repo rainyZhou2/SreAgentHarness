@@ -284,6 +284,9 @@ func merge(base, f File) (File, error) {
 	if f.Work.Pools != nil {
 		out.Work.Pools = f.Work.Pools
 	}
+	if f.Work.EventInbox != nil {
+		out.Work.EventInbox = f.Work.EventInbox
+	}
 	if f.Work.EventSources != nil {
 		out.Work.EventSources = f.Work.EventSources
 	}

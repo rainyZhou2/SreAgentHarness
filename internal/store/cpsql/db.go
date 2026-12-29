@@ -45,6 +45,7 @@ type Store struct {
 	Kernel           action.EffectLedger
 	IncidentPolicies duty.Policies
 	snapshot         *sql.Tx
+	eventTx          *eventTransaction
 	db               *sql.DB
 	d                Dialect
 	Clock            cpkit.Clock
@@ -279,6 +280,9 @@ func nullStr(v string) any {
 // tx runs fn in a transaction, retrying PostgreSQL transactions the server
 // guarantees were rolled back. fn must be re-runnable.
 func (s *Store) tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if s.eventTx != nil {
+		return fn(s.eventTx.tx)
+	}
 	return pgtx.Retry(ctx, s.TxRetries, retryable, func() error { return s.tx1(ctx, fn) })
 }
 

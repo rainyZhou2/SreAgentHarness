@@ -39,7 +39,7 @@ func TestWebhookDatabaseErrorIsRedacted(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, body, _ := e.do(http.MethodPost, "/api/sources/am/events", "t", "service", nil, nil)
-	if code != http.StatusInternalServerError || body["failed"] != float64(1) {
+	if code != http.StatusServiceUnavailable || body["failed"] != float64(1) {
 		t.Fatalf("server failure classified as user input: %d %v", code, body)
 	}
 	item := body["events"].([]any)[0].(map[string]any)

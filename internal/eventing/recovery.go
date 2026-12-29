@@ -34,6 +34,7 @@ type SourceReconcileRequest struct {
 }
 
 type SourceReconcilePage struct {
+	EventIDs      []string      `json:"event_ids,omitempty"`
 	Events        []Envelope    `json:"events"`
 	NextCursor    string        `json:"next_cursor"`
 	HighWatermark bool          `json:"high_watermark"`

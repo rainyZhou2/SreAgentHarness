@@ -2,7 +2,6 @@ package orchestration
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -10,17 +9,13 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
-	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/alerting"
+	"go-sre-harness/internal/artifact"
 	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/impact"
 	"go-sre-harness/internal/incident/duty"
-	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
 )
@@ -87,6 +82,8 @@ func (c *Catalog) List() []work.Template {
 // Ingestor accepts events into the durable inbox, fires matching watches
 // and routes them to Works through correlation rules.
 type Ingestor struct {
+	Inbox       eventing.InboxPolicy
+	Artifacts   artifact.Store
 	Store       *cpsql.Store
 	Router      *eventing.Router
 	Catalog     *Catalog
@@ -115,85 +112,6 @@ func (in *Ingestor) log() *slog.Logger {
 	return slog.Default()
 }
 
-// Ingest validates and stores an event, then processes it. A redelivered
-// event (same tenant, source and event id) returns the stored record with
-// created=false and is not processed again.
-func (in *Ingestor) Ingest(ctx context.Context, env eventing.Envelope) (eventing.Record, bool, error) {
-	if env.Trigger || strings.HasPrefix(env.Source, triggerSource) {
-		return eventing.Record{}, false, fmt.Errorf("%w: reserved trigger source", eventing.ErrInvalid)
-	}
-	return in.ingest(ctx, env)
-}
-
-func (in *Ingestor) ingest(ctx context.Context, env eventing.Envelope) (eventing.Record, bool, error) {
-	now := in.Clock.Now()
-	if err := env.Normalize(now); err != nil {
-		return eventing.Record{}, false, err
-	}
-	var rec eventing.Record
-	var created bool
-	err := admission.Run(ctx, admission.Event, func(ctx context.Context) error {
-		var err error
-		rec, created, err = in.Store.InsertEvent(ctx, env, now)
-		return err
-	})
-	if err != nil {
-		return eventing.Record{}, false, err
-	}
-	if !created {
-		in.Metrics.event("duplicate")
-		return rec, false, nil
-	}
-	// Processing failures leave the record FAILED for the sweep; the
-	// event itself is safely stored, so the caller gets 202 either way.
-	if err := in.Process(ctx, rec); err != nil {
-		in.log().Warn("event processing failed; will retry", "tenant", env.TenantID, "inbox_id", rec.InboxID, "err", err)
-	}
-	if got, err := in.Store.GetEvent(ctx, env.TenantID, rec.InboxID); err == nil {
-		rec = got
-	}
-	return rec, true, nil
-}
-
-// Process routes one inbox record (idempotent: re-processing converges on
-// the same Work and the same watch firings).
-func (in *Ingestor) Process(ctx context.Context, rec eventing.Record) error {
-	maxAttempts := in.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 5
-	}
-	start := time.Now()
-	ctx, sp := obs.Tracer().Start(ctx, "event.correlate", trace.WithAttributes(attribute.String("event.inbox_id", rec.InboxID),
-		attribute.String("event.type", rec.Envelope.Type), attribute.String("event.source", rec.Envelope.Source)))
-	dec := eventing.Decision{TenantID: rec.Envelope.TenantID, InboxID: rec.InboxID, Basis: "none"}
-	workID, decision, state, err := in.route(ctx, rec, &dec)
-	in.Metrics.correlated(metricDecision(decision), time.Since(start))
-	if err == nil {
-		dec.Decision, dec.WorkID, dec.At = decision, workID, in.Clock.Now()
-		if dec.WorkID == "" && dec.Basis == "deterministic" {
-			dec.Basis = "none"
-		}
-		in.Metrics.decision(dec.Basis)
-		if derr := in.Store.RecordDecision(ctx, dec); derr != nil {
-			in.log().Warn("record correlation decision", "inbox_id", rec.InboxID, "err", derr)
-		}
-	}
-	if workID != "" {
-		sp.SetAttributes(attribute.String("work_id", workID))
-	}
-	sp.SetAttributes(attribute.String("event.decision", decision))
-	sp.End()
-	if err != nil {
-		in.Metrics.event("failed")
-		if merr := in.Store.MarkEvent(ctx, rec.Envelope.TenantID, rec.InboxID, eventing.StateFailed, "", "", err.Error(), maxAttempts); merr != nil {
-			return errors.Join(err, merr)
-		}
-		return err
-	}
-	in.Metrics.event(metricDecision(decision))
-	return in.Store.MarkEvent(ctx, rec.Envelope.TenantID, rec.InboxID, state, workID, decision, "", maxAttempts)
-}
-
 func metricDecision(d string) string {
 	switch {
 	case d == cpsql.CorrCreated, d == cpsql.CorrAttached, d == cpsql.CorrThrottled, d == cpsql.CorrSuppressedRetry,
@@ -203,7 +121,7 @@ func metricDecision(d string) string {
 	return "other"
 }
 
-func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventing.Decision) (workID, decision, state string, err error) {
+func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventing.Decision, neighbors []string, alertProjection *alerting.Projection) (workID, decision, state string, err error) {
 	env := rec.Envelope
 	now := in.Clock.Now()
 	if env.Expired(now) {
@@ -229,22 +147,12 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 	if in.Changes != nil {
 		if c, ok := impact.FromEvent(env); ok {
 			if _, _, cerr := in.Changes.RecordChange(ctx, c); cerr != nil {
-				in.log().Warn("record change", "inbox_id", rec.InboxID, "err", cerr)
+				return "", "", "", fmt.Errorf("record event change: %w", cerr)
 			}
 		}
 	}
 	dec.Late = policy.Late(&env, now)
-	var alertProjection *alerting.Projection
-	if alerting.SupportedEvent(env) {
-		input, err := alerting.NewInput(env, rec.InboxID, in.AlertPolicy)
-		if err != nil {
-			return "", "", "", err
-		}
-		projection, err := in.Store.ProjectAlert(ctx, input)
-		if err != nil {
-			return "", "", "", err
-		}
-		alertProjection = &projection
+	if projection := alertProjection; projection != nil {
 		dec.Alert = &eventing.AlertReference{InstanceID: projection.Instance.ID, SymptomID: projection.Symptom.ID,
 			Resolution: projection.Instance.Resolution, Occurrence: projection.Instance.Occurrence,
 			NotificationSuppressed: projection.Instance.NotificationSuppressed}
@@ -275,7 +183,9 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 			dec.Reason = "rule " + rule.Name + " ignores the event"
 			return "", "ignored", eventing.StateIgnored, nil
 		}
-		if related := in.relate(ctx, rec, dec); related != "" {
+		if related, err := in.relate(ctx, rec, dec, neighbors); err != nil {
+			return "", "", "", err
+		} else if related != "" {
 			return related, "related", eventing.StateProcessed, nil
 		}
 		dec.Reason = "no correlation rule matches"
@@ -314,6 +224,14 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 	req := cpsql.CorrelateRequest{TenantID: env.TenantID, GroupKey: group, Rule: rule.Name, Window: window, Now: now,
 		SameEpisodeOpenedAt: sameEpisodeOpened,
 		EventID:             rec.InboxID, CorrelationID: env.CorrelationID, CorrelationKey: env.CorrelationKey, Payload: payload}
+	if alertProjection != nil {
+		if env.Type == alerting.EventFiring {
+			req.Sample = &eventing.StormSample{Source: env.Source, RuleVersion: dec.RuleVersion, EpisodeID: alertProjection.Instance.EpisodeID, Severity: alertProjection.Instance.Severity, InboxID: rec.InboxID, OccurredAt: env.OccurredAt}
+			req.Ordered = alertProjection.Instance.Occurrence == alerting.OccurrenceRecurrence
+		} else {
+			req.Ordered = true
+		}
+	}
 	if dec.Late {
 		// A late event joins the Work that is open for its group; it never
 		// opens a new one and never restarts a closed generation.
@@ -335,7 +253,9 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		return "", "", "", err
 	}
 	if decision == cpsql.CorrNoWork {
-		if related := in.relate(ctx, rec, dec); related != "" && firedWork == "" {
+		if related, err := in.relate(ctx, rec, dec, neighbors); err != nil {
+			return "", "", "", err
+		} else if related != "" && firedWork == "" {
 			return related, "related", eventing.StateProcessed, nil
 		}
 		dec.Reason = firstNonEmpty(dec.Reason, "the correlation group has no open Work")
@@ -343,11 +263,9 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 	}
 	dec.Candidates = append(dec.Candidates, eventing.Candidate{WorkID: w.ID, Relation: "same_group", Score: 1, Chosen: true,
 		Reason: "rule " + rule.Name + " keys the event to this Work"})
-	if decision == cpsql.CorrCreated {
-		in.log().Info("work created from event", "tenant", env.TenantID, "work_id", w.ID, "rule", rule.Name,
-			"inbox_id", rec.InboxID)
-		if rule.Lookback > 0 {
-			in.attachPrior(ctx, rule, group, window, rec, now)
+	if decision == cpsql.CorrCreated && rule.Lookback > 0 {
+		if err := in.attachPrior(ctx, rule, group, window, rec, now); err != nil {
+			return "", "", "", err
 		}
 	}
 	return w.ID, decision, eventing.StateProcessed, nil
@@ -358,15 +276,8 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 // noted on the Work's timeline so an investigator sees it, but it does not
 // wake the Work, change its state or count as grounds for any action. The
 // best candidate's id is returned ("" when there is none).
-func (in *Ingestor) relate(ctx context.Context, rec eventing.Record, dec *eventing.Decision) string {
-	if in.Neighbors == nil {
-		return ""
-	}
+func (in *Ingestor) relate(ctx context.Context, rec eventing.Record, dec *eventing.Decision, neighbors []string) (string, error) {
 	env := rec.Envelope
-	neighbors, err := in.Neighbors(ctx, env.TenantID, env.SubjectRef)
-	if err != nil || len(neighbors) == 0 {
-		return ""
-	}
 	if len(neighbors) > 16 {
 		neighbors = neighbors[:16]
 	}
@@ -376,7 +287,7 @@ func (in *Ingestor) relate(ctx context.Context, rec eventing.Record, dec *eventi
 		works, err := in.Store.ListWorks(ctx, work.Filter{TenantID: env.TenantID, Subject: n, Kind: work.KindIncident, Limit: 3,
 			Status: []work.Status{work.StatusActive, work.StatusWaiting, work.StatusVerifying, work.StatusBlocked}})
 		if err != nil {
-			continue
+			return "", err
 		}
 		for _, w := range works {
 			if seen[w.ID] || len(dec.Candidates) >= 5 {
@@ -388,7 +299,7 @@ func (in *Ingestor) relate(ctx context.Context, rec eventing.Record, dec *eventi
 			if err := in.Store.NoteWork(ctx, env.TenantID, w.ID, "work.related_event", "system", "event:"+env.Source, map[string]any{
 				"inbox_id": rec.InboxID, "type": env.Type, "subject_ref": env.SubjectRef, "via": n, "basis": "topology",
 				"note": "a lead for investigation; not correlated by rule"}); err != nil {
-				continue
+				return "", err
 			}
 			if best == "" {
 				best, c.Chosen = w.ID, true
@@ -399,21 +310,16 @@ func (in *Ingestor) relate(ctx context.Context, rec eventing.Record, dec *eventi
 	if best != "" {
 		dec.Basis, dec.Reason = "topology", "noted on Works that depend on the subject; investigation lead only"
 	}
-	return best
+	return best, nil
 }
 
-// attachPrior attaches events of the same correlation group that arrived
-// within the rule's lookback, found no open Work then, and were dropped
-// (e.g. the deploy that preceded the alert). Best effort: the Work exists
-// either way, and a failure is logged, not retried.
 func (in *Ingestor) attachPrior(ctx context.Context, rule eventing.Rule, group string, window time.Duration,
-	rec eventing.Record, now time.Time) {
+	rec eventing.Record, now time.Time) error {
 	env := rec.Envelope
 	prior, err := in.Store.ListEvents(ctx, cpsql.EventFilter{TenantID: env.TenantID, Subject: env.SubjectRef,
 		State: eventing.StateIgnored, Since: env.OccurredAt.Add(-rule.Lookback.D()), Until: now, Limit: 200})
 	if err != nil {
-		in.log().Warn("lookback: list events failed", "rule", rule.Name, "err", err)
-		return
+		return err
 	}
 	for _, p := range prior {
 		if p.InboxID == rec.InboxID || p.Decision != cpsql.CorrNoWork || p.Envelope.Type == alerting.EventResolved {
@@ -424,17 +330,14 @@ func (in *Ingestor) attachPrior(ctx context.Context, rule eventing.Rule, group s
 		if !ok || "rule:"+pr.GroupName()+"|"+pr.GroupKey(&pe) != group {
 			continue
 		}
-		w, decision, err := in.Store.Correlate(ctx, cpsql.CorrelateRequest{TenantID: env.TenantID, GroupKey: group,
+		err := in.Store.AttachPrior(ctx, pr.Version(), cpsql.CorrelateRequest{TenantID: env.TenantID, GroupKey: group,
 			Rule: pr.Name, Window: window, Now: now, EventID: p.InboxID, Payload: map[string]any{"inbox_id": p.InboxID,
 				"type": pe.Type, "source": pe.Source, "subject_ref": pe.SubjectRef, "rule": pr.Name, "lookback": true}})
-		if err != nil || (decision != cpsql.CorrAttached && decision != cpsql.CorrThrottled) {
-			in.log().Warn("lookback: attach failed", "inbox_id", p.InboxID, "decision", decision, "err", err)
-			continue
-		}
-		if err := in.Store.MarkEvent(ctx, env.TenantID, p.InboxID, eventing.StateProcessed, w.ID, decision, "", 1); err != nil {
-			in.log().Warn("lookback: mark event failed", "inbox_id", p.InboxID, "err", err)
+		if err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (in *Ingestor) newWork(rule eventing.Rule, rec eventing.Record) (work.NewWork, error) {
@@ -502,22 +405,4 @@ func (in *Ingestor) fireWatches(ctx context.Context, rec eventing.Record) (strin
 		}
 	}
 	return first, nil
-}
-
-// Sweep re-processes NEW/FAILED records older than age (crash recovery).
-func (in *Ingestor) Sweep(ctx context.Context, age time.Duration, limit int) (int, error) {
-	recs, err := in.Store.PendingEvents(ctx, in.Clock.Now().Add(-age), limit)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, r := range recs {
-		if ctx.Err() != nil {
-			break
-		}
-		if err := in.Process(ctx, r); err == nil {
-			n++
-		}
-	}
-	return n, nil
 }

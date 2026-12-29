@@ -13,37 +13,16 @@ import (
 	"go-sre-harness/internal/work"
 )
 
-// InsertEvent stores a normalized envelope in the inbox. A redelivery of the
-// same (tenant, source, event id) returns the stored record with
-// created=false and is not processed again (T04).
-func (s *Store) InsertEvent(ctx context.Context, e eventing.Envelope, receivedAt time.Time) (eventing.Record, bool, error) {
-	receivedAt = receivedAt.UTC()
-	e.ReceivedAt = receivedAt
-	rec := eventing.Record{InboxID: cpkit.NewID(), Envelope: e, State: eventing.StateNew, ReceivedAt: receivedAt, UpdatedAt: receivedAt}
-	res, err := s.db.ExecContext(ctx, s.q(`INSERT INTO event_inbox (id, tenant_id, source, external_event_id, event_type,
-		subject_ref, correlation_id, dedup_key, envelope, payload_ref, payload_hash, occurred_at, observed_at, received_at,
-		processing_state, attempts, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'NEW',0,?)
-		ON CONFLICT (tenant_id, source, external_event_id) DO NOTHING`),
-		rec.InboxID, e.TenantID, e.Source, e.ID, e.Type, e.SubjectRef, nullStr(e.CorrelationID), nullStr(e.DedupKey),
-		js(e), nullStr(e.PayloadRef), nullStr(e.PayloadHash), s.t(e.OccurredAt), s.t(e.ObservedAt), s.t(receivedAt), s.t(receivedAt))
-	if err != nil {
-		return rec, false, err
-	}
-	if n, _ := res.RowsAffected(); n == 1 {
-		return rec, true, nil
-	}
-	existing, err := s.getEventBy(ctx, `tenant_id=? AND source=? AND external_event_id=?`, e.TenantID, e.Source, e.ID)
-	return existing, false, err
-}
-
-const inboxCols = `id, envelope, processing_state, attempts, last_error, work_id, decision, received_at, updated_at`
+const inboxCols = `id, envelope, processing_state, attempts, last_error, work_id, decision, received_at, updated_at,
+ lease_owner, lease_epoch, lease_until, next_attempt_at, canonical_digest, routing_version, payload_purged_at`
 
 func scanInbox(r rowScanner) (eventing.Record, error) {
 	var rec eventing.Record
 	var env jb
 	var lastErr, workID, decision ns
-	var recv, upd ts
-	if err := r.Scan(&rec.InboxID, &env, &rec.State, &rec.Attempts, &lastErr, &workID, &decision, &recv, &upd); err != nil {
+	var recv, upd, until, next, purged ts
+	var owner, digest, version ns
+	if err := r.Scan(&rec.InboxID, &env, &rec.State, &rec.Attempts, &lastErr, &workID, &decision, &recv, &upd, &owner, &rec.LeaseEpoch, &until, &next, &digest, &version, &purged); err != nil {
 		return rec, err
 	}
 	if err := json.Unmarshal(env, &rec.Envelope); err != nil {
@@ -51,6 +30,8 @@ func scanInbox(r rowScanner) (eventing.Record, error) {
 	}
 	rec.LastError, rec.WorkID, rec.Decision = lastErr.S(), workID.S(), decision.S()
 	rec.ReceivedAt, rec.UpdatedAt = recv.T, upd.T
+	rec.LeaseOwner, rec.LeaseUntil, rec.NextAttemptAt = owner.S(), until.ptr(), next.ptr()
+	rec.CanonicalDigest, rec.RoutingVersion, rec.PurgedAt = digest.S(), version.S(), purged.ptr()
 	return rec, nil
 }
 
@@ -68,44 +49,6 @@ func (s *Store) GetEvent(ctx context.Context, tenantID, inboxID string) (eventin
 		return eventing.Record{}, work.ErrNotFound
 	}
 	return s.getEventBy(ctx, `tenant_id=? AND id=?`, tenantID, inboxID)
-}
-
-// MarkEvent records the processing outcome of an inbox record.
-func (s *Store) MarkEvent(ctx context.Context, tenantID, inboxID, state, workID, decision, errMsg string, maxAttempts int) error {
-	now := s.now()
-	if state == eventing.StateFailed {
-		// Repeated failures become DEAD (kept for repair, never dropped).
-		_, err := s.db.ExecContext(ctx, s.q(`UPDATE event_inbox SET attempts=attempts+1, last_error=?, updated_at=?,
-			processing_state=CASE WHEN attempts+1 >= ? THEN 'DEAD' ELSE 'FAILED' END WHERE tenant_id=? AND id=?`),
-			cpkit.Truncate(errMsg, 2000), s.t(now), maxAttempts, tenantID, inboxID)
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, s.q(`UPDATE event_inbox SET processing_state=?, work_id=?, decision=?, last_error=NULL,
-		attempts=attempts+1, updated_at=? WHERE tenant_id=? AND id=?`),
-		state, nullStr(workID), nullStr(decision), s.t(now), tenantID, inboxID)
-	return err
-}
-
-// PendingEvents returns NEW and FAILED inbox records for (re)processing.
-func (s *Store) PendingEvents(ctx context.Context, olderThan time.Time, limit int) ([]eventing.Record, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+inboxCols+` FROM event_inbox
-		WHERE processing_state IN ('NEW','FAILED') AND updated_at <= ? ORDER BY received_at LIMIT ?`), s.t(olderThan), limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []eventing.Record
-	for rows.Next() {
-		r, err := scanInbox(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
 }
 
 // EventFilter selects inbox records.
@@ -165,7 +108,7 @@ func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]eventing.Recor
 		args = append(args, s.t(f.Until))
 	}
 	args = append(args, f.Limit)
-	rows, err := s.db.QueryContext(ctx, s.q(q+` ORDER BY received_at DESC, id DESC LIMIT ?`), args...)
+	rows, err := s.reader().QueryContext(ctx, s.q(q+` ORDER BY received_at DESC, id DESC LIMIT ?`), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +151,8 @@ const (
 
 // CorrelateRequest asks for the Work of a correlation group.
 type CorrelateRequest struct {
+	Sample   *eventing.StormSample
+	Ordered  bool
 	TenantID string
 	GroupKey string
 	Rule     string
@@ -230,6 +175,16 @@ type CorrelateRequest struct {
 // atomically: concurrent deliveries of one group converge on one Work (T05).
 // A group whose Work closed, or whose window lapsed, starts a new Work.
 func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work, string, error) {
+	for range 4 {
+		w, d, err := s.correlateOnce(ctx, req)
+		if !errors.Is(err, errRetryCreate) || s.eventTx != nil {
+			return w, d, err
+		}
+	}
+	return work.Work{}, "", work.ErrVersionConflict
+}
+
+func (s *Store) correlateOnce(ctx context.Context, req CorrelateRequest) (work.Work, string, error) {
 	now := req.Now
 	if now.IsZero() {
 		now = s.now()
@@ -240,8 +195,9 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 		decision = ""
 		var workID string
 		var exp ts
-		err := tx.QueryRowContext(ctx, s.q(`SELECT work_id, expires_at FROM work_correlations WHERE tenant_id=? AND group_key=?`+s.forUpdate()),
-			req.TenantID, req.GroupKey).Scan(&workID, &exp)
+		var rawStorm jb
+		err := tx.QueryRowContext(ctx, s.q(`SELECT work_id, expires_at, storm FROM work_correlations WHERE tenant_id=? AND group_key=?`+s.forUpdate()),
+			req.TenantID, req.GroupKey).Scan(&workID, &exp, &rawStorm)
 		existing := err == nil
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -252,6 +208,19 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 				return err
 			}
 			if !w.Status.Terminal() {
+				var storm *eventing.Storm
+				ordered := req.Ordered
+				if req.Sample != nil {
+					if !ordered && len(rawStorm) > 0 {
+						if err := json.Unmarshal(rawStorm, &storm); err != nil {
+							return err
+						}
+					}
+					storm, ordered = req.Sample.Merge(storm)
+					if s.eventTx != nil {
+						s.eventTx.storm = storm
+					}
+				}
 				// Storm guard (RFC §20.3 max_event_rate): past the rate, the
 				// event stays linked through the inbox and the correlation
 				// count, but neither grows the timeline nor wakes the Work;
@@ -262,7 +231,7 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 				}
 				evs := []work.NewEvent{{Type: "work.event_attached", CausationID: req.EventID, CorrelationID: req.CorrelationID, CorrelationKey: req.CorrelationKey, Payload: req.Payload}}
 				decision = CorrAttached
-				if lim := w.Template.Limits.EventRate(); attached >= lim {
+				if lim := w.Template.Limits.EventRate(); attached >= lim && !ordered {
 					decision, evs = CorrThrottled, nil
 					if !throttled {
 						evs = []work.NewEvent{{Type: "work.events_throttled", CausationID: req.EventID,
@@ -288,8 +257,8 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 						}
 					}
 				}
-				if _, err := tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET hits=hits+1, last_seen=?, expires_at=?
-					WHERE tenant_id=? AND group_key=?`), s.t(now), s.t(now.Add(req.Window)), req.TenantID, req.GroupKey); err != nil {
+				if _, err := tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET hits=hits+1, last_seen=?, expires_at=?,storm=?
+					WHERE tenant_id=? AND group_key=?`), s.t(now), s.t(now.Add(req.Window)), js(storm), req.TenantID, req.GroupKey); err != nil {
 					return err
 				}
 				out = w
@@ -322,14 +291,21 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 		if err != nil {
 			return err
 		}
+		var initial *eventing.Storm
+		if req.Sample != nil {
+			initial, _ = req.Sample.Merge(nil)
+			if s.eventTx != nil {
+				s.eventTx.storm = initial
+			}
+		}
 		if existing {
-			_, err = tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET work_id=?, rule=?, hits=1, first_seen=?, last_seen=?,
-				expires_at=? WHERE tenant_id=? AND group_key=?`), w.ID, req.Rule, s.t(now), s.t(now), s.t(now.Add(req.Window)),
+			_, err = tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET storm=?,work_id=?, rule=?, hits=1, first_seen=?, last_seen=?,
+				expires_at=? WHERE tenant_id=? AND group_key=?`), js(initial), w.ID, req.Rule, s.t(now), s.t(now), s.t(now.Add(req.Window)),
 				req.TenantID, req.GroupKey)
 		} else {
 			_, err = tx.ExecContext(ctx, s.q(`INSERT INTO work_correlations (tenant_id, group_key, work_id, rule, hits, first_seen,
-				last_seen, expires_at) VALUES (?,?,?,?,1,?,?,?)`), req.TenantID, req.GroupKey, w.ID, req.Rule, s.t(now), s.t(now),
-				s.t(now.Add(req.Window)))
+				last_seen, expires_at,storm) VALUES (?,?,?,?,1,?,?,?,?)`), req.TenantID, req.GroupKey, w.ID, req.Rule, s.t(now), s.t(now),
+				s.t(now.Add(req.Window)), js(initial))
 		}
 		if isUnique(err, "") {
 			return errRetryCreate // a concurrent delivery created the group; re-run attaches
@@ -340,9 +316,6 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 		out, decision = w, CorrCreated
 		return nil
 	})
-	if errors.Is(err, errRetryCreate) {
-		return s.Correlate(ctx, req)
-	}
 	return out, decision, err
 }
 
@@ -501,21 +474,6 @@ func (s *Store) recentAttachments(ctx context.Context, tx *sql.Tx, w work.Work, 
 		}
 	}
 	return n, throttled, rows.Err()
-}
-
-// RecordDecision stores why an event was routed where it went. A
-// reprocessed event replaces its decision (the latest routing is the one
-// in force).
-func (s *Store) RecordDecision(ctx context.Context, d eventing.Decision) error {
-	if d.At.IsZero() {
-		d.At = s.now()
-	}
-	_, err := s.db.ExecContext(ctx, s.q(`INSERT INTO event_correlation_decisions (tenant_id, inbox_id, rule_name, rule_version,
-		decision, work_id, detail, created_at) VALUES (?,?,?,?,?,?,?,?)
-		ON CONFLICT (tenant_id, inbox_id) DO UPDATE SET rule_name=excluded.rule_name, rule_version=excluded.rule_version,
-		decision=excluded.decision, work_id=excluded.work_id, detail=excluded.detail, created_at=excluded.created_at`),
-		d.TenantID, d.InboxID, nullStr(d.RuleName), nullStr(d.RuleVersion), d.Decision, nullStr(d.WorkID), js(d), s.t(d.At))
-	return err
 }
 
 // GetDecision reads the routing decision of an inbox record.

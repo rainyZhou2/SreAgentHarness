@@ -796,36 +796,40 @@ func (a *API) sourceEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	async := a.asyncIntake(r, source)
+	if async {
+		w.Header().Set("Preference-Applied", "respond-async")
+	}
 	type item struct {
-		ID       string `json:"id"`
-		InboxID  string `json:"inbox_id,omitempty"`
-		Created  bool   `json:"created"`
-		Decision string `json:"decision,omitempty"`
-		Error    string `json:"error,omitempty"`
+		ReceivedAt *time.Time `json:"received_at,omitempty"`
+		State      string     `json:"state,omitempty"`
+		Location   string     `json:"location,omitempty"`
+		Code       string     `json:"code,omitempty"`
+		ID         string     `json:"id"`
+		InboxID    string     `json:"inbox_id,omitempty"`
+		Created    bool       `json:"created"`
+		Decision   string     `json:"decision,omitempty"`
+		Error      string     `json:"error,omitempty"`
 	}
 	out := make([]item, 0, len(envs))
 	failed := 0
 	code := http.StatusAccepted
 	for _, env := range envs {
-		rec, created, err := a.Ingestor.Ingest(r.Context(), env)
+		rec, created, err := a.Ingestor.Accept(r.Context(), env, async)
 		it := item{ID: env.ID, InboxID: rec.InboxID, Created: created, Decision: rec.Decision}
 		if err != nil {
 			failed++
-			switch {
-			case errors.Is(err, eventing.ErrInvalid):
-				it.Error = cpkit.Truncate(err.Error(), 300)
-			case errors.Is(err, admission.ErrUnavailable), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-				it.Error, code = "event admission unavailable", http.StatusServiceUnavailable
-			default:
-				it.Error = "internal error"
-				if code == http.StatusAccepted {
-					code = http.StatusInternalServerError
-				}
+			status, kind, message := intakeFailure(err)
+			it.Code, it.Error = kind, message
+			if status != http.StatusBadRequest && status > code {
+				code = status
 			}
+		} else if async {
+			it.ReceivedAt, it.State, it.Location = &rec.ReceivedAt, rec.State, "/api/events/"+rec.InboxID
 		}
 		out = append(out, it)
 	}
-	if code == http.StatusServiceUnavailable {
+	if code == http.StatusServiceUnavailable || code == http.StatusTooManyRequests {
 		w.Header().Set("Retry-After", "1")
 	} else if code == http.StatusAccepted && failed > 0 && failed == len(envs) {
 		code = http.StatusBadRequest
@@ -868,14 +872,22 @@ func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
 			"event source, type or subject is outside the caller's scope")
 		return
 	}
-	rec, created, err := a.Ingestor.Ingest(r.Context(), env)
+	async := a.asyncIntake(r, env.Source)
+	rec, created, err := a.Ingestor.Accept(r.Context(), env, async)
 	if err != nil {
-		a.fail(w, r, err)
+		writeIntakeFailure(w, err)
 		return
 	}
 	code := http.StatusAccepted
 	if !created {
 		code = http.StatusOK
+	}
+	if async {
+		location := "/api/events/" + rec.InboxID
+		w.Header().Set("Location", location)
+		w.Header().Set("Preference-Applied", "respond-async")
+		writeJSON(w, code, map[string]any{"inbox_id": rec.InboxID, "duplicate": !created, "state": rec.State, "received_at": rec.ReceivedAt, "location": location})
+		return
 	}
 	writeJSON(w, code, map[string]any{"inbox_id": rec.InboxID, "duplicate": !created, "state": rec.State,
 		"work_id": rec.WorkID, "decision": rec.Decision})
@@ -889,6 +901,10 @@ func (a *API) getEvent(w http.ResponseWriter, r *http.Request) {
 	rec, err := a.Store.GetEvent(r.Context(), p.Tenant, r.PathValue("id"))
 	if err != nil {
 		a.fail(w, r, err)
+		return
+	}
+	if !p.AllowsEvent(rec.Envelope.Source, rec.Envelope.Type, rec.Envelope.SubjectRef) {
+		a.outOfScope(w, r, p, "event.read", "event", rec.InboxID, "event is outside the caller's scope")
 		return
 	}
 	if r.URL.Query().Get("decision") != "" {

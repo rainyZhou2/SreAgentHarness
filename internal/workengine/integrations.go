@@ -15,7 +15,15 @@ import (
 
 // ValidateEventSources checks policy declarations without reading signing secrets.
 func (c Config) ValidateEventSources() error {
+	if c.EventInbox != nil {
+		if err := c.EventInbox.Validate(); err != nil {
+			return fmt.Errorf("work.event_inbox: %w", err)
+		}
+	}
 	for name, p := range c.EventSources {
+		if err := p.Intake.Validate(); err != nil {
+			return fmt.Errorf("work.event_sources.%s.intake: %w", name, err)
+		}
 		if p.RequireSigned && strings.TrimSpace(p.SecretEnv) == "" {
 			return fmt.Errorf("work.event_sources.%s: require_signed requires secret_env", name)
 		}

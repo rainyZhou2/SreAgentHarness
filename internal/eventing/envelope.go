@@ -43,10 +43,11 @@ type Envelope struct {
 	Labels             map[string]string `json:"labels,omitempty"`
 	// Payload is the raw event body (untrusted data). Large payloads are
 	// offloaded by the inbox and replaced by PayloadRef.
-	Payload     json.RawMessage `json:"payload,omitempty"`
-	PayloadRef  string          `json:"payload_ref,omitempty"`
-	PayloadHash string          `json:"payload_hash,omitempty"`
-	TraceID     string          `json:"trace_id,omitempty"`
+	PayloadStored bool            `json:"payload_stored,omitempty"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
+	PayloadRef    string          `json:"payload_ref,omitempty"`
+	PayloadHash   string          `json:"payload_hash,omitempty"`
+	TraceID       string          `json:"trace_id,omitempty"`
 	// Trigger is server-owned routing metadata. External ingress cannot set it.
 	Trigger bool `json:"trigger,omitempty"`
 }
@@ -186,13 +187,20 @@ const (
 
 // Record is a persisted inbox entry.
 type Record struct {
-	InboxID    string    `json:"inbox_id"`
-	Envelope   Envelope  `json:"envelope"`
-	State      string    `json:"state"`
-	Attempts   int       `json:"attempts"`
-	LastError  string    `json:"last_error,omitempty"`
-	WorkID     string    `json:"work_id,omitempty"`
-	Decision   string    `json:"decision,omitempty"` // created | attached | ignored | matched
-	ReceivedAt time.Time `json:"received_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	LeaseOwner      string     `json:"-"`
+	LeaseEpoch      int64      `json:"lease_epoch,omitempty"`
+	LeaseUntil      *time.Time `json:"lease_until,omitempty"`
+	NextAttemptAt   *time.Time `json:"next_attempt_at,omitempty"`
+	RoutingVersion  string     `json:"routing_version,omitempty"`
+	CanonicalDigest string     `json:"-"`
+	PurgedAt        *time.Time `json:"-"`
+	InboxID         string     `json:"inbox_id"`
+	Envelope        Envelope   `json:"envelope"`
+	State           string     `json:"state"`
+	Attempts        int        `json:"attempts"`
+	LastError       string     `json:"last_error,omitempty"`
+	WorkID          string     `json:"work_id,omitempty"`
+	Decision        string     `json:"decision,omitempty"` // created | attached | ignored | matched
+	ReceivedAt      time.Time  `json:"received_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }

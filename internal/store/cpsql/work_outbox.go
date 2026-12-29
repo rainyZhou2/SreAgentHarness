@@ -7,14 +7,19 @@ import (
 
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/domain"
+	"go-sre-harness/internal/eventing"
 )
 
 const WorkWakeSubject = "harness.work.wake"
 
 func (s *Store) enqueueWorkWake(ctx context.Context, tx *sql.Tx, tenantID, workID string, now time.Time) error {
+	id := cpkit.NewID()
 	_, err := tx.ExecContext(ctx, s.q(`INSERT INTO work_outbox_messages
 		(id, tenant_id, work_id, subject, payload, next_retry_at, created_at) VALUES (?,?,?,?,?,?,?)`),
-		cpkit.NewID(), tenantID, workID, WorkWakeSubject, js(map[string]string{"work_id": workID}), s.t(now), s.t(now))
+		id, tenantID, workID, WorkWakeSubject, js(map[string]string{"work_id": workID}), s.t(now), s.t(now))
+	if err == nil && s.eventTx != nil {
+		s.eventTx.wakes = append(s.eventTx.wakes, eventing.WakeReceipt{ID: id, WorkID: workID})
+	}
 	return err
 }
 
@@ -30,7 +35,7 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int, claimFor time.Durati
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		out = out[:0]
 		rows, err := tx.QueryContext(ctx, s.q(`SELECT id, tenant_id, subject, payload, publish_attempt FROM work_outbox_messages
-			WHERE published_at IS NULL AND next_retry_at<=? AND (claimed_until IS NULL OR claimed_until<?)
+			WHERE published_at IS NULL AND next_retry_at<=? AND (claimed_until IS NULL OR claimed_until<=?)
 			ORDER BY next_retry_at, created_at LIMIT ?`+s.skipLocked()), s.t(now), s.t(now), limit)
 		if err != nil {
 			return err

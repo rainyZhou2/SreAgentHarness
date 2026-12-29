@@ -94,7 +94,7 @@ func (s *Store) ActiveEventWatches(ctx context.Context, tenantID string, limit i
 	if limit <= 0 {
 		limit = 1000
 	}
-	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+watchCols+` FROM work_watches WHERE tenant_id=? AND status='ACTIVE'
+	rows, err := s.reader().QueryContext(ctx, s.q(`SELECT `+watchCols+` FROM work_watches WHERE tenant_id=? AND status='ACTIVE'
 		AND mode IN ('event','either') ORDER BY created_at LIMIT ?`), tenantID, limit)
 	if err != nil {
 		return nil, err

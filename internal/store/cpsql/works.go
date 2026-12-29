@@ -76,7 +76,7 @@ func (s *Store) CreateWork(ctx context.Context, n work.NewWork) (work.Work, bool
 		out, created, err = s.createOnce(ctx, tx, n)
 		return err
 	})
-	if errors.Is(err, errRetryCreate) {
+	if s.eventTx == nil && errors.Is(err, errRetryCreate) {
 		return s.CreateWork(ctx, n)
 	}
 	return out, created, err

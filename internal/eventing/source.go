@@ -18,6 +18,7 @@ import (
 // §9.3). The source id, its tenant and the event types it may send are
 // operator configuration, not claims of a request body.
 type SourcePolicy struct {
+	Intake IntakeLimits `json:"intake,omitempty"`
 	// EventTypes the source may send; a trailing ".*" matches a prefix.
 	// Empty allows every type.
 	EventTypes []string `json:"event_types,omitempty"`

@@ -45,7 +45,7 @@ func (s *Store) RecordChange(ctx context.Context, c impact.Change) (impact.Chang
 		}
 		return nil
 	})
-	if err == errRetryCreate {
+	if s.eventTx == nil && err == errRetryCreate {
 		return s.RecordChange(ctx, c)
 	}
 	return c, created, err

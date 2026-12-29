@@ -41,12 +41,13 @@ func (c *lostAckConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &lostAckConn{conn.(*stdlib.Conn), c}, nil
+	return &lostAckConn{Conn: conn.(*stdlib.Conn), faults: c}, nil
 }
 
 type lostAckConn struct {
 	*stdlib.Conn
-	faults *lostAckConnector
+	faults      *lostAckConnector
+	eventInsert bool
 }
 
 func (c *lostAckConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -54,28 +55,32 @@ func (c *lostAckConn) BeginTx(ctx context.Context, opts driver.TxOptions) (drive
 	if err != nil {
 		return nil, err
 	}
-	return &lostAckTx{tx, &c.faults.work}, nil
+	c.eventInsert = false
+	return &lostAckTx{tx, c}, nil
 }
 
 type lostAckTx struct {
 	driver.Tx
-	fail *atomic.Bool
+	conn *lostAckConn
 }
 
 func (tx *lostAckTx) Commit() error {
 	err := tx.Tx.Commit()
-	if err == nil && tx.fail.CompareAndSwap(true, false) {
+	fail := &tx.conn.faults.work
+	if tx.conn.eventInsert {
+		fail = &tx.conn.faults.event
+	}
+	if err == nil && fail.CompareAndSwap(true, false) {
 		return io.ErrUnexpectedEOF
 	}
 	return err
 }
 
-func (c *lostAckConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
-	result, err := c.Conn.ExecContext(ctx, q, args)
-	if err == nil && strings.HasPrefix(q, "INSERT INTO event_inbox ") && c.faults.event.CompareAndSwap(true, false) {
-		return nil, io.EOF
+func (c *lostAckConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+	if strings.HasPrefix(q, "INSERT INTO event_inbox ") {
+		c.eventInsert = true
 	}
-	return result, err
+	return c.Conn.QueryContext(ctx, q, args)
 }
 
 func TestTeamAdmissionLostAcknowledgement(t *testing.T) {
@@ -126,7 +131,8 @@ func TestTeamAdmissionLostAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv.Admission = cfg.admission(srv.Metrics.Reg)
-	srv.Extend(&workapi.API{Store: control, Service: &orchestration.Service{Store: control, Catalog: catalog}, Ingestor: &orchestration.Ingestor{Store: control, Router: router, Catalog: catalog}})
+	ingestor := &orchestration.Ingestor{Store: control, Router: router, Catalog: catalog}
+	srv.Extend(&workapi.API{Store: control, Service: &orchestration.Service{Store: control, Catalog: catalog}, Ingestor: ingestor})
 	h := srv.Handler()
 	request := func(path, body string, want int) string {
 		t.Helper()
@@ -165,6 +171,17 @@ func TestTeamAdmissionLostAcknowledgement(t *testing.T) {
       (SELECT count(*) FROM work_events WHERE tenant_id=$1 AND type='work.created'),
       count(*),coalesce(sum(attempts),0) FROM event_inbox WHERE tenant_id=$1`, tenant).Scan(&works, &created, &events, &attempts); err != nil || works != 1 || created != 1 || events != 1 || attempts != 0 {
 		t.Errorf("works=%d created=%d events=%d attempts=%d err=%v", works, created, events, attempts, err)
+	}
+	received, err := control.GetEvent(t.Context(), tenant, inbox)
+	if err != nil || received.LeaseUntil != nil || received.State != eventing.StateNew {
+		t.Errorf("reconciled receipt cannot be claimed: %+v, %v", received, err)
+	}
+	if err := ingestor.Process(t.Context(), received); err != nil {
+		t.Fatal(err)
+	}
+	done, err := control.GetEvent(t.Context(), tenant, inbox)
+	if err != nil || done.Attempts != 1 || done.State != eventing.StateIgnored || done.LeaseEpoch != 2 {
+		t.Errorf("unexpected recovery: %+v, %v", done, err)
 	}
 	var metrics strings.Builder
 	srv.Metrics.Reg.Write(t.Context(), &metrics)

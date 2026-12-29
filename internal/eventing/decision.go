@@ -20,11 +20,18 @@ type AlertReference struct {
 	NotificationSuppressed bool   `json:"notification_suppressed"`
 }
 
+type WakeReceipt struct {
+	ID     string `json:"id"`
+	WorkID string `json:"work_id"`
+}
+
 type Decision struct {
-	TenantID    string `json:"tenant_id"`
-	InboxID     string `json:"inbox_id"`
-	RuleName    string `json:"rule_name,omitempty"`
-	RuleVersion string `json:"rule_version,omitempty"`
+	Storm       *Storm        `json:"storm,omitempty"`
+	Wakes       []WakeReceipt `json:"wakes,omitempty"`
+	TenantID    string        `json:"tenant_id"`
+	InboxID     string        `json:"inbox_id"`
+	RuleName    string        `json:"rule_name,omitempty"`
+	RuleVersion string        `json:"rule_version,omitempty"`
 	// Decision is the routing result (created, attached, no_rule, ...).
 	Decision string `json:"decision"`
 	WorkID   string `json:"work_id,omitempty"`
