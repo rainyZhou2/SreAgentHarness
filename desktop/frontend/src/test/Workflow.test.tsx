@@ -44,24 +44,51 @@ describe("Read-only Work inspection", () => {
   }];
   function snapshot(workOwner = owner) {
     return {
-      run: { run: { id: testRunID, version: 8, status: "WAITING_INPUT", work_owner: workOwner } },
-      cost: { cost_micros_by_model: { "model-a": 45 }, attempts_with_unknown_usage: 1 },
-      steps: { steps: [1, 2, 3].map(seq => ({
-        run_id: testRunID, seq, id: "s" + seq, kind: "tool", executor_name: "reader",
-        status: seq === 3 ? "RUNNING" : "SUCCEEDED", context_snapshot_id: "v" + seq,
+      run_id: testRunID, version: 8, work_owner: workOwner, partial: false,
+      plan: { generation: 0, nodes: [
+        { id: "read", kind: "tool", status: "SUCCEEDED", next: ["decide"] },
+        { id: "decide", kind: "agent", status: "SUCCEEDED" },
+      ] },
+      steps: [0, 1].map(seq => ({
+        seq, kind: "tool", name: "lookup", node: seq ? "decide" : "read", status: "SUCCEEDED",
+        updated_at: "2026-12-29T01:00:00Z", snapshot: "s" + seq, recorded: true,
+        calls: [{ name: "lookup", ref: "obs:step" + seq, outcome: "ok", window: "unknown",
+          previous: seq ? "obs:step0" : undefined,
+          changes: seq ? [{ path: "/labels/service", kind: "changed" }] : undefined }],
         input: { name: "lookup", args: { private: "secret-" + seq } }, output: { value: "private-result" },
-      })) },
+        models: seq ? [{
+          alias: "primary", status: "SUCCEEDED", selected: true,
+          attempts: [{ attempt_no: 1, endpoint: "ep", model: "model-a", status: "SUCCEEDED", usage: "UNKNOWN" }],
+          context: { estimate: 1200, initial: 4500, window: 2000, section_tokens: { A: 50, C: 1000 }, epoch: 1,
+            retention: [{ ref: "obs:step0", original: 500, kept: 10, reason: "observation_limit" }] },
+        }] : [],
+        approvals: seq ? [{ id: "approval-2", status: "APPROVED", risk: "R2", required: 1, created_at: "2026-12-29T01:00:00Z" }] : [],
+        receipts: seq ? [{ event: "effect.confirmed", event_seq: 8, at: "2026-12-29T01:00:00Z" }] : [],
+      })),
     };
   }
 
   it("opens only on demand and keeps arguments, output and writes outside the view", async () => {
     const inspect = vi.fn(async () => snapshot());
-    openWork({ events }, { RunView: inspect });
+    const save = vi.fn(async () => "sha256:" + "a".repeat(64));
+    const rawView = vi.fn(async () => ({}));
+    openWork({ events }, { InspectRun: inspect, RunView: rawView, ExportFork: save });
     const button = await screen.findByRole("button", { name: "Inspect run" });
     expect(inspect).not.toHaveBeenCalled();
     fireEvent.click(button);
     expect(await screen.findByText("Arguments changed")).toBeInTheDocument();
-    expect(inspect).toHaveBeenCalledWith(testRunID);
+    expect(inspect).toHaveBeenCalledWith(testRunID, "work-a", 2, "investigate");
+    expect(rawView).not.toHaveBeenCalled();
+    expect(screen.getByText(/labels\/service/)).toBeInTheDocument();
+    expect(screen.getByText(/10 \/ 500/)).toBeInTheDocument();
+    expect(screen.getByText(/APPROVED/)).toBeInTheDocument();
+    expect(screen.getByText(/effect.confirmed/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Export redacted fork" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(testRunID, "work-a", 2, "investigate", 8, 1));
+    expect(await screen.findByText(/sha256:/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Plan node read" }));
+    expect(screen.queryByText("Arguments changed")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Plan node decide" }));
     expect(screen.getByText(/model-a/)).toBeInTheDocument();
     expect(screen.getByText(/Unmetered attempts/)).toBeInTheDocument();
     expect(screen.queryByText(/secret-|private-result|Submit input/)).toBeNull();
@@ -70,9 +97,41 @@ describe("Read-only Work inspection", () => {
     expect(screen.getByRole("button", { name: "Previous step" })).toBeDisabled();
   });
 
+  it("opens a plan execution and keeps unresolved approvals outside fork exports", async () => {
+    const parent = snapshot();
+    const inspect = vi.fn(async (id: string) => id === testRunID ? {
+      ...parent, plan: { generation: 2, nodes: [{ id: "tool", kind: "agent", status: "SUCCEEDED",
+        executions: [{ child_run_id: "child", attempt: 2, status: "SUCCEEDED" }] }] },
+    } : { ...parent, run_id: id, plan: undefined, steps: [{
+      seq: 0, name: "tool", kind: "tool", status: "UNKNOWN", fork_gap: "uncommitted_step",
+      updated_at: "2026-12-29T01:00:00Z", recorded: false,
+    }] });
+    openWork({ events }, { InspectRun: inspect });
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect run" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Child run.*2/ }));
+    expect(await screen.findByText(/Cannot reproduce/)).toBeInTheDocument();
+    expect(inspect).toHaveBeenCalledWith("child", "work-a", 2, "investigate");
+    expect(screen.getByRole("button", { name: "Export redacted fork" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Parent run" }));
+    expect(await screen.findByText("Arguments changed")).toBeInTheDocument();
+  });
+
+  it("shows the generation's Work action and distinguishes a simulated receipt", async () => {
+    openWork({ events, actions: [
+      { id: "same", work_id: "work-a", generation: 2, stage_id: "mitigate", run_id: testRunID,
+        action_name: "deploy", state: "APPLIED", target_ref: "api", risk: "R2", dispatch_class: "simulated", dry_run: true,
+        approvals: [{ decision: "approve", approver_id: "operator" }] },
+      { id: "old", work_id: "work-a", generation: 1, stage_id: "mitigate", run_id: testRunID,
+        action_name: "deploy", state: "APPLIED", target_ref: "api", risk: "R2", dispatch_class: "confirmed_applied" },
+    ] }, { InspectRun: async () => snapshot() });
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect run" }));
+    expect(await screen.findByText(/Simulated dispatch/)).toBeInTheDocument();
+    expect(screen.queryByText(/confirmed_applied/)).toBeNull();
+  });
+
   it.each([{ generation: 1 }, { work_id: "other" }, { stage_id: "wrong" }])(
     "rejects a mismatched binding %j", async (patch) => {
-      openWork({ events }, { RunView: async () => snapshot({ ...owner, ...patch }) });
+      openWork({ events }, { InspectRun: async () => snapshot({ ...owner, ...patch }) });
       fireEvent.click(await screen.findByRole("button", { name: "Inspect run" }));
       expect(await screen.findByText("Run details unavailable for this Work and generation.")).toBeInTheDocument();
       expect(screen.queryByText(/model-a/)).toBeNull();

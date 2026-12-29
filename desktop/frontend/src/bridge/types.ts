@@ -555,6 +555,8 @@ export interface AppBridge {
   RunCuration(): Promise<unknown>;
   DecideCuration(id: string, decision: string, reason: string): Promise<void>;
   RunView(runID: string): Promise<unknown>;
+  InspectRun(runID: string, workID: string, generation: number, stage: string): Promise<unknown>;
+  ExportFork(runID: string, workID: string, generation: number, stage: string, version: number, step: number): Promise<string>;
   ProvideInput(runID: string, expectedVersion: number, value: unknown): Promise<unknown>;
   ReconcileAction(actionID: string): Promise<unknown>;
   ResolveAction(actionID: string, applied: boolean, comment: string): Promise<unknown>;

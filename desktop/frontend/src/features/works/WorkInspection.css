@@ -1,0 +1,36 @@
+.inspection-graph,
+.inspection-timeline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow: auto;
+  max-height: 12rem;
+  margin: 6px 0 12px;
+  padding: 3px;
+}
+.inspection-graph > div {
+  flex: 1 0 100%;
+}
+.inspection-timeline button {
+  display: grid;
+  text-align: left;
+  gap: 3px;
+  border-inline-start: 2px solid var(--color-text-muted);
+}
+.inspection-timeline button,
+.inspection-graph button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  height: auto;
+}
+.inspection-timeline [aria-pressed="true"],
+.inspection-graph [aria-pressed="true"] {
+  outline: 2px solid var(--color-accent);
+}
+.inspection-route,
+.inspection-export {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border);
+}

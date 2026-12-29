@@ -515,7 +515,7 @@ export function WorksInbox() {
 
               {detail?.history && !view.isError && detail.work.id === selected && work.generation && (
                 <WorkInspection key={`${scope}:${work.id}:${work.generation}`} workID={work.id}
-                  generation={work.generation} events={detail.history.events} />
+                  generation={work.generation} history={detail.history} />
               )}
               {detail?.history && <WorkHistoryPanel key={`${work.id}:${work.generation}`} history={detail.history} work={work}
                 eventsUnavailable={!!detail.errors?.events} />}
