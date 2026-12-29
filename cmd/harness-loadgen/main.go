@@ -39,9 +39,15 @@ func run() error {
 	flag.DurationVar(&c.Timeout, "timeout", 15*time.Second, "per-operation deadline including confirmation")
 	flag.DurationVar(&c.ReadDelay, "read-delay", 0, "delay after a durable frame")
 	flag.Int64Var(&c.ReconnectEvery, "reconnect-every", 0, "reconnect after this many frames")
-	flag.IntVar(&c.Concurrency, "concurrency", 16, "maximum in-flight operations")
+	flag.IntVar(&c.Concurrency, "concurrency", 16, "maximum concurrent admissions or streams")
+	flag.IntVar(&c.BatchSize, "batch-size", 1, "maximum async events per signed request (1..64, 5ms collection window)")
+	flag.IntVar(&c.EventBytes, "event-bytes", 0, "encoded event size including JSON padding, excluding batch framing")
+	flag.IntVar(&c.VerifyConcurrency, "verify-concurrency", 0, "independent event confirmation workers (default min(concurrency,32))")
 	path := flag.String("samples", "", "new private JSONL file for per-operation timings")
 	flag.Parse()
+	if c.BatchSize < 1 {
+		return errors.New("batch-size must be positive")
+	}
 	if flag.NArg() != 0 {
 		return errors.New("unexpected arguments")
 	}

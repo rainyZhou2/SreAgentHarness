@@ -1,0 +1,142 @@
+package loadgen
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func batchConfig(target string) Config {
+	c := config(target)
+	c.Work, c.Source, c.Type, c.Subject = "", "probe", "probe.observation", "service://lab/pool"
+	c.Async, c.BatchSize, c.EventBytes = true, 4, 1024
+	c.Rate, c.Duration, c.Timeout = 1000, 4*time.Millisecond, 3*time.Second
+	return c
+}
+
+func TestSignedBatchMixedStatusesAndReadback(t *testing.T) {
+	var lookups atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer token" || r.URL.Path != "/api/events" {
+			t.Error("missing auth or invalid path")
+		}
+		switch r.Method {
+		case http.MethodPost:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mac := hmac.New(sha256.New, []byte("source-key"))
+			mac.Write(body)
+			if r.Header.Get("X-Harness-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) || r.URL.Query().Get("batch") != "1" || r.Header.Get("Prefer") != "respond-async" {
+				t.Error("invalid batch request")
+			}
+			var items []json.RawMessage
+			if json.Unmarshal(body, &items) != nil || len(items) != 4 || !bytes.Equal(items[0], items[1]) || !bytes.Equal(items[2], items[3]) {
+				t.Error("bad batch shape or replay")
+				return
+			}
+			for _, item := range items {
+				if len(item) != 1024 {
+					t.Errorf("event size=%d", len(item))
+				}
+			}
+			w.Header().Set("Preference-Applied", "respond-async")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprint(w, `{"items":[{"event_id":"trial-0","inbox_id":"a","status":202},{"event_id":"trial-0","inbox_id":"a","status":200,"duplicate":true},{"event_id":"trial-2","status":429},{"event_id":"trial-2","inbox_id":"b","status":202}]}`)
+		case http.MethodGet:
+			n := lookups.Add(1)
+			var items []string
+			ids := r.URL.Query().Get("ids")
+			if n == 1 && ids != "a,a,b" || n == 2 && ids != "b" || n > 2 || r.Header.Get("X-Harness-Signature") != "" {
+				t.Errorf("lookup=%d ids=%q", n, ids)
+			}
+			for _, id := range strings.Split(ids, ",") {
+				event, state, tenant := "trial-0", "IGNORED", "test"
+				if id == "b" {
+					event = "trial-2"
+					if n == 1 {
+						state = "NEW"
+					} else {
+						tenant = "wrong"
+					}
+				}
+				items = append(items, fmt.Sprintf(`{"inbox_id":%q,"state":%q,"decision":"no_rule","envelope":{"tenant_id":%q,"event_id":%q,"source":"probe"}}`, id, state, tenant, event))
+			}
+			fmt.Fprintf(w, `{"items":[%s]}`, strings.Join(items, ","))
+		}
+	}))
+	defer server.Close()
+	c := batchConfig(server.URL)
+	c.Repeat = 2
+	var buf bytes.Buffer
+	r, err := RunSigned(t.Context(), c, "token", "source-key", &buf)
+	if err != nil || r.Planned != 4 || r.Sent != 4 || r.Requests != 1 || r.Written != 4 || r.Writes != 1 || r.WrittenLag == nil || r.WrittenLag.N != 4 || r.RequestStatuses[207] != 1 || r.Statuses[429] != 1 || r.Accepted != 3 || r.Duplicates != 1 || r.Verified != 2 || r.Failures["wrong_receipt"] != 1 || r.Failures["item_429"] != 1 || lookups.Load() != 2 {
+		t.Fatalf("report=%+v err=%v", r, err)
+	}
+	if strings.Contains(buf.String(), "source-key") || strings.Contains(buf.String(), "token") {
+		t.Fatal("sensitive data in samples")
+	}
+}
+
+func TestBatchBoundsAndMalformedResponses(t *testing.T) {
+	invalid := []func(*Config){
+		func(c *Config) { c.BatchSize = 65 },
+		func(c *Config) { c.Async = false },
+		func(c *Config) { c.EventBytes = 1 << 20 },
+		func(c *Config) { c.EventBytes = 1 },
+		func(c *Config) { c.VerifyConcurrency = 4097 },
+	}
+	for i, set := range invalid {
+		c := batchConfig("http://127.0.0.1:0")
+		set(&c)
+		if _, err := Run(t.Context(), c, "token", nil); err == nil {
+			t.Errorf("accepted invalid config #%d", i)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Preference-Applied", "respond-async")
+		w.WriteHeader(202)
+		fmt.Fprint(w, `{"items":[{"event_id":"trial-0","inbox_id":"a","status":202}]}`)
+	}))
+	defer server.Close()
+	r, err := Run(t.Context(), batchConfig(server.URL), "token", nil)
+	if err != nil || r.Accepted != 0 || r.Failures["invalid_receipt"] != 4 || r.Verified != 0 {
+		t.Fatal(r, err)
+	}
+}
+
+func TestCancelWhileCheckingBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.Header().Set("Preference-Applied", "respond-async")
+			w.WriteHeader(202)
+			fmt.Fprint(w, `{"items":[{"event_id":"trial-0","status":202,"inbox_id":"a"},{"event_id":"trial-1","status":202,"inbox_id":"b"}]}`)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	c := batchConfig(server.URL)
+	c.Duration = 2 * time.Millisecond
+	r, err := Run(ctx, c, "token", nil)
+	if !errors.Is(err, context.Canceled) || r.Sent != 2 || r.Accepted != 2 || r.Verified != 0 || r.Failures["timeout_or_cancelled"] != 2 {
+		t.Fatal(r, err)
+	}
+}

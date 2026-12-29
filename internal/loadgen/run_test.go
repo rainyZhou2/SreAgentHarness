@@ -133,3 +133,40 @@ func TestAsyncReceiptNeedsServerConfirmation(t *testing.T) {
 		}
 	}
 }
+
+func TestAsyncReadbackDoesNotBlockAdmission(t *testing.T) {
+	second := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body struct {
+				ID string `json:"event_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+				return
+			}
+			if body.ID == "trial-1" {
+				close(second)
+			}
+			w.Header().Set("Preference-Applied", "respond-async")
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprintf(w, `{"inbox_id":%q,"state":"NEW"}`, body.ID)
+			return
+		}
+		select {
+		case <-second:
+		case <-r.Context().Done():
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/api/events/")
+		fmt.Fprintf(w, `{"inbox_id":%q,"state":"IGNORED","decision":"no_rule","envelope":{"tenant_id":"test","event_id":%q,"source":"probe"}}`, id, id)
+	}))
+	defer srv.Close()
+	c := config(srv.URL)
+	c.Work, c.Source, c.Type, c.Subject = "", "probe", "probe.observation", "service://lab/pool"
+	c.Async, c.Concurrency, c.Duration = true, 1, 20*time.Millisecond
+	r, err := Run(t.Context(), c, "token", nil)
+	if err != nil || r.Planned != 2 || r.Sent != 2 || r.Verified != 2 {
+		t.Fatalf("confirmation blocked admission: %+v err=%v", r, err)
+	}
+}

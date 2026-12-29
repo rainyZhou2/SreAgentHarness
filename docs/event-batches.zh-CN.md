@@ -1,0 +1,52 @@
+# 签名事件批量受理与确认
+
+已有单条接口 `POST /api/events`、`GET /api/events/{id}` 和来源原生 webhook 的响应格式保持不变。批量接口复用[异步收件箱](event-intake.zh-CN.md)和现有表，无新增迁移。先升级所有接收节点，确保来源策略、密钥、规则和限额一致，再逐个来源启用批量客户端。回退时先恢复单条请求，使用原事件 ID 查询所有未确认项，保留已受理事件并排空收件箱。
+
+## 发送
+
+以有权提交该来源的 Service 身份调用 `POST /api/events?batch=1`，携带 `Prefer: respond-async` 和 `Content-Type: application/json`。服务端须启用 `work.event_inbox.async` 且允许该来源异步受理。签名策略与单条相同，`X-Harness-Signature` 为 `sha256=` 加 HMAC-SHA256 的十六进制摘要。签名覆盖实际传输的完整数组字节，包括分隔符和空白。通过 TLS 发送，凭据由密钥管理系统注入。
+
+数组包含 1 至 64 个 v2 信封，含数组边界的整个请求体上限为 1 MiB。只允许同一个 `source_id`。租户来自认证上下文，任何元素显式传入 `tenant_id` 都会被拒绝。
+
+```json
+[
+  {"schema_version":2,"event_id":"p-17","source_id":"probe","type":"probe.observation","subject_ref":"service://lab/pool"},
+  {"schema_version":2,"event_id":"p-18","source_id":"probe","type":"probe.observation","subject_ref":"service://lab/pool"}
+]
+```
+
+先校验完整数组、签名和逐项授权，逐项检查原始及规范化后的类型和主题范围，再执行受理。无效输入返回 400，未认证或越权返回 401 或 403，超限返回 413。上述拒绝均不会写入事件。已处理的批次响应带 `Preference-Applied: respond-async` 和按输入顺序排列的 `items`。每项保留 `event_id` 和数值 `status`。全部为重复项时 HTTP 状态为 200，含新项且无错误时为 202，存在逐项错误时为 207。客户端须逐项读取结果，包括 207。
+
+| 单项状态 | 结果和处置 |
+| --- | --- |
+| 202 | 本次新建并已持久化，返回 `inbox_id`、`received_at` 和当前 `state`。关联由后台执行 |
+| 200 | 同租户、同来源和同 ID 的内容一致，返回原回执并带 `duplicate: true` |
+| 409 | 相同键的业务摘要冲突，返回 `code: event_conflict`。核对来源记录，禁止覆盖 |
+| 429 | 该项超过限额。保留原键和内容，遵守 `Retry-After` 并做有上限的退避 |
+| 503 | 提交结果可能未知。使用原键及相同内容查回或重投，禁止换键补发 |
+
+批次可部分成功。事务按唯一新事件计费，重复投递不重复消耗事件和字节额度。超过配额会先回滚整批尝试，再按请求顺序逐项受理。设置来源或租户并发槽、需要卸载正文时直接沿用逐条受理，防止一批占用单个事件的并发额度。整批共用请求截止时间。无响应、整批 503 或收不到完整回执时，保留生产端清单并对账。并行消费者不保证按请求顺序完成，依赖因果关系的事件仍须携带业务代次和顺序信息。
+
+## 确认与处理
+
+Viewer 可调用 `GET /api/events?ids=<inbox_id>,<inbox_id>`，只允许一个 `ids` 参数，包含 1 至 64 个逗号分隔的 36 字符 UUID。成功时 `items` 保留输入顺序和重复项，各项含 `inbox_id`、`state`、`work_id`、`decision` 和仅含 `tenant_id`、`event_id`、`source` 的 `envelope`。无效参数返回 400，缺失或跨租户返回 404，越权返回 403，均不返回部分记录。单条详情仍可使用 `GET /api/events/{id}?decision=1`。
+
+`NEW`、`FAILED` 仍待处理，`DEAD` 需人工处置。只有 `IGNORED`、`PROCESSED` 且具有决策时才可确认，后者还必须包含 Work ID。仅有提交权限的来源可用相同键和内容重投获取回执。
+
+同一批领取的无匹配规则观测，只有租户、来源、主题一致，且无需告警投影、变更、触发、正文加载或过期判断时，才共享一次拓扑读取。存在邻居或活跃事件订阅会转回逐条关联。批量提交在同一事务写入每个事件的决策和终态，逐条核对租约持有者、代次、期限、原状态、内容摘要和规则版本。任一不匹配都会回滚，再按单条保护条件处理。关注 `harness_event_ingested_total` 中的 `batch_fallback`、`conflict`、`overloaded`、`dead`，结合最老队龄、连接等待和数据库执行计划判断是否减载。
+
+## 独立发压器
+
+仅在授权隔离环境使用。通过环境注入 `HARNESS_LOAD_TOKEN` 和 `HARNESS_LOAD_SOURCE_KEY`。确认路径要求同一身份具备 Service 和 Viewer 权限。每个发压进程使用不同的 `-run` 和未占用的采样路径。
+
+```sh
+go run ./cmd/harness-loadgen -target "$ORIGIN" -tenant load -run "$RUN_ID" \
+  -source probe -type probe.observation -subject service://lab/pool \
+  -async -rate 2500 -duration 3s -concurrency 64 -verify-concurrency 32 \
+  -batch-size 64 -event-bytes 1024 -timeout 12s -samples "$RUN_ID.jsonl"
+```
+
+- `-rate` 按每秒计划投递的事件数计算，`-repeat` 复用相同内容和 ID。默认每个请求一条。仅异步模式支持多条，最多聚合 5 ms 内计划到达的事件，最晚一项到期后才发送。`-event-bytes` 指每个信封编码后的字节数，不含数组分隔符。默认 0 表示不填充。
+- `-concurrency` 限制并发发送，独立确认池默认为发送并发与 32 的较小值。`-timeout` 从发送操作开始覆盖提交、排队和最终确认。发送队列满计入 `missed`，确认队列满计入 `verification_overloaded`，均使进程非零退出。不会对拒绝或未知提交自动重投。
+- `planned = missed + sent`，`sent = verified + failures`，后者按原因求和。`sent` 统计已启动的操作，`written` 统计 HTTP 传输层报告请求写入完成的事件。`sent_after_window` 和 `written_after_window` 分别记录超出计划窗口的数量。`requests`、`written_requests` 和 `request_status` 按提交请求计数，`status` 按事件计数。确认查询另从服务指标核对。
+- `accepted` 含重复回执，唯一持久化数量需按源清单对账。`send_lag_ms`、`write_lag_ms` 从计划时刻计算，`intake_ms`、`confirmation_ms` 从发送操作开始计算。后者包含查询等待，服务端关联时延另用收件箱和决策时间核对。汇总多进程时合并 JSONL 原始时间样本再计算分位数。单条、批量、补回和持续压测分别报告。
