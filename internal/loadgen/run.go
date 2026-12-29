@@ -21,6 +21,7 @@ type Config struct {
 	Rate              int64         `json:"rate"`
 	Duration          time.Duration `json:"duration_ns"`
 	Concurrency       int           `json:"concurrency"`
+	QueueDelay        time.Duration `json:"queue_delay_ns,omitempty"`
 	VerifyConcurrency int           `json:"verify_concurrency,omitempty"`
 	BatchSize         int           `json:"batch_size,omitempty"`
 	EventBytes        int           `json:"event_bytes,omitempty"`
@@ -44,12 +45,15 @@ func (c Config) validate() error {
 	if !key.MatchString(c.Run) || len(c.Run) > 128 || !key.MatchString(c.Tenant) || c.Rate < 1 || c.Rate > 100000 || c.Duration <= 0 || c.Duration > 48*time.Hour || c.Timeout <= 0 || c.Timeout > time.Hour || c.Concurrency < 1 || c.Concurrency > 4096 || c.VerifyConcurrency < 0 || c.VerifyConcurrency > 4096 {
 		return errors.New("invalid identity or load bounds")
 	}
+	if c.QueueDelay < 0 || c.QueueDelay > c.Timeout || c.Rate*int64(c.QueueDelay) > maxPendingChecks*int64(time.Second) {
+		return errors.New("queue-delay exceeds the deadline or the 65536 event queue budget")
+	}
 	if c.BatchSize < 0 || c.BatchSize > 64 || c.EventBytes < 0 || c.EventBytes > 1<<20 ||
 		c.BatchSize > 1 && (!c.Async || c.EventBytes*c.BatchSize+c.BatchSize+1 > 1<<20) {
 		return errors.New("invalid event batch size or body size")
 	}
 	if c.Work != "" {
-		if c.BatchSize > 1 || c.EventBytes != 0 || c.Async || c.VerifyConcurrency != 0 || !key.MatchString(c.Work) || c.ReadDelay < 0 || c.ReadDelay > c.Timeout || c.ReconnectEvery < 0 || c.Source != "" || c.Subject != "" || c.Type != "" || c.Repeat > 1 {
+		if c.QueueDelay != 0 || c.BatchSize > 1 || c.EventBytes != 0 || c.Async || c.VerifyConcurrency != 0 || !key.MatchString(c.Work) || c.ReadDelay < 0 || c.ReadDelay > c.Timeout || c.ReconnectEvery < 0 || c.Source != "" || c.Subject != "" || c.Type != "" || c.Repeat > 1 {
 			return errors.New("invalid stream workload")
 		}
 	} else if !key.MatchString(c.Source) || !key.MatchString(c.Type) || len(c.Subject) == 0 || len(c.Subject) > 512 || c.Repeat < 0 || c.Repeat > 10000 || c.ReadDelay != 0 || c.ReconnectEvery != 0 {
@@ -59,6 +63,10 @@ func (c Config) validate() error {
 }
 
 type Sample struct {
+	SentNS        int64      `json:"sent_ns"`
+	WrittenNS     int64      `json:"written_ns,omitempty"`
+	AdmittedNS    int64      `json:"admitted_ns,omitempty"`
+	FinishedNS    int64      `json:"finished_ns"`
 	RequestStatus int        `json:"request_status,omitempty"`
 	RequestSize   int        `json:"request_events,omitempty"`
 	Index         int64      `json:"index"`
@@ -74,6 +82,18 @@ type Sample struct {
 	Frames        int64      `json:"frames,omitempty"`
 	Status        int        `json:"status"`
 	Failure       string     `json:"failure,omitempty"`
+}
+
+// JSON timestamps cannot retain the monotonic reading used by the scheduler.
+func (s *Sample) recordOffsets(start time.Time) {
+	s.SentNS = s.Sent.Sub(start).Nanoseconds()
+	if s.Written != nil {
+		s.WrittenNS = s.Written.Sub(start).Nanoseconds()
+	}
+	if s.Admitted != nil {
+		s.AdmittedNS = s.Admitted.Sub(start).Nanoseconds()
+	}
+	s.FinishedNS = s.Finished.Sub(start).Nanoseconds()
 }
 
 type Report struct {
@@ -218,6 +238,7 @@ func RunSigned(ctx context.Context, c Config, token, sourceKey string, samples i
 			confirmation.add(s.Finished.Sub(s.Sent))
 		}
 		if samples != nil && writeErr == nil {
+			s.recordOffsets(r.Started)
 			writeErr = out.Encode(s)
 			if writeErr != nil {
 				cancel()
@@ -236,9 +257,17 @@ const (
 	maxBatchWait     = 5 * time.Millisecond
 )
 
+func (c Config) senderCapacity(count, width int64) int {
+	if c.QueueDelay == 0 {
+		return c.Concurrency
+	}
+	queued := (c.Rate*int64(c.QueueDelay) + int64(time.Second) - 1) / int64(time.Second)
+	return int((min(count, queued) + width - 1) / width)
+}
+
 func (c *client) startWorkers(ctx context.Context, count int64) <-chan Sample {
 	width := min(int64(max(c.BatchSize, 1)), c.Rate*int64(maxBatchWait)/int64(time.Second)+1)
-	jobs := make(chan []Sample, c.Concurrency)
+	jobs := make(chan []Sample, c.senderCapacity(count, width))
 	results := make(chan Sample, c.Concurrency)
 	var senders, verifiers sync.WaitGroup
 	var checks chan []Sample

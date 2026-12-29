@@ -140,3 +140,33 @@ func TestCancelWhileCheckingBatch(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+func TestEventQueueAndMonotonicOffsets(t *testing.T) {
+	c := batchConfig("http://127.0.0.1")
+	c.Duration = 2 * time.Second
+	c.QueueDelay = 500 * time.Millisecond
+	if c.senderCapacity(2000, 4) != 125 || c.senderCapacity(8, 4) != 2 {
+		t.Fatal("queue is not bounded by the requested arrival window")
+	}
+	for _, delay := range []time.Duration{-1, c.Timeout + 1} {
+		c.QueueDelay = delay
+		if c.validate() == nil {
+			t.Fatal(delay)
+		}
+	}
+	c.Rate, c.Timeout, c.QueueDelay = 100000, time.Minute, time.Second
+	if c.validate() == nil {
+		t.Fatal("too many queued events")
+	}
+	c = batchConfig("http://127.0.0.1")
+	if c.senderCapacity(1000, 4) != c.Concurrency {
+		t.Fatal("default queue changed")
+	}
+	base := time.Now()
+	at := func(n int) *time.Time { v := base.Add(time.Duration(n)); return &v }
+	s := Sample{Sent: *at(13), Written: at(19), Admitted: at(27), Finished: *at(42)}
+	s.recordOffsets(base)
+	if s.SentNS != 13 || s.WrittenNS != 19 || s.AdmittedNS != 27 || s.FinishedNS != 42 {
+		t.Fatalf("offsets=%+v", s)
+	}
+}

@@ -40,6 +40,7 @@ func run() error {
 	flag.DurationVar(&c.ReadDelay, "read-delay", 0, "delay after a durable frame")
 	flag.Int64Var(&c.ReconnectEvery, "reconnect-every", 0, "reconnect after this many frames")
 	flag.IntVar(&c.Concurrency, "concurrency", 16, "maximum concurrent admissions or streams")
+	flag.DurationVar(&c.QueueDelay, "queue-delay", 0, "size the pending event queue by a planned arrival interval (0 uses concurrency)")
 	flag.IntVar(&c.BatchSize, "batch-size", 1, "maximum async events per signed request (1..64, 5ms collection window)")
 	flag.IntVar(&c.EventBytes, "event-bytes", 0, "encoded event size including JSON padding, excluding batch framing")
 	flag.IntVar(&c.VerifyConcurrency, "verify-concurrency", 0, "independent event confirmation workers (default min(concurrency,32))")

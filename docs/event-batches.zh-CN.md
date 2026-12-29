@@ -50,3 +50,6 @@ go run ./cmd/harness-loadgen -target "$ORIGIN" -tenant load -run "$RUN_ID" \
 - `-concurrency` 限制并发发送，独立确认池默认为发送并发与 32 的较小值。`-timeout` 从发送操作开始覆盖提交、排队和最终确认。发送队列满计入 `missed`，确认队列满计入 `verification_overloaded`，均使进程非零退出。不会对拒绝或未知提交自动重投。
 - `planned = missed + sent`，`sent = verified + failures`，后者按原因求和。`sent` 统计已启动的操作，`written` 统计 HTTP 传输层报告请求写入完成的事件。`sent_after_window` 和 `written_after_window` 分别记录超出计划窗口的数量。`requests`、`written_requests` 和 `request_status` 按提交请求计数，`status` 按事件计数。确认查询另从服务指标核对。
 - `accepted` 含重复回执，唯一持久化数量需按源清单对账。`send_lag_ms`、`write_lag_ms` 从计划时刻计算，`intake_ms`、`confirmation_ms` 从发送操作开始计算。后者包含查询等待，服务端关联时延另用收件箱和决策时间核对。汇总多进程时合并 JSONL 原始时间样本再计算分位数。单条、批量、补回和持续压测分别报告。
+
+- 采样文件的 `sent_ns`、`written_ns`、`admitted_ns` 和 `finished_ns` 记录自本进程起点开始的单调时钟偏移。未写完或未收到回执时省略对应字段。用偏移与 `duration_ns` 比较窗口外数量，避免系统校时改变边界归属。跨进程对时仍需独立校准。
+- 默认发送队列容量等于提交并发的请求数。事件模式可显式指定 `-queue-delay`，按给定时段内计划到达的事件数换算排队批次，向上取整。该时段不得超过操作超时，计划事件数上限 65,536。它定义队列容量，不保证等待时长。加大缓冲时单列 `write_lag_ms`、窗口外写完量和从原始计划至确认的延迟，不能用最终补发完成代替窗口内吞吐。
