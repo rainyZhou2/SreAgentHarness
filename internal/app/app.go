@@ -131,6 +131,16 @@ func Main() {
 		code := RunChat(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
 		stop()
 		os.Exit(code)
+	case "artifact-copy":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := runArtifactCopy(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	case "model-load":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := runModelLoad(ctx, os.Args[2:], os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
 	case "compact-eval":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		code := RunCompactEval(ctx, os.Args[2:], os.Stdout, os.Stderr)
@@ -160,7 +170,7 @@ func Main() {
 		}
 	case "all", "api", "worker", "scheduler":
 	default:
-		fmt.Fprintf(os.Stderr, "unknown mode %q (local|chat|memory|compact-eval|version|migrate|all|api|worker|scheduler|plugins|hash-token|work-bench|validate-config|doctor|release-gate|compensation-retire)\n", mode)
+		fmt.Fprintf(os.Stderr, "unknown mode %q (local|chat|memory|compact-eval|model-load|artifact-copy|version|migrate|all|api|worker|scheduler|plugins|hash-token|work-bench|validate-config|doctor|release-gate|compensation-retire)\n", mode)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
