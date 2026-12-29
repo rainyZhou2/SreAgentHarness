@@ -206,6 +206,8 @@ const stepData = z.object({
   seq: count,
   kind: id,
   executor_name: text,
+  context_snapshot_id: text,
+  flow_node_id: text,
   status: text,
   created_at: text,
   input: z.unknown(),
@@ -248,11 +250,15 @@ const workflow = z.object({
       status: id,
       failure_reason: text,
       initiator_id: text,
+      work_owner: z.object({ work_id: id, generation: z.number().int().positive(), stage_id: id }).optional(),
     }),
   }),
   steps: z.object({ steps: z.array(stepData).nullish() }).optional(),
   flow: flow.nullish(),
-  cost: z.object({ cost_micros_by_model: z.record(z.number()).nullish() }).optional(),
+  cost: z.object({
+    cost_micros_by_model: z.record(z.number()).nullish(),
+    attempts_with_unknown_usage: count,
+  }).optional(),
 });
 
 export function parseRunWorkflow(raw: unknown, runID: string) {
@@ -285,6 +291,7 @@ export function parseRunWorkflow(raw: unknown, runID: string) {
     plans,
     trace,
     partial: result.data.partial,
+    cost,
     models: Object.keys(cost?.cost_micros_by_model ?? {}),
   };
 }

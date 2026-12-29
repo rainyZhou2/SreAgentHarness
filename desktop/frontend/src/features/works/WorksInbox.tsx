@@ -18,6 +18,7 @@ import { useConnection } from "../connect/ConnectionContext";
 import type { AssignmentRequest } from "./HandoffPanel";
 import { isClosed, WorkControls, type WorkCommand } from "./WorkControls";
 import { WorkHistoryPanel } from "./WorkHistoryPanel";
+import { WorkInspection } from "./WorkInspection";
 import { WorkActionControls } from "./WorkActionControls";
 import "./WorksInbox.css";
 
@@ -512,6 +513,10 @@ export function WorksInbox() {
                 </section>
               ) : null}
 
+              {detail?.history && !view.isError && detail.work.id === selected && work.generation && (
+                <WorkInspection key={`${scope}:${work.id}:${work.generation}`} workID={work.id}
+                  generation={work.generation} events={detail.history.events} />
+              )}
               {detail?.history && <WorkHistoryPanel key={`${work.id}:${work.generation}`} history={detail.history} work={work}
                 eventsUnavailable={!!detail.errors?.events} />}
             </>

@@ -48,6 +48,16 @@ function open(data: Record<string, unknown>, locale: "en" | "zh" = "en") {
 }
 
 describe("Incident workspace", () => {
+  it("shows current owners and outstanding checks without transferring duty to a pending recipient", async () => {
+    open({ view: { incident: { ...incident, duty: { generation: 3, escalate_to: "lead", roles: {
+      commander: { owner: "alpha", since: start, to: "beta", deadline: at, offer_id: "handover-1" },
+    } } } } });
+    const summary = within(await screen.findByRole("group", { name: "Current response" }));
+    expect(summary.getByText(/alpha/)).toBeInTheDocument();
+    expect(summary.queryByText(/beta/)).toBeNull();
+    expect(summary.getByText("Stabilizing")).toBeInTheDocument();
+    expect(summary.getByText("Outstanding checks").nextElementSibling).toHaveTextContent("1");
+  });
   it("keeps live recovery, attributed changes and causal knowledge independent", async () => {
     open({ experience: { work_id: work.id, generation: 3, attribution: {
       change_effect: "APPLIED", user_recovery: "PARTIAL_MITIGATION", root_cause: "CONTESTED",

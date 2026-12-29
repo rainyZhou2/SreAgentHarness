@@ -36,6 +36,50 @@ function openWork(data: Record<string, unknown>, api: Partial<AppBridge> = {}, r
   );
 }
 
+describe("Read-only Work inspection", () => {
+  const owner = { work_id: work.id, generation: 2, stage_id: "investigate" };
+  const events = [{
+    type: "work.runs_started", work_id: work.id, work_seq: 3, occurred_at: "2026-12-29T01:00:00Z",
+    payload: { stage_id: "investigate", runs: [{ run_id: testRunID }] },
+  }];
+  function snapshot(workOwner = owner) {
+    return {
+      run: { run: { id: testRunID, version: 8, status: "WAITING_INPUT", work_owner: workOwner } },
+      cost: { cost_micros_by_model: { "model-a": 45 }, attempts_with_unknown_usage: 1 },
+      steps: { steps: [1, 2, 3].map(seq => ({
+        run_id: testRunID, seq, id: "s" + seq, kind: "tool", executor_name: "reader",
+        status: seq === 3 ? "RUNNING" : "SUCCEEDED", context_snapshot_id: "v" + seq,
+        input: { name: "lookup", args: { private: "secret-" + seq } }, output: { value: "private-result" },
+      })) },
+    };
+  }
+
+  it("opens only on demand and keeps arguments, output and writes outside the view", async () => {
+    const inspect = vi.fn(async () => snapshot());
+    openWork({ events }, { RunView: inspect });
+    const button = await screen.findByRole("button", { name: "Inspect run" });
+    expect(inspect).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(await screen.findByText("Arguments changed")).toBeInTheDocument();
+    expect(inspect).toHaveBeenCalledWith(testRunID);
+    expect(screen.getByText(/model-a/)).toBeInTheDocument();
+    expect(screen.getByText(/Unmetered attempts/)).toBeInTheDocument();
+    expect(screen.queryByText(/secret-|private-result|Submit input/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Previous step" }));
+    expect(screen.queryByText("Arguments changed")).toBeNull();
+    expect(screen.getByRole("button", { name: "Previous step" })).toBeDisabled();
+  });
+
+  it.each([{ generation: 1 }, { work_id: "other" }, { stage_id: "wrong" }])(
+    "rejects a mismatched binding %j", async (patch) => {
+      openWork({ events }, { RunView: async () => snapshot({ ...owner, ...patch }) });
+      fireEvent.click(await screen.findByRole("button", { name: "Inspect run" }));
+      expect(await screen.findByText("Run details unavailable for this Work and generation.")).toBeInTheDocument();
+      expect(screen.queryByText(/model-a/)).toBeNull();
+    },
+  );
+});
+
 describe("Work lifecycle", () => {
   it("confirms a waiting verification with the observed version and accepts a Work response", async () => {
     const command = vi.fn(async () => ({ ...work, status: "ACTIVE", version: 5 }));

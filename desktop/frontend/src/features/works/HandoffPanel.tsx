@@ -45,9 +45,21 @@ export function HandoffPanel({ incident, changeEffect, refreshing, onRefresh, as
           {t("common.refresh")}
         </button>
       </header>
-      <dl className="works-handoff__status">
-        <div><dt>{t("works.attr.applied")}</dt><dd>{changeEffect ? label(changeEffect) : t("common.notAvailable")}</dd></div>
+      <dl className="works-handoff__status" role="group" aria-label={t("handoff.response")}>
         <div><dt>{t("handoff.recovery")}</dt><dd data-verdict={incident.recovery.status}>{label(incident.recovery.status)}</dd></div>
+        <div><dt>{t("works.attr.applied")}</dt><dd>
+          {changeEffect ? label(changeEffect) : t("common.notAvailable")}
+          {handoff.actions?.slice(0, 2).map((a) => <div key={a.action_id}>{a.name} · {a.state}</div>)}
+          {handoff.actions && handoff.actions.length > 2 && <div>+{handoff.actions.length - 2}</div>}
+        </dd></div>
+        <div><dt>{t("handoff.owners")}</dt><dd>
+          {(["commander", "operations"] as const).map((role) => (
+            <div key={role}>{t(`duty.${role}`)} · {incident.duty?.roles[role]?.owner ?? t("common.unknown")}</div>
+          ))}
+        </dd></div>
+        <div><dt>{t("handoff.outstanding")}</dt><dd>{checks.length}{handoff.incomplete && " +"}</dd></div>
+      </dl>
+      <dl className="works-handoff__status">
         <div><dt>{t("handoff.rca")}</dt><dd data-verdict={incident.rca.status}>{label(incident.rca.status)}</dd></div>
         <div><dt>{t("handoff.review")}</dt><dd>{label(incident.postmortem.status)}</dd></div>
         {remediation && <div><dt>{t("handoff.accepted")}</dt>

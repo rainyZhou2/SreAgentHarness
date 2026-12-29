@@ -570,6 +570,12 @@
   flex: 1 1 105px;
 }
 
+.works-handoff .works-filters select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
 .works-handoff dd,
 .works-handoff summary {
   font-weight: 600;
