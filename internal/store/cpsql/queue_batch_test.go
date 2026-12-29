@@ -78,3 +78,36 @@ func TestPostgresQueueBatchSkipsLocksAndOrdersRows(t *testing.T) {
 		}
 	})
 }
+
+func TestFairQueueCountsOnlyActiveLeasesInSameQueue(t *testing.T) {
+	runStoreContract(t, true, func(t *testing.T, s *Store) {
+		a, b := tenant(), tenant()
+		s.Fairness = Fairness{FairTenants: true}
+		add := func(tenantID string, q work.Queue, seq int) work.Work {
+			t.Helper()
+			n := newWork(tenantID, fmt.Sprint(seq))
+			n.Now = t0.Add(time.Duration(seq) * time.Second)
+			n.Queue, n.ActorType, n.ActorID = q, "user", "operator"
+			w, _, err := s.CreateWork(t.Context(), n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return w
+		}
+		now := t0.Add(time.Minute)
+		add(a, work.QueueIncident, 0)
+		add(b, work.QueueRoutine, 1)
+		add(b, work.QueueRoutine, 2)
+		busy, err := s.ClaimDueWorks(t.Context(), "first", now, time.Minute, 3)
+		if err != nil || len(busy) != 3 {
+			t.Fatalf("initial claims: count=%d err=%v", len(busy), err)
+		}
+		oldest := add(a, work.QueueIncident, 3)
+		unoccupied := add(b, work.QueueIncident, 4)
+		another := add(b, work.QueueIncident, 5)
+		batch, err := s.ClaimDueWorks(t.Context(), "next", now, time.Minute, 8)
+		if err != nil || len(batch) != 3 || batch[0].ID != unoccupied.ID || batch[1].ID != oldest.ID || batch[2].ID != another.ID {
+			t.Fatalf("fair claim order: got %v err=%v", batch, err)
+		}
+	})
+}

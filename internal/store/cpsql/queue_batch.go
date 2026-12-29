@@ -52,22 +52,22 @@ func (s *Store) workCandidates(q work.Queue, now time.Time, limit int) (string, 
 	if weight != "1.0" {
 		weight += " ELSE 1.0 END"
 	}
-	// Include earlier picks across priority classes in projected tenant load.
-	query := `WITH eligible AS (
-        SELECT w.id, w.tenant_id, w.queue, w.wake_at, w.version, w.lease_epoch, ` + priority + ` AS score
+	// Active leases occupy the first turns in their tenant's queue, but can never be picked.
+	query := `WITH demand AS (
+        SELECT w.id, w.tenant_id, w.queue, w.wake_at, w.version, w.lease_epoch, ` + priority + ` AS score, 0 AS busy
         FROM agent_works w WHERE ` + where + `
+        UNION ALL
+        SELECT NULL,tenant_id,queue,NULL,NULL,NULL,NULL,1 FROM agent_works WHERE ` + busy + `
     ), ranked AS (
-        SELECT e.*,row_number() OVER (PARTITION BY queue,tenant_id ORDER BY score DESC,wake_at,id) AS turn FROM eligible e
-    ), active AS (
-        SELECT tenant_id,queue,count(*) AS held FROM agent_works WHERE ` + busy + ` GROUP BY tenant_id,queue
+        SELECT d.*,row_number() OVER (PARTITION BY queue,tenant_id ORDER BY busy DESC,score DESC,wake_at,id) AS turn
+        FROM demand d
     ) SELECT w.id FROM ranked r JOIN agent_works w ON w.id=r.id AND w.version=r.version AND w.lease_epoch=r.lease_epoch
         AND w.wake_at=r.wake_at
-        LEFT JOIN active a ON a.tenant_id=r.tenant_id AND a.queue=r.queue
-        ORDER BY `
+        WHERE r.busy=0 ORDER BY `
 	if q == "" {
 		query += strings.Replace(queueRank, "CASE queue", "CASE w.queue", 1) + ", "
 	}
-	query += "r.score DESC,(coalesce(a.held,0)+r.turn-1)/" + weight + ",w.wake_at,w.id LIMIT ?"
+	query += "r.score DESC,(r.turn-1)/" + weight + ",w.wake_at,w.id LIMIT ?"
 	return query, append(args, limit)
 }
 

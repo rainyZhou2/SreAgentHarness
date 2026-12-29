@@ -2,6 +2,7 @@ package cpsql
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strconv"
 	"strings"
@@ -71,6 +72,46 @@ func TestPostgresQueuePlans(t *testing.T) {
 		explain("baseline selection", baseline)
 		s.Fairness = Fairness{FairTenants: true}
 		query, args := s.workCandidates(work.QueueIncident, time.Now(), 64)
-		explain("batch selection", query+" FOR UPDATE OF w SKIP LOCKED", args...)
+		query += " FOR UPDATE OF w SKIP LOCKED"
+		explain("batch selection", query, args...)
+		checkAggregates := func() {
+			t.Helper()
+			var data []byte
+			if err := tx.QueryRowContext(ctx, s.q("EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) "+query), args...).Scan(&data); err != nil {
+				t.Fatal(err)
+			}
+			var plans []struct{ Plan queuePlanNode }
+			if err := json.Unmarshal(data, &plans); err != nil || len(plans) != 1 {
+				t.Fatalf("unexpected plan: %v, %s", err, data)
+			}
+			plans[0].Plan.checkAggregation(t)
+		}
+		checkAggregates()
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_works SET lease_owner='busy',lease_until=now()+interval '1 hour'
+            WHERE queue='incident-investigate' AND wake_at IS NOT NULL AND create_idempotency_key::int<=2000`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, "ANALYZE agent_works"); err != nil {
+			t.Fatal(err)
+		}
+		explain("batch with active leases", query, args...)
+		checkAggregates()
 	})
+}
+
+type queuePlanNode struct {
+	Kind  string `json:"Node Type"`
+	Index string `json:"Index Name"`
+	Loops int    `json:"Actual Loops"`
+	Plans []queuePlanNode
+}
+
+func (node queuePlanNode) checkAggregation(t *testing.T) {
+	t.Helper()
+	if node.Loops > 1 && (node.Kind == "Aggregate" || node.Index == "idx_work_active_leases") {
+		t.Errorf("fair queue recomputed tenant lease totals %d times", node.Loops)
+	}
+	for _, child := range node.Plans {
+		child.checkAggregation(t)
+	}
 }
