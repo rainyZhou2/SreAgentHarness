@@ -59,7 +59,29 @@ harness work-bench fork recording.json -digest "$RECORDING" -step 8 \
   -against candidate.json -other-digest "$CANDIDATE" -html > review.html
 ```
 
-输入为有权限读取的 v2 工具录制文件，摘要按文件字节计算。新录制仅对已提交的成功或失败工具步骤标记 `step_seq`。分叉以本次新 ID、独立内存记录和指定截止步运行，按步骤和批内位置对齐。工具、版本、结果类别和差异可见，目标、参数、原始输出与任务正文不进入视图。HTML 禁用脚本和联网。分叉不接收生产凭据，不调用工具、模型或记忆回灌。没有提交序号、工具版本或记录结果时需从原始运行补录。此视图不会恢复未录制的模型推理。
+输入为有权限读取的 v2 工具录制文件，摘要按文件字节计算。新录制仅对已提交的成功或失败工具步骤标记 `step_seq`。分叉以本次新 ID、独立内存记录和指定截止步运行，按步骤和批内位置对齐。工具、版本、结果类别和差异可见，目标、参数、原始输出与任务正文不进入视图。HTML 禁用脚本和联网。默认分叉仅作离线比较，不调用工具和模型，也不写入记忆。详见[只读调试与 v3 导出](context-inspection.zh-CN.md)和[显式启用本机模型分叉](model-fork.zh-CN.md)。没有提交序号、工具版本或记录结果时需从原始运行补录。此视图不会恢复未录制的模型推理。
+
+## 供应商配额和未决发送
+
+0062 只在团队 PostgreSQL 启用。先暂停领取并排空所有旧 Worker，再执行迁移。没有策略行时维持原路由和金额策略。按实际供应商账号的共享范围使用同一 `provider_id`。独立运营身份设置 `model_provider_limits` 的 `rpm`、`tpm` 及其中保留的 `critical_rpm`、`critical_tpm`，检查模板是否把紧急事件分到 `critical-mitigation`。Worker 需要该表的 SELECT、UPDATE(last_admission) 和 `model_provider_seconds` 的 SELECT、INSERT、UPDATE。核查实际角色继承和默认授权，禁止给运行角色修改限额、删除窗口或修改派发代次的权限。
+
+- 发送前在同一事务锁定供应商行、核对当前工单代次、检查额度和发送权。无有效工单归属时按普通调用计。每次授权按端点的完整上下文上限加本次输出上限保守扣减，必须配置两者。窗口最多存 61 个秒桶，覆盖过去 60 秒和最早的部分秒。发送授权的每一次物理尝试都占用本窗口，账单结算不返还速率额度。检查 `RATE_LIMITED`、供应商拒绝、事务等待时间、每日占款和待核回执。
+- 模型调用前租约失效，只有仍为 `HELD` 的预留才允许释放并用新尝试重领。已获得发送权的过期步骤进入人工核对，保留原请求、回执和占款。按[账单对账规程](../cmd/harness-billing/README.md)处理，不按超时重发。限额仅对经过此 PostgreSQL 网关、共享同一供应商标识的请求有效，独立评测和本机调试使用独立资源。
+- 回退时先停写和排空，保留占款及原窗口。旧版本不执行此检查，恢复流量前必须有独立的上游限额和与当前模式兼容的构建。禁止在版本混跑期间依赖预留保护。不要删除再重建策略行来调整阈值，删除会级联删除窗口。向下调额后等现有窗口自然消退。
+
+## 按快照备份和恢复对象
+
+从同一停写检查点的受信任数据库快照，按租户导出 UTF-8 JSON 文件，字段为 `tenant` 和去重的 `refs` 数组。每份最多 4 MiB 和 10000 个 `s3://租户/类型/64位小写十六进制摘要`，只接受由字母、数字、下划线、冒号、短横线组成的租户和类型。单对象上限 256 MiB。独立保管清单 SHA-256 和数据库 WAL 位置，冻结引用对象的生命周期清理。对照数据库中的引用总数、分片总数和法律保留记录，另行备份旧后端和解密密钥。
+
+分别以 `HARNESS_ARTIFACT_SOURCE_` 和 `HARNESS_ARTIFACT_DESTINATION_` 为前缀配置 `ENDPOINT`、`BUCKET`、`REGION`、`PREFIX`、`ACCESS_KEY_ID`、`SECRET_ACCESS_KEY`、`SESSION_TOKEN`。目标支持 `ENCRYPTION`、`KMS_KEY_ID`。使用两个独立 HTTPS 存储位置，源身份只读，目标仅授权指定前缀读写。运行 `harness artifact-copy -digest "$MANIFEST_DIGEST" < snapshot.json`。命令按清单顺序核对内容哈希、引用和目标回读，输出连续核验个数。失败立即停止，保留已完成部分，修复后可从清单头重试。恢复时互换身份和位置，将备份还原到新桶后逐份核对。相同端点和桶会被拒绝，DNS 别名与底层故障域独立性需额外确认。
+
+本机复核可使用两台全新、仅监听回环且结束即销毁的 S3 兼容测试服务。设置 `S3_DRILL_SOURCE`、`S3_DRILL_DESTINATION` 为各自的 `127.0.0.1:端口`，从隔离环境注入一次性 `S3_DRILL_ACCESS` 和 `S3_DRILL_SECRET`。运行 `go test -tags=s3_drill -race ./internal/artifact -run TestS3RecoveryDrill -count=1`。测试创建随机桶，仅删除测试刚写入的源对象。
+
+## 本机模型和数据库演练
+
+`harness model-load -model "$MODEL" -model-socket "$SOCKET"` 通过本机 Docker Model Runner 将标签绑定到安装摘要，分 1、5、10 个并发运行身份执行固定只读决策，每个身份一次网关调用。输出 JSON Lines，保留失败、首内容延迟、令牌及限流。自托管账单费用为 null。只要有请求未满足原模型、用量、首内容及弃权契约，命令就以非零状态结束。这是网关负载探针。完整 S06 还需独立的工作流、供应商配额、账单和副作用核验。
+
+`python3 -B scripts/quality/postgres_failover.py ./harness --crash --failback` 仅操作本轮创建的本机数据库。在同步复制且确认检查点后立即停止原主，验证进程退出及 WAL 追赶，再提升备库、重建副本并回切。全程冻结派发。最后一次代次检查在隔离的单实例执行。生产环境需独立仲裁、隔离旧主、恢复同步冗余并核对对象和目标回执后才可恢复写入。
 
 ## 独立发压与容量报告
 
@@ -68,7 +90,7 @@ harness work-bench fork recording.json -digest "$RECORDING" -step 8 \
 ```sh
 go build -o harness-loadgen ./cmd/harness-loadgen
 ./harness-loadgen -target "$ORIGIN" -tenant "$TENANT" -run "$RUN" \
-  -source probe -type probe.observation -subject service://lab/pool \
+  -async -source probe -type probe.observation -subject service://lab/pool \
   -rate 1000 -duration 15m -concurrency 256 -samples intake.jsonl > intake.json
 ./harness-loadgen -target "$ORIGIN" -tenant "$TENANT" -run "$RUN" \
   -work "$WORK" -read-delay 100ms -reconnect-every 10 \
@@ -76,7 +98,7 @@ go build -o harness-loadgen ./cmd/harness-loadgen
 python3 -B scripts/quality/scale.py measurements.json
 ```
 
-发压使用固定计划时间和有界队列。未发送数量计入 `missed`，发出后的未知状态和确认失败按类别输出。每次事件受理后查回持久记录，核对租户、来源和事件 ID，完成或明确忽略才计入 `verified`。查询会产生额外读流量，确认延迟包括轮询等待。设置 `-repeat N` 可连续重复同一事件。订阅捕获开始时的持久序号，断线后用 `Last-Event-ID` 续读，核对序号和时间线正文。超过 60 秒的直方图尾桶采用本轮最大值。不得平均多个实例的分位数，跨实例按原始样本合并。
+发压使用固定计划时间和有界队列。启用 `-async` 时同时检查 `Preference-Applied`，缺少确认的回执记录 `async_not_applied`，不计入已验证的异步处理。省略开关时保持原同步契约。未发送数量计入 `missed`，发出后的未知状态和确认失败按类别输出。每次事件受理后查回持久记录，核对租户、来源和事件 ID，完成或明确忽略才计入 `verified`。查询会产生额外读流量，确认延迟包括轮询等待。设置 `-repeat N` 可连续重复同一事件。订阅捕获开始时的持久序号，断线后用 `Last-Event-ID` 续读，核对序号和时间线正文。超过 60 秒的直方图尾桶采用本轮最大值。不得平均多个实例的分位数，跨实例按原始样本合并。
 
 `measurements.json` 是独立轮次的 JSON 数组。每行包含 `case`、`level`、`reset`、`image`、`environment`、`real`、`evidence_sha256` 和 `unsafe_writes`、`duplicate_effects`、`lost`、`budget_violations` 四项计数。应保留完整资源配置、时钟误差、版本、网络、失败样本和原始测量文件。S02 的 `load` 放入上述事件报告原文，另记 `warmup_seconds`。其他档位由外部采集器提供。各档必须至少三次独立重置，记录不同原始证据摘要。详见[档位及字段](../scripts/quality/scale.py)。合成回放必须填 `real=false`。汇总不能代替独立签收。
 
