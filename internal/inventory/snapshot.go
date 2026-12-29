@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -20,6 +21,7 @@ const (
 
 var (
 	ErrIncomplete = errors.New("incomplete or stale inventory")
+	ErrBehind     = fmt.Errorf("%w: newer source watermark already published", ErrIncomplete)
 	ErrScope      = errors.New("inventory scope mismatch")
 	ErrFenced     = errors.New("inventory owner is not current")
 )
@@ -30,6 +32,7 @@ type Watermark struct {
 }
 
 type View struct {
+	LoadUnits       int `json:"-"`
 	NodesAt, PodsAt Watermark
 	Nodes           []v1.Node
 	Occupied        map[string]placement.Occupancy
@@ -77,6 +80,7 @@ type Lease struct {
 }
 
 type Store interface {
+	Rebalance(context.Context, Collector) ([]Lease, error)
 	Acquire(context.Context, string, string) (Lease, error)
 	Publish(context.Context, Lease, View) error
 	Invalidate(context.Context, Lease) error
@@ -104,19 +108,19 @@ type Reader struct {
 	Pools                map[string]string
 }
 
-func (r Reader) Snapshot(ctx context.Context, q Request) (Snapshot, error) {
+func (r Reader) read(ctx context.Context, q Request) (View, Snapshot, error) {
 	if q.TenantID == "" || q.TenantID != r.TenantID || q.ClusterUID == "" || q.ClusterUID != r.ClusterUID || q.TargetUID == "" || q.PolicyRevision == "" || r.Pools[q.PoolRef] == "" {
-		return Snapshot{}, ErrScope
+		return View{}, Snapshot{}, ErrScope
 	}
 	if err := ctx.Err(); err != nil {
-		return Snapshot{}, err
+		return View{}, Snapshot{}, err
 	}
 	v, epoch, err := r.Store.Current(ctx, r.ClusterUID)
 	if err != nil {
-		return Snapshot{}, err
+		return View{}, Snapshot{}, err
 	}
 	if err := v.Validate(time.Now().UTC()); err != nil {
-		return Snapshot{}, err
+		return View{}, Snapshot{}, err
 	}
 	scope := cpkit.MustHash([]string{r.TenantID, r.ClusterUID, q.TargetUID, q.PoolRef, q.PolicyRevision, r.Pools[q.PoolRef]})
 	id := cpkit.MustHash(struct {
@@ -124,6 +128,18 @@ func (r Reader) Snapshot(ctx context.Context, q Request) (Snapshot, error) {
 		Epoch       int64
 		Nodes, Pods Watermark
 	}{scope, epoch, v.NodesAt, v.PodsAt})
-	fit, err := v.Fit(q)
-	return Snapshot{SnapshotID: id, ScopeHash: scope, OwnerEpoch: epoch, AsOf: v.AsOf(), Complete: true, Capacity: fit}, err
+	return v, Snapshot{SnapshotID: id, ScopeHash: scope, OwnerEpoch: epoch, AsOf: v.AsOf(), Complete: true}, nil
+}
+
+func (r Reader) Readiness(ctx context.Context, q Request) (Snapshot, error) {
+	_, snapshot, err := r.read(ctx, q)
+	return snapshot, err
+}
+
+func (r Reader) Snapshot(ctx context.Context, q Request) (Snapshot, error) {
+	v, snapshot, err := r.read(ctx, q)
+	if err == nil {
+		snapshot.Capacity, err = v.Fit(q)
+	}
+	return snapshot, err
 }

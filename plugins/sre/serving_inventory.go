@@ -86,21 +86,29 @@ func (a *servingScale) checkOwnership(ctx context.Context, sp scalePlan, restore
 	return nil
 }
 
-func (a *servingScale) capacity(ctx context.Context, sp *scalePlan, gpr, delta int64) (quota.Quote, map[string]placement.DeviceUsage, error) {
+func (a *servingScale) inventoryRequest(ctx context.Context, sp *scalePlan) (inv.Request, error) {
 	var cluster struct {
 		Metadata objMeta `json:"metadata"`
 	}
 	if err := a.i.k.c.Get(ctx, "/api/v1/namespaces/kube-system", nil, &cluster); err != nil {
-		return quota.Quote{}, nil, err
+		return inv.Request{}, err
 	}
 	if cluster.Metadata.UID == "" {
-		return quota.Quote{}, nil, fmt.Errorf("missing cluster identity")
+		return inv.Request{}, fmt.Errorf("missing cluster identity")
+	}
+	return inv.Request{TenantID: sp.tenantID, ClusterUID: cluster.Metadata.UID, TargetUID: sp.d.Metadata.UID, PoolRef: sp.pool.Ref, PolicyRevision: sp.policyRevision}, nil
+}
+
+func (a *servingScale) capacity(ctx context.Context, sp *scalePlan, gpr, delta int64) (quota.Quote, map[string]placement.DeviceUsage, error) {
+	req, err := a.inventoryRequest(ctx, sp)
+	if err != nil {
+		return quota.Quote{}, nil, err
 	}
 	spec := sp.d.Spec.Template.Spec
+	req.Spec, req.PerReplica, req.Replicas = spec, gpr, delta
 	var fit placement.Capacity
 	var pods []v1.Pod
 	access := a.i.inventory
-	req := inv.Request{TenantID: sp.tenantID, ClusterUID: cluster.Metadata.UID, TargetUID: sp.d.Metadata.UID, PoolRef: sp.pool.Ref, PolicyRevision: sp.policyRevision, Spec: spec, PerReplica: gpr, Replicas: delta}
 	if access != nil && access.mode == inventoryEnforce {
 		snap, err := access.reader.Snapshot(ctx, req)
 		if err != nil {
@@ -148,6 +156,6 @@ func (a *servingScale) capacity(ctx context.Context, sp *scalePlan, gpr, delta i
 	if model == "" {
 		model = "*"
 	}
-	scope := fmt.Sprintf("%s/%s/%s/%s", cluster.Metadata.UID, pool, model, fit.Device)
-	return quota.Quote{InventoryAsOf: sp.inventoryAt, Demand: quota.Demand{InventoryEpoch: sp.inventoryEpoch, Cluster: cluster.Metadata.UID, Device: fit.Device, PerReplica: gpr, Resource: quota.ResourceGPU, Scope: scope, Units: gpr * delta}, Nodes: fit.Nodes, Available: fit.Available}, fit.Usage, nil
+	scope := fmt.Sprintf("%s/%s/%s/%s", req.ClusterUID, pool, model, fit.Device)
+	return quota.Quote{InventoryAsOf: sp.inventoryAt, Demand: quota.Demand{InventoryEpoch: sp.inventoryEpoch, Cluster: req.ClusterUID, Device: fit.Device, PerReplica: gpr, Resource: quota.ResourceGPU, Scope: scope, Units: gpr * delta}, Nodes: fit.Nodes, Available: fit.Available}, fit.Usage, nil
 }

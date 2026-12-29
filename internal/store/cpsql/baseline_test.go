@@ -93,7 +93,7 @@ func TestUpgradePopulatedPartialLedger(t *testing.T) {
 	}
 	defer upgraded.Close()
 	var value, n int
-	if err = upgraded.DB().QueryRow("SELECT verified_at,(SELECT count(*) FROM cp_schema_migrations) FROM shared_capacity WHERE device_key='target'").Scan(&value, &n); err != nil || n != 4 || value != 42 {
+	if err = upgraded.DB().QueryRow("SELECT verified_at,(SELECT count(*) FROM cp_schema_migrations) FROM shared_capacity WHERE device_key='target'").Scan(&value, &n); err != nil || n != 5 || value != 42 {
 		t.Fatal(value, n, err)
 	}
 }
@@ -158,7 +158,7 @@ INSERT INTO agent_works(id,tenant_id,kind,status,title,goal,goal_hash,template,t
 			err = db.QueryRow(`SELECT k.id=123 AND w.status='CANCELLED' AND
  (SELECT count(*) FROM work_goals WHERE goal_hash='hash')=? AND
  (SELECT count(*) FROM work_revocations WHERE work_id='w')=? AND
- w.queue=? AND w.lease_epoch=0 AND (SELECT count(*) FROM cp_schema_migrations)=4
+ w.queue=? AND w.lease_epoch=0 AND (SELECT count(*) FROM cp_schema_migrations)=5
  FROM agent_works AS w, kernel_only AS k WHERE w.id='w'`,
 				v.version < "0025", v.version < "0039", queue).Scan(&ok)
 			if err != nil || !ok {

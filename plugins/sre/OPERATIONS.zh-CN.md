@@ -231,13 +231,18 @@ harness work-bench report bench/cases -recovery-budget 30m -out report.json
 
 ## 增量库存与容量预留
 
-先部署 `0057_inventory` 和认识该版本的控制面及所有 Worker。新增表保存采集者租约、每集群一份当前投影和已反映的容量绑定。快照包含平台级节点投影与 Pod UID 占用，按平台内部数据授权，限制数据库读取与备份权限。无历史回填。将 `sre` 的 `tenant` 和 `ai_infra.inference` 池限定到受管租户，在已有 `ai_infra` 内配置 `inventory`。
+先暂停新动作，排空旧采集者，按版本顺序应用至至少 `0061_inventory_handoff`，同步升级控制面、采集者和 Worker。评估两张库存表 ALTER 的锁等待窗口。0057 的快照保留，旧行没有两个可信水位，禁止回填为当前时间。待新采集者重建并确认代次后再开写。快照包含平台级节点投影与 Pod UID 占用，按平台内部数据授权，限制数据库读取与备份权限。将 `sre` 的 `tenant` 和 `ai_infra.inference` 池限定到受管租户，在已有 `ai_infra` 内配置 `inventory`。
 
 - `mode` 可选 `shadow` 或 `enforce`，省略整个 `inventory` 沿用原路径。把 `cluster_uid` 固定为目标集群 `kube-system` Namespace 的 UID，`shard` 可选 0 至 63，仅用于监控标签。
 - 采集实例在 `source` 提供独立的 HTTPS `url`、`ca_file` 和 `token_file` 或 `token_env`。该账号仅需集群级 Nodes 和 Pods 的 list/watch 与 kube-system Namespace 的 get。禁用重定向，禁止与执行账号共享授权。只读取快照的 Worker 省略 `source`。同集群的每个备用采集者均须配置独立可用的读权限。
+- 采集实例可设置 `capacity_weight` 为 1 至 10000 的相对处理能力，省略为 1。需要让同一进程分担多个集群时，增加 `additional_sources` 数组，每项含独立的 `cluster_uid` 和 `source`。同一实例的主集群与额外集群不重复，合计最多 64 个。主集群仍是该实例允许动作访问的唯一库存范围。只读取快照的实例省略这两个字段。配置变更需滚动重启，确保每个集群至少有一个其他可用的采集者。
 - 先以 `shadow` 运行。每个进程以 1% 概率、最多每分钟一次对比在线容量判断，观察 `inventory shadow comparison` 的 `incomplete`、`different` 和 `more_permissive`。不能将低采样率下的零差异视为验收通过。核查后统一切换 `enforce`。禁止混用会绕过新检查的旧写入端。
-- 采集者由数据库租约协调，租期 20 秒。更换持有者后需重建索引。每个源默认 5 QPS、突发 10，节点和 Pod 分页加载后用短 WATCH 补齐增量。过期、限流、断流或水位无法证明时撤销当前快照，退避后重建。强制模式不回退到全集群 LIST。派发前仍检查目标、审批、设备和当前 epoch。仅在观察到实际 Pod 归属及设备占用后反映绑定，未知状态保留预留。
-- 监控 `harness_inventory_incomplete_clusters{shard}` 与 `harness_inventory_watermark_age_seconds{shard,kind}`。快照年龄上限 30 秒，两个水位差上限 15 秒。持续阻断时核查集群身份、RBAC、限流、数据库租约、时钟和投影大小。需要回退时先暂停新派发，处理未决绑定，统一切回 shadow 或移除配置，保留迁移及对账记录。
+- 每个采集进程使用独立实例 ID，约每 5 至 6 秒续约，成员、所有者和候选租约均为 20 秒。PostgreSQL 使用数据库时间。最多 256 个活跃采集进程共用一个成员表，注册事务串行并批量更新租约，不在事务内访问 Kubernetes。按索引对象数和最近更新速率折算 20 秒工作量，按 1024 个对象分档并向上取二次幂。优先分配高负载集群，在具备相应读权限配置的实例间比较分配后的负载与容量比，同分按集群 UID 和实例 ID 决定。增减副本、成员过期或负载跨档均会重新计算分配。
+- 同一控制库最多同时冷建 3 个集群，同一集群最多 1 个冷建。候选预热时原持有者继续更新和服务。候选发布必须同时证明 Nodes 和 Pods 进度，任一路时间倒退则继续追赶。快照和所有者代次在同一事务切换。候选失败只释放候选租约，废弃代次不复用。旧持有者无法继续发布、释放或用旧计划派发。异常退出在租约过期或证据过期时阻断写入，此前仍可能读到有效旧快照。重建成功前只允许调查。已经发往集群的请求仍须按效果键核对。
+- 每个源默认 5 QPS、突发 10，节点和 Pod 分页加载后用短 WATCH 补齐增量。同一资源版本窗口为 2 秒，版本变化后同时从原游标和一致性读取的水位观察 10 秒。采集客户端超时应覆盖该窗口。不能假定一定收到书签。遇到缺口、权限变化、断流或无法证明进度时撤销对应租约并退避。强制模式的动作不会回退到全量 LIST。推理池扩容和缩容都要求集群身份匹配，执行前再核对已批准的代次和当前水位。缩容不消耗新增设备配额，旧版缺少代次绑定的缩容计划需重新预检和审批。仅在观察到实际 Pod 归属及设备占用后反映绑定，未知状态保留预留。
+- 监控主集群 `harness_inventory_incomplete_clusters{shard}` 与 `harness_inventory_watermark_age_seconds{shard,kind}`。快照年龄上限 30 秒，两个水位差上限 15 秒。各采集进程的 `harness_inventory_collector_events_total{event}` 记录 assigned、ready、fenced、source_error 和 rebalance_error。持续阻断时按日志的 cluster_uid 和 epoch 核查集群身份、RBAC、限流、数据库锁等待、时钟和投影大小。回退前暂停派发，处理未决绑定，统一切回 shadow 或移除配置，保留迁移和对账记录。旧二进制可能拒绝未来版本，回退使用兼容新表的构建。
+
+独立验收使用专属 PostgreSQL 测试库和两个只读 Kubernetes 账号。设置 `HARNESS_PG_TEST_URL`、`HARNESS_INVENTORY_TEST_UID`、`HARNESS_KUBE_TEST_URL`、`HARNESS_KUBE_TEST_CA_FILE`、`HARNESS_KUBE_TEST_TOKEN_FILE` 和 `HARNESS_KUBE_TEST_TOKEN_FILE_B` 后运行 `go test -tags=integration -race ./plugins/sre -run '^TestInventoryLiveTakeover$' -count=1 -v`。测试创建和回收隔离 schema，启动两个独立进程，核验水位推进、预热交接与旧代次拒绝，并强制终止第二个进程检查失联阻断和重新接管。测试不写入 Kubernetes 资源。
 
 本地合成回放可执行 `go test ./internal/inventory -run '^$' -bench BenchmarkS01Replay -count=3 -benchtime=1x -benchmem`。Apple M4 上三轮中，50 个集群、每集群 200 个节点与 1 万个 Pod 的冷构建耗时 1.13 至 2.06 秒，更新加编码最慢一轮 P99 为 6.526 毫秒，解码加调度计算最慢一轮 P99 为 7.319 毫秒，GC 后存活堆约 488 MiB。该结果仅涵盖进程内索引，未涵盖 API Server、网络、数据库、多副本冷启动竞争或现场故障切换。生产切换前另做 S01 端到端验证。
 

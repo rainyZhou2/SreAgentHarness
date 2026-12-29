@@ -134,6 +134,21 @@ func (a *servingScale) plan(ctx context.Context, p action.Plan) (scalePlan, erro
 		}
 		return sp, err
 	}
+	if access := a.i.inventory; access != nil && access.mode == inventoryEnforce {
+		req, err := a.inventoryRequest(ctx, &sp)
+		if err != nil {
+			return sp, err
+		}
+		snap, err := access.reader.Readiness(ctx, req)
+		if err != nil {
+			return sp, err
+		}
+		sp.snapshotID, sp.inventoryEpoch, sp.inventoryAt = snap.SnapshotID, snap.OwnerEpoch, snap.AsOf
+		sp.deviceDigest = cpkit.MustHash([]string{"scale-in", snap.ScopeHash, strconv.FormatInt(snap.OwnerEpoch, 10)})
+		if p.ResolvedEffectHash != "" && p.ResolvedEffectHash != sp.deviceDigest {
+			return sp, capability.NotApplied("inventory changed since approval")
+		}
+	}
 	return sp, a.checkQueue(ctx, sp)
 }
 
@@ -214,15 +229,19 @@ func (a *servingScale) Execute(ctx context.Context, p action.Plan, key string) (
 	receipt := scaleReceipt{IssuedAt: time.Now().Unix(), Baseline: baseline, PodSetHash: sp.podSetHash}
 	for _, resource := range sp.resources {
 		if resource.Resource == quota.ResourceGPU {
-			if resource.InventoryEpoch > 0 {
-				if err := a.i.inventory.reader.Store.Check(ctx, resource.Cluster, resource.InventoryEpoch, resource.InventoryAsOf); err != nil {
-					return nil, capability.BeforeWrite(err)
-				}
-			}
 			if time.Since(resource.ObservedAt) > quota.MaxObservationAge {
 				return nil, capability.NotApplied("GPU inventory expired before dispatch")
 			}
 			receipt.ClusterUID, receipt.Device, receipt.PerReplica = resource.Cluster, resource.Device, resource.PerReplica
+		}
+	}
+	if sp.inventoryEpoch > 0 {
+		if p.ResolvedEffectHash != sp.deviceDigest {
+			return nil, capability.NotApplied("missing or stale inventory approval")
+		}
+		reader := a.i.inventory.reader
+		if err := reader.Store.Check(ctx, reader.ClusterUID, sp.inventoryEpoch, sp.inventoryAt); err != nil {
+			return nil, capability.BeforeWrite(err)
 		}
 	}
 	return a.i.k.writeScale(ctx, sp.ns, sp.name, sp.d, sp.to, key, receipt)

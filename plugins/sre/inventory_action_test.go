@@ -51,6 +51,7 @@ func TestInventoryScaleUsesFencedPoolOnly(t *testing.T) {
 		}
 	}
 	var writes, lists int
+	var scaleIn bool
 	k := actionKube(t, false, func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet {
 			writes++
@@ -67,6 +68,9 @@ func TestInventoryScaleUsesFencedPoolOnly(t *testing.T) {
 		if data := gpuFixture(r.URL.Path); data != "" {
 			return kubeResponse(200, data)
 		}
+		if scaleIn {
+			return kubeResponse(200, `{"metadata":{"name":"pool","namespace":"prod","uid":"dep-1","generation":3,"resourceVersion":"v","annotations":{"sre-harness.io/replica-owner":"sre-harness"}},"spec":{"replicas":2},"status":{"observedGeneration":3,"replicas":2,"updatedReplicas":2,"availableReplicas":2}}`)
+		}
 		return kubeResponse(200, `{"metadata":{"name":"pool","namespace":"prod","uid":"dep-1","generation":3,"resourceVersion":"v","annotations":{"sre-harness.io/replica-owner":"sre-harness"}},"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"app","resources":{"limits":{"nvidia.com/gpu":2}}}]}}},"status":{"observedGeneration":3,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`)
 	})
 	prom, err := capability.NewClient(capability.HTTPConfig{URL: "http://prom.test", HTTP: &http.Client{Transport: kubeRoundTrip(func(r *http.Request) (*http.Response, error) {
@@ -77,7 +81,11 @@ func TestInventoryScaleUsesFencedPoolOnly(t *testing.T) {
 			}
 			return kubeResponse(200, string(b))
 		}
-		return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[%s,"20"]}]}}`, r.URL.Query().Get("time")))
+		queue := "20"
+		if scaleIn {
+			queue = "0"
+		}
+		return kubeResponse(200, fmt.Sprintf(`{"status":"success","data":{"resultType":"vector","result":[{"value":[%s,"%s"]}]}}`, r.URL.Query().Get("time"), queue))
 	})}})
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +98,19 @@ func TestInventoryScaleUsesFencedPoolOnly(t *testing.T) {
 	if pf, err := exec.Preflight(ctx, plan); err != nil || pf.Allowed || lists != 0 {
 		t.Fatalf("cold fallback %+v %v lists %d", pf, err, lists)
 	}
+	down := plan
+	down.Args = json.RawMessage(`{"replicas":1}`)
+	scaleIn = true
+	if pf, err := exec.Preflight(ctx, down); err != nil || pf.Allowed {
+		t.Fatalf("scale-in allowed without live inventory: %+v %v", pf, err)
+	}
 	publish(l)
+	downPF, err := exec.Preflight(ctx, down)
+	if err != nil || !downPF.Allowed || downPF.ResolvedEffectHash == "" || len(downPF.Resources) != 0 {
+		t.Fatalf("scale-in preflight %+v %v", downPF, err)
+	}
+	down.ResolvedEffectHash = downPF.ResolvedEffectHash
+	scaleIn = false
 	pf, err := exec.Preflight(ctx, plan)
 	if err != nil || !pf.Allowed || len(pf.Resources) != 1 || pf.Resources[0].InventoryEpoch != l.Epoch || len(pf.EvidenceRefs) < 2 || lists != 0 {
 		t.Fatalf("indexed fit %+v %v lists %d", pf, err, lists)
@@ -113,6 +133,11 @@ func TestInventoryScaleUsesFencedPoolOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	publish(next)
+	scaleIn = true
+	if _, err := exec.Execute(ctx, down, "key"); !errors.Is(err, action.ErrNotApplied) || writes != 0 {
+		t.Fatalf("stale scale-in wrote: %v writes %d", err, writes)
+	}
+	scaleIn = false
 	if _, err := exec.Execute(ctx, plan, "key"); !errors.Is(err, action.ErrNotApplied) || writes != 0 || lists != 0 {
 		t.Fatalf("stale epoch wrote: %v writes %d lists %d", err, writes, lists)
 	}

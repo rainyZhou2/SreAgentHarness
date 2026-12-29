@@ -49,6 +49,7 @@ var sqliteMigrations = sync.OnceValues(func() ([]sqliteVersion, error) {
  CHECK (typeof(lease_epoch) = 'integer' AND lease_epoch >= 0);`},
 		{version: "0056_inbox_claims", body: sqliteInboxClaims},
 		{version: "0057_inventory", body: sqliteInventorySchema},
+		{version: "0061_inventory_handoff", body: sqliteInventoryHandoff},
 	})
 })
 

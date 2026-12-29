@@ -55,7 +55,7 @@ func (s *Store) inventoryNow(ctx context.Context, tx *sql.Tx) (time.Time, error)
 }
 
 func (db inventoryStore) Acquire(ctx context.Context, cluster, owner string) (inventory.Lease, error) {
-	if cluster == "" || owner == "" || len(cluster) > 256 || len(owner) > 256 {
+	if !inventory.ValidClusterUID(cluster) || owner == "" || len(owner) > 256 {
 		return inventory.Lease{}, inventory.ErrScope
 	}
 	s := db.db
@@ -69,10 +69,7 @@ func (db inventoryStore) Acquire(ctx context.Context, cluster, owner string) (in
 		if err != nil {
 			return err
 		}
-		var previous string
-		var until ts
-		var epoch int64
-		err = tx.QueryRowContext(ctx, s.q("SELECT owner_id,epoch,lease_until FROM inventory_owners WHERE cluster_uid=?"+s.forUpdate()), cluster).Scan(&previous, &epoch, &until)
+		shard, err := s.lockShard(ctx, tx, cluster)
 		if err != nil {
 			return err
 		}
@@ -80,42 +77,27 @@ func (db inventoryStore) Acquire(ctx context.Context, cluster, owner string) (in
 		if err != nil {
 			return err
 		}
-		if until.T.After(now) {
-			if previous != owner {
+		if shard.Until.After(now) {
+			if shard.Active.Owner != owner {
 				return inventory.ErrFenced
 			}
 		} else if added == 0 {
-			epoch++
+			if shard.Holds(shard.Candidate, now) {
+				return inventory.ErrFenced
+			}
+			shard.Active.Epoch = max(shard.Active.Epoch, shard.Candidate.Epoch) + 1
+			shard.AbortCandidate()
 		}
-		_, err = tx.ExecContext(ctx, s.q("UPDATE inventory_owners SET owner_id=?,epoch=?,lease_until=? WHERE cluster_uid=?"), owner, epoch, s.t(now.Add(inventory.LeaseTTL)), cluster)
-		out.Epoch = epoch
+		shard.Active.Owner = owner
+		shard.Until = now.Add(inventory.LeaseTTL)
+		out = shard.Active
+		err = s.saveShard(ctx, tx, shard)
 		return err
 	})
 	if err != nil {
 		return inventory.Lease{}, err
 	}
 	return out, nil
-}
-
-func (s *Store) inventoryFence(ctx context.Context, tx *sql.Tx, lease inventory.Lease) (time.Time, error) {
-	var until ts
-	var owner string
-	var epoch int64
-	err := tx.QueryRowContext(ctx, s.q("SELECT owner_id,epoch,lease_until FROM inventory_owners WHERE cluster_uid=?"+s.forUpdate()), lease.ClusterUID).Scan(&owner, &epoch, &until)
-	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, inventory.ErrFenced
-	}
-	if err != nil {
-		return time.Time{}, err
-	}
-	now, err := s.inventoryNow(ctx, tx)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if epoch != lease.Epoch || lease.Owner != "" && lease.Owner != owner || !until.T.After(now) {
-		return time.Time{}, inventory.ErrFenced
-	}
-	return now, nil
 }
 
 func hashInventory(b []byte) string {
@@ -131,22 +113,28 @@ func (db inventoryStore) Publish(ctx context.Context, l inventory.Lease, v inven
 	if err != nil {
 		return err
 	}
-	if len(raw) > 16<<20 {
+	if len(raw) > 16<<20 || v.LoadUnits < 0 || v.LoadUnits > inventory.MaxLoad {
 		return inventory.ErrIncomplete
 	}
 	sum := hashInventory(raw)
 	s := db.db
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		now, err := s.inventoryFence(ctx, tx, l)
+		shard, now, err := s.publishingShard(ctx, tx, l)
 		if err != nil {
 			return err
 		}
 		if err := v.Validate(now); err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, s.q(`INSERT INTO inventory_snapshots(cluster_uid,owner_epoch,as_of,digest,payload) VALUES(?,?,?,?,?)
-   ON CONFLICT(cluster_uid) DO UPDATE SET owner_epoch=excluded.owner_epoch,as_of=excluded.as_of,digest=excluded.digest,payload=excluded.payload
-    WHERE inventory_snapshots.owner_epoch<excluded.owner_epoch OR inventory_snapshots.as_of<excluded.as_of OR inventory_snapshots.digest=excluded.digest`), l.ClusterUID, l.Epoch, s.t(v.AsOf()), sum, string(raw))
+		res, err := tx.ExecContext(ctx, s.q(`INSERT INTO inventory_snapshots(cluster_uid,owner_epoch,as_of,digest,payload,nodes_at,pods_at) VALUES(?,?,?,?,?,?,?)
+          ON CONFLICT(cluster_uid) DO UPDATE SET owner_epoch=excluded.owner_epoch,as_of=excluded.as_of,digest=excluded.digest,payload=excluded.payload,
+          nodes_at=excluded.nodes_at,pods_at=excluded.pods_at
+          WHERE (inventory_snapshots.nodes_at IS NULL OR inventory_snapshots.nodes_at<=excluded.nodes_at)
+            AND (inventory_snapshots.pods_at IS NULL OR inventory_snapshots.pods_at<=excluded.pods_at)
+            AND (inventory_snapshots.owner_epoch<excluded.owner_epoch OR inventory_snapshots.nodes_at<excluded.nodes_at
+              OR inventory_snapshots.pods_at<excluded.pods_at OR inventory_snapshots.digest=excluded.digest
+              OR inventory_snapshots.nodes_at IS NULL OR inventory_snapshots.pods_at IS NULL)`),
+			l.ClusterUID, l.Epoch, s.t(v.AsOf()), sum, string(raw), s.t(v.NodesAt.At), s.t(v.PodsAt.At))
 		if err != nil {
 			return err
 		}
@@ -155,7 +143,19 @@ func (db inventoryStore) Publish(ctx context.Context, l inventory.Lease, v inven
 			return err
 		}
 		if n != 1 {
-			return inventory.ErrFenced
+			return inventory.ErrBehind
+		}
+		if l == shard.Candidate {
+			shard.Active, shard.Until = l, shard.CandidateUntil
+			shard.AbortCandidate()
+			if err := s.saveShard(ctx, tx, shard); err != nil {
+				return err
+			}
+		}
+		if v.LoadUnits != 0 {
+			if _, err := tx.ExecContext(ctx, s.q("UPDATE inventory_owners SET load_units=? WHERE cluster_uid=? AND load_units<>?"), v.LoadUnits, l.ClusterUID, v.LoadUnits); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -167,11 +167,16 @@ func (db inventoryStore) Invalidate(ctx context.Context, l inventory.Lease) erro
 	}
 	s := db.db
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := s.inventoryFence(ctx, tx, l); err != nil {
+		shard, _, err := s.publishingShard(ctx, tx, l)
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, s.q("UPDATE inventory_owners SET lease_until=? WHERE cluster_uid=?"), s.t(time.Unix(1, 0)), l.ClusterUID)
-		return err
+		if l == shard.Candidate {
+			shard.AbortCandidate()
+		} else {
+			shard.Until = time.Unix(1, 0)
+		}
+		return s.saveShard(ctx, tx, shard)
 	})
 }
 
@@ -185,7 +190,7 @@ func (s *Store) readInventory(ctx context.Context, q queryReader, cluster string
 	var raw []byte
 	var hash string
 	var epoch int64
-	var until, asOf ts
+	var until, asOf, nodes, pods ts
 
 	clock := "clock_timestamp()"
 	args := []any{cluster}
@@ -194,8 +199,8 @@ func (s *Store) readInventory(ctx context.Context, q queryReader, cluster string
 		args = []any{s.t(s.now()), cluster}
 	}
 	var stamp ts
-	err := q.QueryRowContext(ctx, s.q(`SELECT s.owner_epoch,s.payload,s.digest,s.as_of,o.lease_until,`+clock+`
- FROM inventory_owners o JOIN inventory_snapshots s ON s.cluster_uid=o.cluster_uid AND s.owner_epoch=o.epoch WHERE o.cluster_uid=?`), args...).Scan(&epoch, &raw, &hash, &asOf, &until, &stamp)
+	err := q.QueryRowContext(ctx, s.q(`SELECT s.owner_epoch,s.payload,s.digest,s.as_of,s.nodes_at,s.pods_at,o.lease_until,`+clock+`
+ FROM inventory_owners o JOIN inventory_snapshots s ON s.cluster_uid=o.cluster_uid AND s.owner_epoch=o.epoch WHERE o.cluster_uid=?`), args...).Scan(&epoch, &raw, &hash, &asOf, &nodes, &pods, &until, &stamp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return view, 0, inventory.ErrIncomplete
 	}
@@ -203,7 +208,11 @@ func (s *Store) readInventory(ctx context.Context, q queryReader, cluster string
 		return view, 0, err
 	}
 	now := stamp.T
-	if !until.T.After(now) || hashInventory(raw) != hash || json.Unmarshal(raw, &view) != nil || asOf.T.UnixMicro() != view.AsOf().UnixMicro() || view.Validate(now) != nil {
+	if !until.T.After(now) || !nodes.Valid || !pods.Valid || hashInventory(raw) != hash || json.Unmarshal(raw, &view) != nil {
+		return inventory.View{}, 0, inventory.ErrIncomplete
+	}
+	if nodes.T.UnixMicro() != view.NodesAt.At.UnixMicro() || pods.T.UnixMicro() != view.PodsAt.At.UnixMicro() ||
+		asOf.T.UnixMicro() != view.AsOf().UnixMicro() || view.Validate(now) != nil {
 		return inventory.View{}, 0, inventory.ErrIncomplete
 	}
 	return view, epoch, nil
@@ -237,22 +246,30 @@ func (db inventoryStore) Check(ctx context.Context, cluster string, epoch int64,
 }
 
 func (s *Store) checkInventory(ctx context.Context, tx *sql.Tx, cluster string, epoch int64, at time.Time) error {
-	now, err := s.inventoryFence(ctx, tx, inventory.Lease{ClusterUID: cluster, Epoch: epoch})
-	if err != nil {
-		return err
-	}
-	if at.After(now) || now.Sub(at) > inventory.MaxAge {
-		return inventory.ErrFenced
-	}
-	var current ts
-	err = tx.QueryRowContext(ctx, s.q("SELECT as_of FROM inventory_snapshots WHERE cluster_uid=? AND owner_epoch=?"), cluster, epoch).Scan(&current)
+	shard, err := s.lockShard(ctx, tx, cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return inventory.ErrFenced
 	}
 	if err != nil {
 		return err
 	}
-	if current.T.UnixMicro() < at.UnixMicro() || current.T.After(now) {
+	now, err := s.inventoryNow(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if shard.Active.Epoch != epoch || !shard.Until.After(now) || at.After(now) || now.Sub(at) > inventory.MaxAge {
+		return inventory.ErrFenced
+	}
+	var current, nodes, pods ts
+	err = tx.QueryRowContext(ctx, s.q("SELECT as_of,nodes_at,pods_at FROM inventory_snapshots WHERE cluster_uid=? AND owner_epoch=?"), cluster, epoch).Scan(&current, &nodes, &pods)
+	if errors.Is(err, sql.ErrNoRows) {
+		return inventory.ErrFenced
+	}
+	if err != nil {
+		return err
+	}
+	if !nodes.Valid || !pods.Valid || current.T.UnixMicro() != min(nodes.T.UnixMicro(), pods.T.UnixMicro()) ||
+		current.T.UnixMicro() < at.UnixMicro() || nodes.T.After(now) || pods.T.After(now) || nodes.T.Sub(pods.T).Abs() > inventory.MaxSkew {
 		return inventory.ErrFenced
 	}
 	return nil

@@ -119,8 +119,8 @@ type watchItem struct {
 	version string
 }
 
-func (s *inventorySource) watch(ctx context.Context, kind, rv string) ([]watchItem, error) {
-	q := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "resourceVersion": {rv}, "timeoutSeconds": {"2"}}
+func (s *inventorySource) watch(ctx context.Context, kind, rv string, seconds int) ([]watchItem, error) {
+	q := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "resourceVersion": {rv}, "timeoutSeconds": {strconv.Itoa(seconds)}}
 	var raw json.RawMessage
 	if err := s.get(ctx, "/api/v1/"+kind, q, &raw); err != nil {
 		return nil, err
@@ -167,9 +167,13 @@ func (s *inventorySource) catchUp(ctx context.Context, kind string, old inv.Wate
 	}
 	var stream, tail []watchItem
 	g, child := errgroup.WithContext(ctx)
-	g.Go(func() error { var err error; stream, err = s.watch(child, kind, old.Version); return err })
+	seconds := 2
 	if rv != old.Version {
-		g.Go(func() error { var err error; tail, err = s.watch(child, kind, rv); return err })
+		seconds = 10
+	}
+	g.Go(func() error { var err error; stream, err = s.watch(child, kind, old.Version, seconds); return err })
+	if rv != old.Version {
+		g.Go(func() error { var err error; tail, err = s.watch(child, kind, rv, seconds); return err })
 	}
 	if err := g.Wait(); err != nil {
 		return nil, old, err
@@ -227,8 +231,10 @@ func (s *inventorySource) advance(ctx context.Context) (inv.View, error) {
 	if err := applyWatch[v1.Pod](pods, s.idx.Pod); err != nil {
 		return inv.View{}, err
 	}
+	elapsed := n.At.Sub(s.nodes.At)
 	s.nodes, s.pods = n, p
 	view := s.idx.View()
+	view.LoadUnits = inv.LoadUnits(s.idx.ObjectCount(), len(nodes)+len(pods), elapsed)
 	view.NodesAt, view.PodsAt = n, p
 	return view, view.Validate(time.Now().UTC())
 }

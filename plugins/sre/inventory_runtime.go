@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -30,19 +32,28 @@ const (
 
 var errInventoryNotWired = fmt.Errorf("sre: inventory requires control-store access: %w", inv.ErrIncomplete)
 
+type InventorySourceConfig struct {
+	ClusterUID string                `json:"cluster_uid"`
+	Source     capability.HTTPConfig `json:"source"`
+}
+
 type InventoryConfig struct {
-	Mode       string                 `json:"mode"`
-	ClusterUID string                 `json:"cluster_uid"`
-	Shard      uint8                  `json:"shard,omitempty"`
-	Source     *capability.HTTPConfig `json:"source,omitempty"`
+	CapacityWeight    *int                    `json:"capacity_weight,omitempty"`
+	AdditionalSources []InventorySourceConfig `json:"additional_sources,omitempty"`
+	Mode              string                  `json:"mode"`
+	ClusterUID        string                  `json:"cluster_uid"`
+	Shard             uint8                   `json:"shard,omitempty"`
+	Source            *capability.HTTPConfig  `json:"source,omitempty"`
 }
 
 type inventoryAccess struct {
-	mode   string
-	reader inv.Reader
-	source *inventorySource
-	log    *slog.Logger
-	sample *rate.Limiter
+	mode     string
+	reader   inv.Reader
+	sources  map[string]*inventorySource
+	capacity int
+	log      *slog.Logger
+	sample   *rate.Limiter
+	events   *obs.Counter
 }
 
 func configureInventory(h *plugin.Host, cfg Config) (*inventoryAccess, error) {
@@ -56,7 +67,7 @@ func configureInventory(h *plugin.Host, cfg Config) (*inventoryAccess, error) {
 	if c.Shard > 63 {
 		return nil, errors.New("sre: inventory shard must be 0..63")
 	}
-	if cfg.Tenant == "" || cfg.Kubernetes == nil || len(cfg.AIInfra.Inference) == 0 || len(c.ClusterUID) == 0 || len(c.ClusterUID) > 256 || c.Mode != inventoryEnforce && c.Mode != inventoryShadow {
+	if cfg.Tenant == "" || cfg.Kubernetes == nil || len(cfg.AIInfra.Inference) == 0 || !inv.ValidClusterUID(c.ClusterUID) || c.Mode != inventoryEnforce && c.Mode != inventoryShadow {
 		return nil, fmt.Errorf("sre: inventory requires a tenant, cluster_uid, Kubernetes, inference and mode shadow or enforce")
 	}
 	service, _ := h.Lookup("inventory")
@@ -68,16 +79,35 @@ func configureInventory(h *plugin.Host, cfg Config) (*inventoryAccess, error) {
 	if a.log == nil {
 		a.log = slog.Default()
 	}
+	a.capacity = 1
+	if c.CapacityWeight != nil {
+		a.capacity = *c.CapacityWeight
+	}
+	if a.capacity < 1 || a.capacity > inv.MaxCapacity || len(c.AdditionalSources) >= inv.MaxClusters || (c.Source == nil && (len(c.AdditionalSources) > 0 || c.CapacityWeight != nil)) {
+		return nil, errors.New("sre: inventory collection requires a primary source, weight 1..10000 and at most 64 clusters")
+	}
 	if c.Source != nil {
-		conf := *c.Source
-		if conf.Impersonate != nil || conf.TokenFile == "" && conf.TokenEnv == "" || conf.TokenFile != "" && conf.TokenFile == cfg.Kubernetes.TokenFile || conf.TokenEnv != "" && conf.TokenEnv == cfg.Kubernetes.TokenEnv {
-			return nil, fmt.Errorf("sre: inventory source requires independent read-only credentials")
+		a.sources = make(map[string]*inventorySource, len(c.AdditionalSources)+1)
+		configs := append([]InventorySourceConfig{{ClusterUID: c.ClusterUID, Source: *c.Source}}, c.AdditionalSources...)
+		for _, endpoint := range configs {
+			uid, conf := endpoint.ClusterUID, endpoint.Source
+			if !inv.ValidClusterUID(uid) || a.sources[uid] != nil {
+				return nil, errors.New("sre: inventory requires unique cluster UIDs")
+			}
+			if conf.Impersonate != nil || conf.TokenFile == "" && conf.TokenEnv == "" || conf.TokenFile != "" && conf.TokenFile == cfg.Kubernetes.TokenFile || conf.TokenEnv != "" && conf.TokenEnv == cfg.Kubernetes.TokenEnv {
+				return nil, errors.New("sre: inventory source requires independent read-only credentials")
+			}
+			for key := range conf.Headers {
+				if strings.EqualFold(key, "Authorization") || strings.HasPrefix(strings.ToLower(key), "impersonate-") {
+					return nil, errors.New("sre: inventory source may not override collector identity")
+				}
+			}
+			client, err := capability.NewPinnedClient(conf)
+			if err != nil {
+				return nil, fmt.Errorf("sre: inventory source: %w", err)
+			}
+			a.sources[uid] = newInventorySource(client, uid)
 		}
-		client, err := capability.NewPinnedClient(conf)
-		if err != nil {
-			return nil, fmt.Errorf("sre: inventory source: %w", err)
-		}
-		a.source = newInventorySource(client, c.ClusterUID)
 	}
 	if h.Metrics != nil {
 		a.registerMetrics(h.Metrics.Reg, strconv.Itoa(int(c.Shard)))
@@ -86,6 +116,10 @@ func configureInventory(h *plugin.Host, cfg Config) (*inventoryAccess, error) {
 }
 
 func (a *inventoryAccess) registerMetrics(reg *obs.Registry, shard string) {
+	if len(a.sources) > 0 {
+		events := reg.Counter("harness_inventory_collector_events_total", "Collector assignments, ready views and interruptions.", "event")
+		a.events = &events
+	}
 	const age = "harness_inventory_watermark_age_seconds"
 	const incomplete = "harness_inventory_incomplete_clusters"
 	reg.Describe(age, "Age of the current inventory by resource type.")
@@ -103,6 +137,12 @@ func (a *inventoryAccess) registerMetrics(reg *obs.Registry, shard string) {
 	})
 }
 
+func (a *inventoryAccess) report(event string) {
+	if a.events != nil {
+		a.events.Inc(event)
+	}
+}
+
 type inventorySet struct {
 	*capability.Set
 	access *inventoryAccess
@@ -115,85 +155,141 @@ func (s *inventorySet) RunWork(ctx context.Context, env plugin.WorkEnv) error {
 	return g.Wait()
 }
 
+type collectorTask struct {
+	lease    inv.Lease
+	cancel   context.CancelFunc
+	retryAt  time.Time
+	failures int
+}
+
+type collectorExit struct {
+	lease     inv.Lease
+	published bool
+	err       error
+}
+
 func (a *inventoryAccess) run(ctx context.Context) error {
-	failures := 0
 	owner := cpkit.NewID()
-	for ctx.Err() == nil {
-		claim, cancel := context.WithTimeout(ctx, 4*time.Second)
-		lease, err := a.reader.Store.Acquire(claim, a.reader.ClusterUID, owner)
-		cancel()
-		if err == nil {
-			err = a.collect(ctx, lease, &failures)
-			cleanup, release := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			invalidateErr := a.reader.Store.Invalidate(cleanup, lease)
-			release()
-			if invalidateErr != nil && !errors.Is(invalidateErr, inv.ErrFenced) {
-				a.log.Error("inventory invalidation failed", "cause", inventoryCause(invalidateErr))
-			}
-			a.source.idx = nil
+	tasks := make(map[string]*collectorTask, len(a.sources))
+	for uid := range a.sources {
+		tasks[uid] = &collectorTask{}
+	}
+	exits := make(chan collectorExit, len(tasks))
+	var wg sync.WaitGroup
+	defer func() {
+		wg.Wait()
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if _, err := a.reader.Store.Rebalance(cleanup, inv.Collector{ID: owner, Capacity: a.capacity}); err != nil {
+			a.log.Warn("inventory membership withdrawal failed", "cause", inventoryCause(err))
 		}
-		if ctx.Err() != nil {
-			break
-		}
-		delay := time.Second*3 + time.Duration(rand.Int64N(int64(time.Second)))
-		if !errors.Is(err, inv.ErrFenced) {
-			failures = min(failures+1, 6)
-			delay = inventoryRetry(err, failures)
-			a.log.Warn("inventory unavailable", "cause", inventoryCause(err), "retry_after", delay)
-		}
+	}()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(delay):
+		case exit := <-exits:
+			task := tasks[exit.lease.ClusterUID]
+			task.cancel()
+			task.cancel = nil
+			if errors.Is(exit.err, inv.ErrFenced) {
+				a.report("fenced")
+			}
+			if exit.published {
+				task.failures = 0
+			}
+			if ctx.Err() == nil && !errors.Is(exit.err, inv.ErrFenced) && !errors.Is(exit.err, context.Canceled) {
+				a.report("source_error")
+				task.failures = min(task.failures+1, 6)
+				delay := inventoryRetry(exit.err, task.failures)
+				task.retryAt = time.Now().Add(delay)
+				a.log.Warn("inventory source unavailable", "cluster_uid", exit.lease.ClusterUID, "epoch", exit.lease.Epoch, "cause", inventoryCause(exit.err), "retry_after", delay)
+			}
+		case <-timer.C:
+			member := inv.Collector{ID: owner, Capacity: a.capacity}
+			for uid, task := range tasks {
+				if !time.Now().Before(task.retryAt) {
+					member.Clusters = append(member.Clusters, uid)
+				}
+			}
+			claim, cancel := context.WithTimeout(ctx, 4*time.Second)
+			leases, err := a.reader.Store.Rebalance(claim, member)
+			cancel()
+			timer.Reset(inv.LeaseTTL/4 + time.Duration(rand.Int64N(int64(time.Second))))
+			if err != nil {
+				if ctx.Err() == nil {
+					a.report("rebalance_error")
+					a.log.Warn("inventory rebalance failed", "cause", inventoryCause(err))
+				}
+				continue
+			}
+			assigned := make(map[string]inv.Lease, len(leases))
+			for _, l := range leases {
+				assigned[l.ClusterUID] = l
+			}
+			for uid, task := range tasks {
+				lease, ok := assigned[uid]
+				if task.cancel != nil {
+					if lease != task.lease {
+						task.cancel()
+					}
+					continue
+				}
+				if !ok {
+					continue
+				}
+				child, stop := context.WithCancel(ctx)
+				task.lease, task.cancel = lease, stop
+				a.report("assigned")
+				wg.Go(func() { exits <- a.collect(child, lease) })
+			}
 		}
 	}
-	return ctx.Err()
 }
 
-func (a *inventoryAccess) collect(ctx context.Context, lease inv.Lease, failures *int) error {
-	g, child := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		ticker := time.NewTicker(inv.LeaseTTL / 3)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-child.Done():
-				return child.Err()
-			case <-ticker.C:
-				renew, cancel := context.WithTimeout(child, 4*time.Second)
-				next, err := a.reader.Store.Acquire(renew, lease.ClusterUID, lease.Owner)
-				cancel()
-				if err != nil {
-					return err
-				}
-				if lease != next {
-					return inv.ErrFenced
-				}
-			}
+func (a *inventoryAccess) collect(ctx context.Context, lease inv.Lease) (result collectorExit) {
+	result.lease = lease
+	source := a.sources[lease.ClusterUID]
+	defer func() {
+		source.idx = nil
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if err := a.reader.Store.Invalidate(cleanup, lease); err != nil && !errors.Is(err, inv.ErrFenced) {
+			a.log.Error("inventory invalidation failed", "cluster_uid", lease.ClusterUID, "epoch", lease.Epoch, "cause", inventoryCause(err))
 		}
-	})
-	g.Go(func() error {
-		cold, cancel := context.WithTimeout(child, 10*time.Minute)
-		err := a.source.bootstrap(cold)
-		cancel()
+	}()
+	cold, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	if result.err = source.bootstrap(cold); result.err != nil {
+		return result
+	}
+	op := cold
+	for {
+		view, err := source.advance(op)
 		if err != nil {
-			return err
+			result.err = err
+			return result
 		}
-		for {
-			view, err := a.source.advance(child)
-			if err != nil {
-				return err
-			}
-			publish, cancel := context.WithTimeout(child, 4*time.Second)
-			err = a.reader.Store.Publish(publish, lease, view)
+		publish, done := context.WithTimeout(op, 4*time.Second)
+		err = a.reader.Store.Publish(publish, lease, view)
+		done()
+		if errors.Is(err, inv.ErrBehind) && !result.published {
+			continue
+		}
+		if err != nil {
+			result.err = err
+			return result
+		}
+		if !result.published {
 			cancel()
-			if err != nil {
-				return err
-			}
-			*failures = 0
+			op = ctx
+			result.published = true
+			a.report("ready")
+			a.log.Info("inventory shard ready", "cluster_uid", lease.ClusterUID, "epoch", lease.Epoch, "load_units", view.LoadUnits, "as_of", view.AsOf())
 		}
-	})
-	return g.Wait()
+	}
 }
 
 func (a *inventoryAccess) compare(ctx context.Context, req inv.Request, legacy placement.Capacity, oldErr error) {

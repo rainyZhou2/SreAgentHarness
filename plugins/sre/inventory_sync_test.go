@@ -33,6 +33,9 @@ func TestInventorySyncContinuity(t *testing.T) {
 					return kubeResponse(200, `{"metadata":{"resourceVersion":"barrier"},"items":[]}`)
 				}
 				if q.Get("watch") == "true" {
+					if q.Get("timeoutSeconds") != "10" {
+						t.Errorf("barrier watch window too short: %s", q.Get("timeoutSeconds"))
+					}
 					if q.Get("resourceVersion") != "initial" && q.Get("resourceVersion") != "barrier" {
 						t.Errorf("watch cursor %v", q)
 					}

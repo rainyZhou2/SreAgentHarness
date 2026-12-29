@@ -17,8 +17,8 @@ func TestSQLiteFreshLedgerAndReopen(t *testing.T) {
 	}
 	defer store.Close()
 	var count int
-	if err := store.DB().QueryRow("SELECT count(*) FROM cp_schema_migrations").Scan(&count); err != nil || count != 4 {
-		t.Fatalf("fresh migration count = %d, want 4: %v", count, err)
+	if err := store.DB().QueryRow("SELECT count(*) FROM cp_schema_migrations").Scan(&count); err != nil || count != 5 {
+		t.Fatalf("fresh migration count = %d, want 5: %v", count, err)
 	}
 	var version, checksum string
 	var applied int64
@@ -111,7 +111,7 @@ func TestSQLiteFutureMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	next := sqliteVersion{version: "0058_history", body: `CREATE TABLE cp_history (id TEXT PRIMARY KEY);
+	next := sqliteVersion{version: "0062_history", body: `CREATE TABLE cp_history (id TEXT PRIMARY KEY);
 INSERT INTO shared_capacity VALUES ('target', 2);`}
 	current, err := sqliteMigrations()
 	if err != nil {

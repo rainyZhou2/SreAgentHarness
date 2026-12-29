@@ -93,7 +93,7 @@ func init() {
 					h.Tools.Register(t)
 				}
 			}
-			if access != nil && access.source != nil {
+			if access != nil && len(access.sources) != 0 {
 				return &inventorySet{set, access}, nil
 			}
 			return set, nil
