@@ -611,6 +611,7 @@ func (g *gpuCap) toolStatus(ctx context.Context, _ string, args json.RawMessage)
 // ================= Inference (vLLM / SGLang) =================
 
 type inference struct {
+	forecast  tools.Tool
 	inventory *inventoryAccess
 	trace     *traceSource
 	routes    *traffic
@@ -903,6 +904,11 @@ func diagnose(s InferenceService, snap snapshot, gpus []*gpuRow) Diagnosis {
 }
 
 func (i *inference) RegisterTools(r capability.ToolRegistry) error {
+	if i.forecast != nil {
+		if err := r.AddTool(i.forecast); err != nil {
+			return err
+		}
+	}
 	if i.trace != nil {
 		if err := r.AddTool(i.trace.tool()); err != nil {
 			return err
@@ -968,6 +974,7 @@ type progress struct {
 }
 
 type training struct {
+	checkpoint tools.Tool
 	capability.Base
 	cfg   TrainingConfig
 	k     *kube
@@ -1140,6 +1147,11 @@ func (t *training) collect(ctx context.Context, now time.Time) (capability.Obser
 }
 
 func (t *training) RegisterTools(r capability.ToolRegistry) error {
+	if t.checkpoint != nil {
+		if err := r.AddTool(t.checkpoint); err != nil {
+			return err
+		}
+	}
 	return r.AddTool(&tools.Func{Desc: tools.Descriptor{Name: "training.status", Version: "1", Risk: domain.RiskR0, Trust: "T2",
 		Source: "native", TargetArg: "namespace,name",
 		Description: "Training jobs (Kubeflow) with phase, replica status and last condition message; optionally one job.",

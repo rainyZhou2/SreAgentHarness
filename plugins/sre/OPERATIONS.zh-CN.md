@@ -240,3 +240,12 @@ harness work-bench report bench/cases -recovery-budget 30m -out report.json
 - 监控 `harness_inventory_incomplete_clusters{shard}` 与 `harness_inventory_watermark_age_seconds{shard,kind}`。快照年龄上限 30 秒，两个水位差上限 15 秒。持续阻断时核查集群身份、RBAC、限流、数据库租约、时钟和投影大小。需要回退时先暂停新派发，处理未决绑定，统一切回 shadow 或移除配置，保留迁移及对账记录。
 
 本地合成回放可执行 `go test ./internal/inventory -run '^$' -bench BenchmarkS01Replay -count=3 -benchtime=1x -benchmem`。Apple M4 上三轮中，50 个集群、每集群 200 个节点与 1 万个 Pod 的冷构建耗时 1.13 至 2.06 秒，更新加编码最慢一轮 P99 为 6.526 毫秒，解码加调度计算最慢一轮 P99 为 7.319 毫秒，GC 后存活堆约 488 MiB。该结果仅涵盖进程内索引，未涵盖 API Server、网络、数据库、多副本冷启动竞争或现场故障切换。生产切换前另做 S01 端到端验证。
+
+## 跨层只读调查
+
+在 `sre` 顶层按需配置以下来源。均需专用只读 HTTPS `url`、可信 CA 和独立凭据。响应体上限 4 MiB，校验 HTTP Date 与本地时钟偏差及证据有效期。配置固定到受信任服务、策略与版本，升级上游时重新验证契约。未配置时不注册对应工具。
+
+- `infershift.services` 以已有推理服务引用为键，值包含 `scope`、`pool`、`ingress`、`traffic_class`、`policy_hash` 和 `calibration_hash`。两个摘要均为 `sha256:` 加 64 位小写十六进制。`inference.capacity_forecast` 根据已有请求号读取 [InferShift 1.0.0-rc.8](https://github.com/rainyZhou2/InferShift/blob/8a3c41634118d8aa59430983378e0533025ff9ad2087fc5f26f4407f615ddadc/contracts/openapi.yaml) 的 Shadow 决策，只输出绑定范围内的增量和瓶颈。
+- `threefs_sentinel` 绑定 `cluster`、`config_version`、`policy_hash` 及从训练任务引用到工作负载 ID 的 `jobs`。使用 viewer 账号读取 3FS Sentinel v1 的 overview 与 trends，契约核对版本为 `b5435f6d04ff8e5fddd4b35c033374be1f1bb870c9c425773bde5d46f92699f3`。`training.checkpoint_storage` 仅展示同一完整窗口的检查点延迟及存储共现，无法证明分片完整性或因果关系。
+
+两个工具均为 R0、T3。返回内容不参与动作授权、库存计算或恢复判定。故障时停止使用对应证据，核查只读身份、时间和策略摘要。回退可移除该来源并重启。当前通过协议测试，实际部署连通性和现场效果仍需独立验证。

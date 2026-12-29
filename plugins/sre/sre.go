@@ -36,6 +36,8 @@ import (
 
 // Config selects and configures the adapters. A nil section is disabled.
 type Config struct {
+	InferShift   *InferShiftConfig `json:"infershift,omitempty"`
+	ThreeFS      *ThreeFSConfig    `json:"threefs_sentinel,omitempty"`
 	inventory    *inventoryAccess
 	ETrace       *ETraceConfig       `json:"etrace,omitempty"`
 	KubeSentinel *KubeSentinelConfig `json:"kubesentinel,omitempty"`
@@ -209,12 +211,16 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 		caps = append(caps, t)
 	}
 	var serving *inference
+	var trainingCap *training
 	if cfg.AIInfra != nil {
 		ai, err := newAIInfra(*cfg.AIInfra, k)
 		if err != nil {
 			return nil, err
 		}
 		for _, c := range ai {
+			if t, ok := c.(*training); ok {
+				trainingCap = t
+			}
 			if i, ok := c.(*inference); ok {
 				serving = i
 				if cfg.inventory != nil {
@@ -227,6 +233,16 @@ func Capabilities(cfg Config) ([]capability.Capability, error) {
 			}
 		}
 		caps = append(caps, ai...)
+	}
+	if cfg.InferShift != nil {
+		if err := bindForecast(cfg.Tenant, *cfg.InferShift, serving); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.ThreeFS != nil {
+		if err := bindCheckpoint(cfg.Tenant, *cfg.ThreeFS, trainingCap); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.ETrace != nil {
 		if err := bindTrace(*cfg.ETrace, serving, cfg.Tenant); err != nil {
