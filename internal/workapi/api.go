@@ -15,6 +15,8 @@
 //	POST /api/works/{id}/evidence           attach evidence (operator; untrusted tier unless admin)
 //	POST /api/works/{id}/playbook           propose a Playbook candidate from a verified Work (operator)
 //	POST /api/events                        ingest an event envelope (service or operator, within scope)
+//	POST /api/events?batch=1                asynchronous v2 event array
+//	GET  /api/events?ids=...                ordered event receipts
 //	GET  /api/events/{id}                   inbox record
 //	GET  /api/actions/{id}/effects          kernel tool effects on the action's target
 //	POST /api/sources/{source}/events       source-native webhook via a domain capability (service)
@@ -851,27 +853,15 @@ func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
 		return
 	}
-	var scope struct {
-		TenantID json.RawMessage `json:"tenant_id"`
-	}
-	if json.Unmarshal(body, &scope) == nil && len(scope.TenantID) != 0 {
-		writeErr(w, http.StatusForbidden, "forbidden", "event tenant is determined by authentication")
+	if r.URL.Query().Get("batch") == "1" {
+		a.ingestBatch(w, r, p, body)
 		return
 	}
-	env, err := eventing.DecodeWire(body)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
-		return
-	}
-	if !a.verifySource(w, r, p, env.Source, body) {
+	env, ok := decodeIngest(w, body)
+	if !ok || !a.verifySource(w, r, p, env.Source, body) || !a.allowIngest(w, r, p, env) {
 		return
 	}
 	env.TenantID = p.Tenant
-	if !p.AllowsEvent(env.Source, env.Type, env.SubjectRef) {
-		a.outOfScope(w, r, p, "event.ingest", "event", env.Source+"/"+env.Type,
-			"event source, type or subject is outside the caller's scope")
-		return
-	}
 	async := a.asyncIntake(r, env.Source)
 	rec, created, err := a.Ingestor.Accept(r.Context(), env, async)
 	if err != nil {

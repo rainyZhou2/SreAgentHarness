@@ -33,7 +33,10 @@ func TestRouteCatalogHasUniquePatternsAndRoles(t *testing.T) {
 	if roles["GET /api/reliability"] != auth.Viewer || roles["POST /api/reliability/windows"] != auth.Approver {
 		t.Fatal("unexpected reliability endpoint permissions")
 	}
-	if len(seen) != 68 {
-		t.Fatalf("route count = %d, want 68", len(seen))
+	if roles["GET /api/events"] != auth.Viewer || roles["GET /api/events/{id}"] != auth.Viewer || roles["POST /api/events"] != auth.Service {
+		t.Fatal("unexpected event endpoint permissions")
+	}
+	if len(seen) != 69 {
+		t.Fatalf("route count = %d, want 69", len(seen))
 	}
 }

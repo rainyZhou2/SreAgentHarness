@@ -2,11 +2,13 @@ package workapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
 	"go-sre-harness/internal/admission"
+	"go-sre-harness/internal/auth"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
 )
@@ -76,4 +78,38 @@ func (a *API) replayEvent(w http.ResponseWriter, r *http.Request) {
 	location := "/api/events/" + rec.InboxID
 	w.Header().Set("Location", location)
 	writeJSON(w, http.StatusAccepted, map[string]any{"inbox_id": rec.InboxID, "location": location})
+}
+
+func decodeIngest(w http.ResponseWriter, body []byte) (eventing.Envelope, bool) {
+	var scope struct {
+		TenantID json.RawMessage `json:"tenant_id"`
+	}
+	if json.Unmarshal(body, &scope) == nil && len(scope.TenantID) != 0 {
+		writeErr(w, http.StatusForbidden, "forbidden", "event tenant is determined by authentication")
+		return eventing.Envelope{}, false
+	}
+	env, err := eventing.DecodeWire(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return eventing.Envelope{}, false
+	}
+	return env, true
+}
+
+func (a *API) allowIngest(w http.ResponseWriter, r *http.Request, p auth.Principal, e eventing.Envelope) bool {
+	if p.Scope == nil {
+		return true
+	}
+	if p.AllowsEvent(e.Source, e.Type, e.SubjectRef) {
+		subject, err := cpkit.NormalizeRef(e.SubjectRef)
+		if err != nil {
+			writeIntakeFailure(w, eventing.ErrInvalid)
+			return false
+		}
+		if p.AllowsEvent(e.Source, strings.ToLower(strings.TrimSpace(e.Type)), subject) {
+			return true
+		}
+	}
+	a.outOfScope(w, r, p, "event.ingest", "event", e.Source+"/"+e.Type, "event source, type or subject is outside the caller's scope")
+	return false
 }
