@@ -188,8 +188,7 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		} else if related != "" {
 			return related, "related", eventing.StateProcessed, nil
 		}
-		dec.Reason = "no correlation rule matches"
-		return "", "no_rule", eventing.StateIgnored, nil
+		return "", noRuleDecision(dec), eventing.StateIgnored, nil
 	}
 	group := "rule:" + rule.GroupName() + "|" + rule.GroupKey(&env)
 	if rule.Key == eventing.KeySymptom {

@@ -78,7 +78,7 @@ func (in *Ingestor) accept(ctx context.Context, env eventing.Envelope, async boo
 		in.Metrics.event("accepted")
 		return rec, created, nil
 	}
-	if err := in.processClaim(ctx, rec); err != nil {
+	if err := in.processClaim(ctx, rec, nil); err != nil {
 		in.log().Warn("event routing incomplete", "inbox_id", rec.InboxID, "reason", failureClass(err))
 	}
 	got, err := in.Store.GetEvent(ctx, env.TenantID, rec.InboxID)
@@ -122,7 +122,7 @@ func (in *Ingestor) Process(ctx context.Context, rec eventing.Record) error {
 	if err != nil || !ok {
 		return err
 	}
-	return in.processClaim(ctx, claimed)
+	return in.processClaim(ctx, claimed, nil)
 }
 
 func (in *Ingestor) prepare(ctx context.Context, rec *eventing.Record) ([]string, error) {
@@ -171,14 +171,20 @@ func failureClass(err error) string {
 	}
 }
 
-func (in *Ingestor) processClaim(ctx context.Context, rec eventing.Record) error {
+func (in *Ingestor) processClaim(ctx context.Context, rec eventing.Record, firstRead *claimTopology) error {
 	start := time.Now()
 	ctx, sp := obs.Tracer().Start(ctx, "event.correlate", trace.WithAttributes(attribute.String("event.inbox_id", rec.InboxID),
 		attribute.String("event.type", rec.Envelope.Type), attribute.String("event.source", rec.Envelope.Source)))
 	defer sp.End()
 	op, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	neighbors, err := in.prepare(op, &rec)
+	var neighbors []string
+	var err error
+	if firstRead != nil {
+		neighbors, err = firstRead.neighbors, firstRead.err
+	} else {
+		neighbors, err = in.prepare(op, &rec)
+	}
 	var projection *alerting.Projection
 	if err == nil && rec.RoutingVersion != "" && rec.RoutingVersion != in.Router.VersionFor(rec.Envelope) {
 		err = eventing.ErrRuleChanged
@@ -267,13 +273,25 @@ func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, 
 	if err != nil {
 		return 0, err
 	}
+	done, firstRead, err := in.completeObservations(ctx, recs)
+	if done {
+		return len(recs), nil
+	} else if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		in.Metrics.event("batch_fallback")
+		in.log().Warn("event batch returning to individual claims", "reason", failureClass(err))
+	}
 	n := 0
 	var failures []error
 	for _, r := range recs {
 		if ctx.Err() != nil {
 			return n, errors.Join(append(failures, ctx.Err())...)
 		}
-		if err := in.processClaim(ctx, r); err != nil {
+		read := firstRead
+		firstRead = nil
+		if err := in.processClaim(ctx, r, read); err != nil {
 			failures = append(failures, fmt.Errorf("route inbox %s: %w", r.InboxID, err))
 			continue
 		}

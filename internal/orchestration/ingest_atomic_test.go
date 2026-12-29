@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go-sre-harness/internal/artifact"
+	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/domain"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/store/cpsql"
@@ -222,4 +223,113 @@ func TestInboxBatchStopsExternalReadsAtLeaseDeadline(t *testing.T) {
 			t.Fatalf("reclaimed=%d err=%v", n, err)
 		}
 	})
+}
+
+func TestObservationBatchSharesTopologyAndCommitsEachDecision(t *testing.T) {
+	h := newHarness(t, domain.RiskR1)
+	h.ing.Inbox.Async = true
+	count := 0
+	h.ing.Neighbors = func(context.Context, string, string) ([]string, error) { count++; return nil, nil }
+	var events []eventing.Envelope
+	for i := range 8 {
+		events = append(events, eventing.Envelope{TenantID: "t1", Source: "probe", Type: "probe.observation", SubjectRef: "service://lab/pool", ID: fmt.Sprint(i)})
+	}
+	items, err := h.ing.AcceptBatch(h.ctx, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.ing.Sweep(h.ctx, 0, 64); n != len(items) || err != nil || count != 1 {
+		t.Fatalf("processed=%d reads=%d err=%v", n, count, err)
+	}
+	for _, it := range items {
+		d, ok, err := h.store.GetDecision(h.ctx, "t1", it.Record.InboxID)
+		if err != nil || !ok || d.Decision != "no_rule" || d.WorkID != "" || d.Basis != "none" || d.Reason != "no correlation rule matches" {
+			t.Fatalf("decision=%+v ok=%t err=%v", d, ok, err)
+		}
+	}
+}
+
+func TestObservationBatchRetainsWatchesAndTopology(t *testing.T) {
+	process := func(t *testing.T, h *harness, subject string) []eventing.Decision {
+		t.Helper()
+		h.ing.Inbox.Async = true
+		events := make([]eventing.Envelope, 2)
+		for i := range events {
+			events[i] = eventing.Envelope{TenantID: "t1", Source: "probe", Type: "probe.observation", SubjectRef: subject, ID: fmt.Sprint(i)}
+		}
+		items, err := h.ing.AcceptBatch(h.ctx, events)
+		if err != nil || len(items) != len(events) {
+			t.Fatal(items, err)
+		}
+		if n, err := h.ing.Sweep(h.ctx, 0, 64); n != len(items) || err != nil {
+			t.Fatal(n, err)
+		}
+		var decisions []eventing.Decision
+		for _, item := range items {
+			d, ok, err := h.store.GetDecision(h.ctx, "t1", item.Record.InboxID)
+			if err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			decisions = append(decisions, d)
+		}
+		return decisions
+	}
+	t.Run("watch", func(t *testing.T) {
+		h := newHarness(t, domain.RiskR1)
+		tpl := work.Template{ID: "watch-probe", Stages: []work.Stage{{ID: "wait", Type: work.StageWait, Wait: &continuous.Spec{Mode: continuous.OnEvent, Predicate: &eventing.Predicate{EventTypes: []string{"probe.observation"}}}}}}
+		cat, err := NewCatalog([]work.Template{tpl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.svc.Catalog = cat
+		w := h.create(tpl.ID, nil)
+		w = h.settle(w.ID, work.StatusWaiting)
+		got := process(t, h, w.Goal.PrimarySubject())
+		if got[0].Decision != "watch" || got[0].WorkID != w.ID || got[1].Decision != "no_rule" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("topology", func(t *testing.T) {
+		h := newHarness(t, domain.RiskR1, alertRule())
+		const svc = "service://prod/api"
+		inc := h.event("alert.firing", svc, h.clock.Now(), nil)
+		h.tick(2)
+		h.ing.Neighbors = func(context.Context, string, string) ([]string, error) { return []string{svc}, nil }
+		for _, d := range process(t, h, "service://prod/db") {
+			if d.Decision != "related" || d.WorkID != inc.WorkID || d.Basis != "topology" {
+				t.Fatal(d)
+			}
+		}
+	})
+}
+
+func TestObservationBatchRetainsFirstTopologyFailure(t *testing.T) {
+	h := newHarness(t, domain.RiskR1)
+	h.ing.Inbox.Async = true
+	injected := errors.New("unavailable topology")
+	calls := 0
+	h.ing.Neighbors = func(context.Context, string, string) ([]string, error) {
+		calls++
+		if calls == 1 {
+			return nil, injected
+		}
+		return nil, nil
+	}
+	events := make([]eventing.Envelope, 2)
+	for i := range events {
+		events[i] = eventing.Envelope{TenantID: "t1", Source: "probe", Type: "probe.observation", SubjectRef: "service://lab/pool", ID: fmt.Sprint(i)}
+	}
+	items, err := h.ing.AcceptBatch(h.ctx, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := h.ing.Sweep(h.ctx, 0, 64); n != 1 || !errors.Is(err, injected) || calls != 2 {
+		t.Fatalf("n=%d reads=%d err=%v", n, calls, err)
+	}
+	for i, state := range []string{eventing.StateFailed, eventing.StateIgnored} {
+		r, err := h.store.GetEvent(h.ctx, "t1", items[i].Record.InboxID)
+		if err != nil || r.State != state || r.Attempts != 1 {
+			t.Fatalf("event=%+v err=%v", r, err)
+		}
+	}
 }

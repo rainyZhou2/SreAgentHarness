@@ -43,12 +43,21 @@ func (s *Store) getEventBy(ctx context.Context, where string, args ...any) (even
 	return rec, err
 }
 
+// Keep tenant scope as a filter. A cached tenant-prefix scan can traverse
+// the full tenant history before PostgreSQL refreshes its statistics.
+func (s *Store) inboxIdentity() string {
+	if s.d == Postgres {
+		return "tenant_id IS NOT DISTINCT FROM ? AND id=?"
+	}
+	return "tenant_id=? AND id=?"
+}
+
 // GetEvent reads an inbox record by inbox id.
 func (s *Store) GetEvent(ctx context.Context, tenantID, inboxID string) (eventing.Record, error) {
 	if !cpkit.ValidID(inboxID) {
 		return eventing.Record{}, work.ErrNotFound
 	}
-	return s.getEventBy(ctx, `tenant_id=? AND id=?`, tenantID, inboxID)
+	return s.getEventBy(ctx, s.inboxIdentity(), tenantID, inboxID)
 }
 
 // EventFilter selects inbox records.

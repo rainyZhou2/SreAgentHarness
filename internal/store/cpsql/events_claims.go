@@ -53,14 +53,28 @@ func (s *Store) claimEvents(ctx context.Context, owner string, lease, age time.D
 			args = []any{age.Microseconds()}
 			deadline = lease.Microseconds()
 		}
-		q := `SELECT id FROM event_inbox WHERE ` + inboxPending + ` AND ` + inboxDue + ` <= ` + due + ` AND updated_at <= ` + cutoff
+		pick := "id"
+		update := " WHERE id IN (SELECT id FROM picked) AND " + inboxPending
+		if s.d == Postgres {
+			// SKIP LOCKED pins each tuple until commit. Never persist or reuse
+			// ctid across statements, or join against the entire pending index.
+			if id == "" {
+				// A bitmap scan sorts every pending row before applying the
+				// lease limit. Prefer the ordered due index for this claim only.
+				if _, err := tx.ExecContext(ctx, "SET LOCAL enable_sort=off"); err != nil {
+					return err
+				}
+			}
+			pick = "ctid AS locked_row"
+			update = " FROM picked WHERE event_inbox.ctid=picked.locked_row"
+		}
+		q := "SELECT " + pick + " FROM event_inbox WHERE " + inboxPending + ` AND ` + inboxDue + ` <= ` + due + ` AND updated_at <= ` + cutoff
 		if id != "" {
-			q += " AND tenant_id=? AND id=?"
+			q += " AND " + s.inboxIdentity()
 			args = append(args, tenant, id)
 		}
 		q += " ORDER BY " + inboxDue + ",received_at,id LIMIT ?" + s.skipLocked()
-		rows, err := tx.QueryContext(ctx, s.q(`WITH picked AS (`+q+`) UPDATE event_inbox SET lease_owner=?, lease_epoch=lease_epoch+1, lease_until=`+expiration+`
- WHERE id IN (SELECT id FROM picked) AND `+inboxPending+` RETURNING `+inboxCols), append(args, limit, owner, deadline)...)
+		rows, err := tx.QueryContext(ctx, s.q(`WITH picked AS (`+q+`) UPDATE event_inbox SET lease_owner=?, lease_epoch=lease_epoch+1, lease_until=`+expiration+update+` RETURNING `+inboxCols), append(args, limit, owner, deadline)...)
 		if err != nil {
 			return err
 		}
@@ -97,8 +111,12 @@ func eventDue(r eventing.Record) time.Time {
 }
 
 func (s *Store) eventGuard(rec eventing.Record) (string, []any) {
-	q := "tenant_id=? AND id=? AND " + inboxPending + " AND lease_owner=? AND lease_epoch=? AND lease_until > "
-	args := []any{rec.Envelope.TenantID, rec.InboxID, rec.LeaseOwner, rec.LeaseEpoch}
+	state := rec.State
+	if state != eventing.StateNew && state != eventing.StateFailed {
+		return "1=0", nil
+	}
+	q := s.inboxIdentity() + " AND processing_state=? AND lease_owner=? AND lease_epoch=? AND lease_until > "
+	args := []any{rec.Envelope.TenantID, rec.InboxID, state, rec.LeaseOwner, rec.LeaseEpoch}
 	if s.d == Postgres {
 		return q + "clock_timestamp()", args
 	}

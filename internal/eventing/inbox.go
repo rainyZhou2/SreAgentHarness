@@ -66,6 +66,8 @@ func (e Envelope) CanonicalDigest() (string, error) {
 	return "v1:" + digest, nil
 }
 
+const UnmatchedVersion = "none"
+
 func (rt *Router) VersionFor(e Envelope) string {
 	if e.Trigger {
 		return "trigger"
@@ -73,5 +75,13 @@ func (rt *Router) VersionFor(e Envelope) string {
 	if rule, ok := rt.Route(&e); ok {
 		return rule.Version()
 	}
-	return "none"
+	return UnmatchedVersion
+}
+
+const MaxBatch = 64
+
+type Admission struct {
+	Record  Record
+	Created bool
+	Err     error
 }

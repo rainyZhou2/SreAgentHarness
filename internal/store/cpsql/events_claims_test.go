@@ -303,3 +303,21 @@ func TestInboxAuditDetectsLostWakeAndDecision(t *testing.T) {
 		}
 	})
 }
+
+func TestInboxFencesStateTransitionsWithinLease(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx, tn := t.Context(), tenant()
+		rec, _, err := s.AdmitEvent(ctx, inboxInput(t, tn, "state", t0), t0, EventAdmission{Owner: "worker"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mismatch := rec
+		mismatch.State = eventing.StateFailed
+		if err := s.FailEvent(ctx, mismatch, 2, time.Second, "stale"); !errors.Is(err, work.ErrLeaseLost) {
+			t.Fatalf("stale state accepted: %v", err)
+		}
+		if err := s.FailEvent(ctx, rec, 2, time.Second, "fail"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
