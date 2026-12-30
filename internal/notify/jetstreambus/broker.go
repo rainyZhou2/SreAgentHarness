@@ -89,8 +89,26 @@ func connectOnce(ctx context.Context, url string, replicas int) (*JetStream, err
 func (j *JetStream) Close() { j.nc.Close() }
 
 func (j *JetStream) Publish(ctx context.Context, subject, msgID string, payload []byte) error {
-	_, err := j.js.Publish(ctx, subject, payload, jetstream.WithMsgID(msgID))
-	return err
+	const duplicateInProgress = 10158
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := j.js.Publish(ctx, subject, payload, jetstream.WithMsgID(msgID))
+		var api *jetstream.APIError
+		if err == nil || msgID == "" || attempt >= 7 || !errors.As(err, &api) || api.Code != 409 || api.ErrorCode != duplicateInProgress {
+			return err
+		}
+		if attempt == 1 {
+			slog.WarnContext(ctx, "JetStream publication still in progress, retrying with original ID")
+		}
+		delay := min(100*time.Millisecond<<(attempt-1), 2*time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay/2 + rand.N(delay/2)):
+		}
+	}
 }
 
 // Run pulls with a durable consumer and hands each message to h, which
