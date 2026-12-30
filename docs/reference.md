@@ -46,7 +46,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | Variable | Purpose |
 |---|---|
 | `HARNESS_DATABASE_URL` | required for the PostgreSQL server |
-| `HARNESS_NATS_URL` | cross-process wake-ups and event delivery |
+| `HARNESS_NATS_URL` | cross-process wake-ups, events and streams. Clients ping every 5 s and tolerate two outstanding pings. Monitor disconnects (`stale`), reconnects and outbox age. Recovery needs a reachable server and, for durable writes, a JetStream quorum. |
 | `HARNESS_CONFIG` | plugin config file (YAML/JSON) |
 | `HARNESS_AUTH_MODE` | `dev` / `token` / `oidc` |
 | `HARNESS_OIDC_ISSUER` / `_AUDIENCE` | OIDC issuer and access-token audience |

@@ -47,7 +47,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | 变量 | 说明 |
 |---|---|
 | `HARNESS_DATABASE_URL` | PostgreSQL 服务端必填 |
-| `HARNESS_NATS_URL` | 多进程唤醒与事件分发 |
+| `HARNESS_NATS_URL` | 多进程唤醒、事件和流式分发。客户端每 5 秒探测一次，允许两次探测未应答。监测断连（`stale`）、重连和发件箱积压年龄。恢复依赖可达节点，持久写入还需 JetStream 多数派。 |
 | `HARNESS_CONFIG` | 插件配置文件（YAML/JSON） |
 | `HARNESS_AUTH_MODE` | `dev` / `token` / `oidc` |
 | `HARNESS_OIDC_ISSUER` / `_AUDIENCE` | OIDC issuer 与 access token audience |

@@ -15,6 +15,7 @@ import (
 	"go-sre-harness/internal/eventbus"
 	"go-sre-harness/internal/eventlog"
 	"go-sre-harness/internal/jetstreamcfg"
+	"go-sre-harness/internal/natsconn"
 )
 
 // NATSConfig configures the JetStream-backed bus.
@@ -55,7 +56,7 @@ func ConnectNATS(ctx context.Context, cfg NATSConfig) (*NATS, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	nc, err := nats.Connect(cfg.URL, nats.MaxReconnects(-1), nats.Name("sre-harness-event-bus"))
+	nc, err := natsconn.Connect(cfg.URL, "sre-harness-event-bus")
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"go-sre-harness/internal/natsconn"
 	"go-sre-harness/internal/stream"
 )
 
@@ -17,7 +18,7 @@ type NATS struct {
 }
 
 func ConnectNATS(url string, log *slog.Logger) (*NATS, error) {
-	nc, err := nats.Connect(url, nats.MaxReconnects(-1))
+	nc, err := natsconn.Connect(url, "sre-harness-stream")
 	if err != nil {
 		return nil, err
 	}

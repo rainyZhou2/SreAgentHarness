@@ -13,6 +13,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"go-sre-harness/internal/jetstreamcfg"
+	"go-sre-harness/internal/natsconn"
 	"go-sre-harness/internal/notify"
 )
 
@@ -56,7 +57,7 @@ func ConnectJetStream(ctx context.Context, url string, replicas int) (*JetStream
 }
 
 func connectOnce(ctx context.Context, url string, replicas int) (*JetStream, error) {
-	nc, err := nats.Connect(url, nats.Name("go-sre-harness"), nats.MaxReconnects(-1))
+	nc, err := natsconn.Connect(url, "go-sre-harness")
 	if err != nil {
 		return nil, err
 	}
