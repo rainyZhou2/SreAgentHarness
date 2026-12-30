@@ -16,8 +16,19 @@ import (
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if len(os.Args) == 4 && os.Args[3] == "recover" && quorumPending(err) {
+			os.Exit(75)
+		}
 		os.Exit(1)
 	}
+}
+
+func quorumPending(err error) bool {
+	var api *jetstream.APIError
+	if errors.As(err, &api) {
+		return api.Code == 503 && api.ErrorCode == 10008 || api.Code == 409 && api.ErrorCode == 10158
+	}
+	return errors.Is(err, jetstream.ErrNoStreamResponse) || errors.Is(err, nats.ErrNoResponders)
 }
 
 func run(args []string) error {
@@ -70,14 +81,18 @@ func run(args []string) error {
 		}
 		fmt.Println("unconfirmed")
 	case "recover":
-		for _, data := range []string{"uncertain", "after", "after"} {
-			if _, err := publish(data); err != nil {
-				return err
-			}
-		}
 		stream, err := js.Stream(ctx, name)
 		if err != nil {
 			return err
+		}
+		for i, data := range []string{"uncertain", "after", "after"} {
+			ack, err := publish(data)
+			if err != nil {
+				return err
+			}
+			if ack.Stream != name || ack.Sequence != uint64(min(i+2, 3)) || i == 2 && !ack.Duplicate {
+				return errors.New("unexpected recovery acknowledgement")
+			}
 		}
 		info, err := stream.Info(ctx)
 		if err != nil {

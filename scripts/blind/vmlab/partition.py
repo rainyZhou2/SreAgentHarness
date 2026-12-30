@@ -48,6 +48,22 @@ def verify_processes(before, after):
     require(before and before == after, "API, scheduler or worker changed during quorum recovery")
 
 
+def recovery_check(ready, probe, report):
+    leaders = ready()
+    if not leaders:
+        return None
+    try:
+        result = probe("recover")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 75:
+            raise
+        report.setdefault("unavailable_at", []).append(time.time())
+        return None
+    require(result == "three_unique", "incomplete JetStream readback")
+    report["readback"] = result
+    return leaders
+
+
 def partition(release, report):
     cluster = release.c
     lab = cluster.lab
@@ -139,8 +155,7 @@ def partition(release, report):
         require(not report["replay"]["isolated"]["published"], "work marker recovered before isolation")
         require(not any(route_counts().values()), "unstable partition")
     report["restored"] = time.time()
-    report["probe_after"] = until("probe recovery", probe_ready, 90)
-    report["readback"] = probe("recover")
+    report["probe_after"] = until("probe recovery", lambda: recovery_check(probe_ready, probe, report), 90)
     report["fresh"] = receipts.submit(client, release.sql, fresh)
     for name, key in (("old_wake", queued), ("new_wake", fresh), ("replayed_wake", replay)):
         report[name] = until(name, lambda: receipts.completed(release.sql, key), 100)

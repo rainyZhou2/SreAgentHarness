@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -6,6 +7,24 @@ from vmlab import receipts
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_stream_replication_does_not_imply_readiness(self):
+        from vmlab.partition import recovery_check
+        leaders = {"jet-0": "jet-1"}
+        ready = Mock(side_effect=[None, leaders, leaders])
+        probe = Mock(side_effect=[subprocess.CalledProcessError(75, "jetprobe"), "three_unique"])
+        report = {}
+        self.assertIsNone(recovery_check(ready, probe, report))
+        probe.assert_not_called()
+        self.assertIsNone(recovery_check(ready, probe, report))
+        self.assertEqual(len(report["unavailable_at"]), 1)
+        self.assertNotIn("readback", report)
+        self.assertEqual(recovery_check(ready, probe, report), leaders)
+        self.assertEqual(report["readback"], "three_unique")
+        with self.assertRaises(subprocess.CalledProcessError):
+            recovery_check(lambda: leaders, Mock(side_effect=subprocess.CalledProcessError(1, "jetprobe")), {})
+        with self.assertRaises(RuntimeError):
+            recovery_check(lambda: leaders, lambda _: "", {})
+
     def setUp(self):
         self.client = Client("http://127.0.0.1:1234", "secret", "http://127.0.0.1:2345")
         self.row = 'work1|sha256:' + 'f' * 64
