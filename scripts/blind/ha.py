@@ -20,6 +20,8 @@ def placement(pods):
             if len(statuses) != 1 or not statuses[0]["ready"]:
                 return None
             replicas[meta["name"]] = dict(uid=meta["uid"], node=pod["spec"]["nodeName"],
+                                          image=pod["spec"]["containers"][0]["image"],
+                                          image_id=statuses[0]["imageID"],
                                           container=statuses[0]["containerID"])
         if len(replicas) != 2 or len({p["node"] for p in replicas.values()}) != 2:
             return None

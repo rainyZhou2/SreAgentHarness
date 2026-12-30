@@ -79,7 +79,9 @@ def runtime_config(token):
                              model_provider=[dict(name="openai", config=models)],
                              work_extension=[dict(name="sre", config=sre)],
                              policy=dict(name="default", config=dict(environment="staging"))),
-                work=dict(templates=[template("relief", "incident"), template("repair", "request")]),
+                work=dict(templates=[template("relief", "incident"), template("repair", "request"),
+                                     dict(id="receipt", kind="request", version=1,
+                                          stages=[dict(id="review", type="confirm")])]),
                 lifecycle=[dict(tenant="blind", actor="verifier", concurrency=4,
                                 endpoint=dict(url=ORIGIN, ca_file="/auth/ca.crt", token_file="/auth/token"),
                                 grants=grants, review=dict(actor="reviewer", alias="review", grants=reviews))])
@@ -174,6 +176,8 @@ class Release:
     def install(self):
         repo, tag = self.c.image.rsplit(":", 1)
         values = dict(image=dict(repository=repo, tag=tag, pullPolicy="Never"), jetstreamReplicas=3, strictSpread=True,
+                      databaseBudget=dict(maxConnections=100, reserved=10, api=8, scheduler=8, worker=8,
+                                          criticalReserved=1),
                       replicas=dict(api=2, scheduler=2, worker=2), runtimeConfigKey="harness.json",
                       runtimeFileKeys=["token", "ca.crt"], runtimeEnvSecret="environment",
                       actions=dict(enabled=True, dryRun=False, allowlist=["config.transition"],

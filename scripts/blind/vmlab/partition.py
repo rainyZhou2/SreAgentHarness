@@ -7,10 +7,12 @@ import time
 from contextlib import ExitStack
 from urllib.parse import urlsplit
 
-from distributed import call, until
+import ha
+from distributed import Client, call, until
 from proof import streams, synced
 from release_lab import NS
 from run import require
+from . import receipts
 
 
 def peers(pods, nodes):
@@ -50,6 +52,10 @@ def partition(release, report):
     report["probe"] = cluster.name + "-" + secrets.token_hex(4)
     monitors = {name: cluster.forward(name, NS, 8222, "pod", "http") for name in members}
     port = urlsplit(cluster.forward("jet-0", NS, 4222, "pod", "nats")).port
+    report["apis"] = sorted(ha.replicas(release)["api"])
+    read, write = (cluster.forward(pod, NS, 8080, "pod", "http") for pod in report["apis"])
+    client = Client(read, release.token, write)
+    queued, fresh = secrets.token_hex(16), secrets.token_hex(16)
 
     def snapshot():
         return streams({name: call(url, "/jsz?streams=true&consumers=true&config=true")
@@ -84,8 +90,10 @@ def partition(release, report):
                   baseline=probe("baseline"))
     require(min(report["routes"].values()) >= 2, "missing routes")
     report["probe_before"] = until("probe replication", probe_ready, 40)
+    report["outbox_before"] = receipts.backlog(release.sql)
     with ExitStack() as rules:
         report["started"] = time.time()
+        start = time.monotonic()
         for pod in pods:
             node, ip = members[pod["metadata"]["name"]]
             require(lab.identity(node) == cluster.guests[node], "guest changed")
@@ -97,12 +105,45 @@ def partition(release, report):
             lab.shell(node, scope + "peer ss -K -t '( sport = :6222 or dport = :6222 )'")
         report["disconnected"] = until("partition failed", disconnected, 45)
         report["publish"] = probe("partition")
+        report["queued"] = receipts.submit(client, release.sql, queued)
+        report["samples"] = []
+        while True:
+            row = receipts.wake(release.sql, queued)
+            sample = dict(at=time.time(), wake=row, queues=receipts.backlog(release.sql))
+            report["samples"].append(sample)
+            require(not row["published"] and sample["queues"]["work"]["pending"] > 0,
+                    "unconfirmed work notification not retained")
+            require(not any(route_counts().values()), "quorum isolation lost")
+            remaining = 300 - (time.monotonic() - start)
+            if remaining <= 0:
+                break
+            time.sleep(min(15, remaining))
+        require(row["attempts"] > 0, "work publication was never attempted")
         require(not any(route_counts().values()), "unstable partition")
     report["restored"] = time.time()
     report["probe_after"] = until("probe recovery", probe_ready, 90)
-    report["after"] = until("quorum recovery", snapshot, 90)
     report["readback"] = probe("recover")
+    report["fresh"] = receipts.submit(client, release.sql, fresh)
+    for name, key in (("old_wake", queued), ("new_wake", fresh)):
+        report[name] = until(name, lambda: receipts.completed(release.sql, key), 100)
+    require(report["old_wake"]["id"] == row["id"], "unknown pending notification")
+
+    def drained():
+        current = snapshot()
+        if not current:
+            return None
+        stream = current["HARNESS_WORKS"]
+        if (stream["seq"] >= report["before"]["HARNESS_WORKS"]["seq"] + 2
+                and stream["ack"] == stream["seq"] and stream["pending"] == 0):
+            queues = receipts.backlog(release.sql)
+            if not any(q["pending"] for q in queues.values()):
+                report["outbox_after"] = queues
+                return current
+
+    report["after"] = until("quorum recovery", drained, 90)
     for name, state in report["before"].items():
         current = report["after"][name]
         require(current["seq"] >= state["seq"] and current["ack"] >= state["ack"], "position regressed")
     report["completed"] = time.time()
+    report["elapsed_seconds"] = time.monotonic() - start
+    require(report["elapsed_seconds"] <= 600, "quorum recovery exceeded ten minutes")

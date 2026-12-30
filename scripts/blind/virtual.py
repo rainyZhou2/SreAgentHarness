@@ -13,7 +13,7 @@ import distributed
 import telemetry
 from cluster import HERE
 from release_lab import Release
-from vmlab import control, partition, postgres
+from vmlab import control, images, partition, postgres
 from vmlab.cluster import GuestCluster
 from vmlab.guests import Lab, sha
 
@@ -39,6 +39,7 @@ def exercise(lab, image, report):
     lab.initialize(lab.root / "guest.raw.gz")
     lab.start()
     report["nodes"] = control.install(lab)
+    report["images"] = images.inventory(lab, image, report["config_digest"])
     report["clocks"] = control.clock_bounds(lab)
     root = lab.root / "run"
     root.mkdir()
@@ -51,6 +52,7 @@ def exercise(lab, image, report):
         report["blind"] = dict(inspect=True, crash_at="held", cluster=cluster.name, image=image,
                                prometheus_image=telemetry.IMAGE)
         distributed.measure_round(cluster, report["blind"], release)
+        images.verify(report["blind"], report["images"])
         report["quorum"] = {}
         partition.partition(release, report["quorum"])
         report["postgres"] = {}
@@ -74,6 +76,7 @@ def main():
     report = dict(passed=False, topology="3 Lima VMs on one host")
     try:
         report["inputs"] = copy_inputs(root, args.inputs)
+        report["config_digest"] = images.identity(root / "in" / "bundle.tar", args.image)
         subprocess.run(["go", "build", "-o", str(root / "jetprobe"), "./scripts/blind/jetprobe"],
                        cwd=HERE.parents[1], timeout=180, check=True)
         exercise(lab, args.image, report)

@@ -8,6 +8,7 @@ import time
 from distributed import Client, until
 from release_lab import IMAGES, NS
 from run import require
+from . import receipts
 
 
 def fenced(machines, node):
@@ -85,7 +86,7 @@ def inventory(sql):
     items = list(map(json.loads, rows.splitlines()))
     works = {item["id"]: item["status"] for item in items if item["kind"] == "work"}
     effects = [item["effect"] for item in items if item["kind"] == "action"]
-    require(works and len(effects) == len(set(effects)), "missing work or duplicate effects")
+    require(len(works) >= 4 and len(effects) == len(set(effects)) == 4, "missing work or duplicate effects")
     return dict(works=works, actions=len(effects),
                 digest=hashlib.sha256("\n".join(sorted(rows.splitlines())).encode()).hexdigest())
 
@@ -160,8 +161,13 @@ def failover(release, report):
 
     report["survivors"] = until("node loss", survivors, 100)
     require(release.k("get", "--raw", "/readyz") == "ok", "surviving control plane unhealthy")
-    report["api"] = verify_api(release, report["after"]["works"], report["survivors"])
+    report["api"], client = verify_api(release, report["after"]["works"], report["survivors"])
+    key = secrets.token_hex(16)
+    report["new"] = receipts.submit(client, replica, key)
+    report["wake"] = until("post-failover scheduling", lambda: receipts.completed(replica, key), 100)
+    require(client.get(report["new"]["work"])["status"] == "WAITING", "missing post-failover work")
     report["verified"] = time.time()
+    require(report["verified"] - report["power_cut"] <= 300, "failover exceeded five minutes")
 
 
 def verify_api(release, works, nodes):
@@ -180,4 +186,4 @@ def verify_api(release, works, nodes):
     for work, state in works.items():
         row = client.get(work)
         require(row["id"] == work and row["status"] == state, "incorrect work on surviving API")
-    return api
+    return api, client

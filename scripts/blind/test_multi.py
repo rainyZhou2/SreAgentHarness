@@ -98,8 +98,10 @@ class MultiTest(unittest.TestCase):
         from ha import placement
 
         def pod(role, i):
-            return dict(metadata=dict(name=f"live-{role}-{i}", uid=role + str(i)), spec=dict(nodeName=str(i)),
-                        status=dict(containerStatuses=[dict(ready=True, containerID="containerd://" + "a" * 64)]))
+            return dict(metadata=dict(name=f"live-{role}-{i}", uid=role + str(i)),
+                        spec=dict(nodeName=str(i), containers=[dict(image="local.test/unit:r1")]),
+                        status=dict(containerStatuses=[dict(ready=True, imageID="sha256:" + "b" * 64,
+                                                           containerID="containerd://" + "a" * 64)]))
 
         pods = [pod(role, i) for role in ("api", "worker", "scheduler") for i in range(2)]
         self.assertEqual(len(placement(pods)["worker"]), 2)

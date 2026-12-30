@@ -10,6 +10,7 @@ import ssl
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -43,7 +44,9 @@ def call(base, path, token=None, body=None, expected=(200,), key=None):
         time.sleep(0.5 * (2 ** index) + secrets.randbelow(250) / 1000)
 
 
-def exchange(url, path, token, body, key):
+@contextmanager
+def sending(url, path, token, body, key):
+    require(url.hostname == "127.0.0.1" and url.scheme == "http", "expected local port forward")
     conn = http.client.HTTPConnection(url.hostname, url.port, timeout=8)
     try:
         headers = {"Authorization": "Bearer " + token} if token else {}
@@ -52,12 +55,17 @@ def exchange(url, path, token, body, key):
             headers["Idempotency-Key"] = key or secrets.token_hex(16)
         conn.request("GET" if body is None else "POST", path,
                      body=None if body is None else json.dumps(body), headers=headers)
+        yield conn
+    finally:
+        conn.close()
+
+
+def exchange(url, path, token, body, key):
+    with sending(url, path, token, body, key) as conn:
         result = conn.getresponse()
         raw = result.read(4_194_305)
         require(len(raw) <= 4_194_304, "oversize reply")
         return result.status, raw
-    finally:
-        conn.close()
 
 
 def until(label, probe, timeout=120):
