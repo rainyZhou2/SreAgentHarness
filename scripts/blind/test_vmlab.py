@@ -10,6 +10,17 @@ def node(i):
 
 
 class MachineBoundaryTests(unittest.TestCase):
+    def test_quorum_recovery_rejects_restarted_consumer(self):
+        from copy import deepcopy
+        from vmlab.partition import verify_processes
+        before = {"scheduler": {"live-scheduler-a": {"uid": "same", "container": "old"}}}
+        verify_processes(before, deepcopy(before))
+        after = deepcopy(before)
+        after["scheduler"]["live-scheduler-a"]["container"] = "new"
+        for invalid in (after, {}, None):
+            with self.assertRaises(RuntimeError):
+                verify_processes(before, invalid)
+
     def setUp(self):
         self.nodes = [node(i) for i in range(3)]
         self.bindings = {f"lab-{i}": (f"vm-{i}", f"boot-{i}") for i in range(3)}

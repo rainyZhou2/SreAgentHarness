@@ -44,6 +44,10 @@ def route_namespace(pod, ip):
         """
 
 
+def verify_processes(before, after):
+    require(before and before == after, "API, scheduler or worker changed during quorum recovery")
+
+
 def partition(release, report):
     cluster = release.c
     lab = cluster.lab
@@ -52,7 +56,9 @@ def partition(release, report):
     report["probe"] = cluster.name + "-" + secrets.token_hex(4)
     monitors = {name: cluster.forward(name, NS, 8222, "pod", "http") for name in members}
     port = urlsplit(cluster.forward("jet-0", NS, 4222, "pod", "nats")).port
-    report["apis"] = sorted(ha.replicas(release)["api"])
+    report["processes_before"] = ha.replicas(release)
+    require(report["processes_before"], "unready replicas before isolation")
+    report["apis"] = sorted(report["processes_before"]["api"])
     read, write = (cluster.forward(pod, NS, 8080, "pod", "http") for pod in report["apis"])
     client = Client(read, release.token, write)
     queued, fresh = secrets.token_hex(16), secrets.token_hex(16)
@@ -153,6 +159,8 @@ def partition(release, report):
                 return current
 
     report["after"] = until("quorum recovery", drained, 90)
+    report["processes_after"] = ha.replicas(release)
+    verify_processes(report["processes_before"], report["processes_after"])
     receipts.verify_replay(report["replay"]["first"], receipts.wake(release.sql, replay),
                            report["samples"][-1]["at"] - report["replay"]["observed"])
     for name, state in report["before"].items():

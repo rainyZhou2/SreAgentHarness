@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -12,6 +14,62 @@ type testPull struct {
 	jetstream.MessagesContext
 	errs  []error
 	calls int
+}
+
+type outageConsumer struct {
+	jetstream.Consumer
+	opened, stopped int
+	failures        int
+}
+
+type outagePull struct {
+	testPull
+	owner *outageConsumer
+}
+
+func (p *outagePull) Stop() { p.owner.stopped++ }
+
+func (c *outageConsumer) Messages(...jetstream.PullMessagesOpt) (jetstream.MessagesContext, error) {
+	if c.opened != c.stopped {
+		return nil, errors.New("overlapping iterators")
+	}
+	c.opened++
+	p := &outagePull{owner: c}
+	if c.opened > c.failures {
+		p.errs = []error{jetstream.ErrConsumerDeleted}
+	}
+	return p, nil
+}
+
+func TestConsumerSurvivesQuorumLoss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		c := &outageConsumer{failures: 5}
+		err := (&JetStream{MaxBatch: 64}).consume(t.Context(), c, nil, nil)
+		if !errors.Is(err, jetstream.ErrConsumerDeleted) || c.opened != 6 || c.stopped != 6 || time.Since(start) < time.Second {
+			t.Fatalf("result %v, opened %d, stopped %d in %v", err, c.opened, c.stopped, time.Since(start))
+		}
+	})
+}
+
+func TestConsumerRenewalBoundAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := &JetStream{MaxBatch: 64}
+		c := &outageConsumer{failures: 100}
+		if err := j.consume(t.Context(), c, nil, nil); !errors.Is(err, jetstream.ErrNoHeartbeat) || c.opened != 10 || c.stopped != 10 {
+			t.Fatalf("exhaustion %v / %d / %d", err, c.opened, c.stopped)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c = &outageConsumer{failures: 100}
+		done := make(chan error, 1)
+		go func() { done <- j.consume(ctx, c, nil, nil) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || c.opened != 1 || c.stopped != 1 {
+			t.Fatalf("cancellation %v / %d / %d", err, c.opened, c.stopped)
+		}
+	})
 }
 
 func (p *testPull) Next(...jetstream.NextOpt) (jetstream.Msg, error) {

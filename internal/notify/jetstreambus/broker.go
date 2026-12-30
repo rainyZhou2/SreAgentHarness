@@ -131,42 +131,76 @@ func pullNext(ctx context.Context, it jetstream.MessagesContext) (jetstream.Msg,
 }
 
 func (j *JetStream) consume(ctx context.Context, cons jetstream.Consumer, decode func([]byte) (string, error), h notify.Handler) error {
-	it, err := cons.Messages(jetstream.PullMaxMessages(j.MaxBatch), jetstream.PullHeartbeat(5*time.Second))
-	if err != nil {
-		return err
-	}
-	defer it.Stop()
+	const maxPullSessions = 10
+	var it jetstream.MessagesContext
+	defer func() {
+		if it != nil {
+			it.Stop()
+		}
+	}()
+	var renewals int
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if it == nil {
+			next, err := cons.Messages(jetstream.PullMaxMessages(j.MaxBatch), jetstream.PullHeartbeat(5*time.Second))
+			if err != nil {
+				return err
+			}
+			it = next
+		}
 		msg, err := pullNext(ctx, it)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return err
-		}
-		id, parseErr := decode(msg.Data())
-		if parseErr != nil {
-			if err := msg.Term(); err != nil {
-				slog.WarnContext(ctx, "JetStream termination failed", "err", err)
+			if !errors.Is(err, jetstream.ErrNoHeartbeat) || renewals >= maxPullSessions-1 {
+				return err
 			}
-			continue
-		}
-		if meta, err := msg.Metadata(); err != nil {
-			slog.WarnContext(ctx, "JetStream delivery metadata unavailable", "err", err)
-		} else if meta.NumDelivered > 1 {
-			slog.InfoContext(ctx, "JetStream redelivery", "stream", meta.Stream, "consumer", meta.Consumer,
-				"stream_seq", meta.Sequence.Stream, "deliveries", meta.NumDelivered, "wake_digest", fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
-		}
-		h(ctx, id, func(ack bool, after time.Duration) {
-			var err error
-			if ack {
-				err = msg.Ack()
-			} else {
-				err = msg.NakWithDelay(max(after, 100*time.Millisecond))
+			it.Stop()
+			it = nil
+			delay := min(time.Second<<renewals, 5*time.Second)
+			renewals++
+			slog.WarnContext(ctx, "JetStream pull stalled, reopening on the same durable consumer", "attempt", renewals)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay/2 + rand.N(delay/2)):
+				continue
 			}
-			if err != nil {
-				slog.WarnContext(ctx, "JetStream acknowledgement failed", "ack", ack, "err", err)
-			}
-		})
+		}
+		if renewals > 0 {
+			slog.InfoContext(ctx, "JetStream delivery resumed", "renewals", renewals)
+			renewals = 0
+		}
+		deliver(ctx, msg, decode, h)
 	}
+}
+
+func deliver(ctx context.Context, msg jetstream.Msg, decode func([]byte) (string, error), h notify.Handler) {
+	id, parseErr := decode(msg.Data())
+	if parseErr != nil {
+		if err := msg.Term(); err != nil {
+			slog.WarnContext(ctx, "JetStream termination failed", "err", err)
+		}
+		return
+	}
+	if meta, err := msg.Metadata(); err != nil {
+		slog.WarnContext(ctx, "JetStream delivery metadata unavailable", "err", err)
+	} else if meta.NumDelivered > 1 {
+		slog.InfoContext(ctx, "JetStream redelivery", "stream", meta.Stream, "consumer", meta.Consumer,
+			"stream_seq", meta.Sequence.Stream, "deliveries", meta.NumDelivered, "wake_digest", fmt.Sprintf("%x", sha256.Sum256([]byte(id))))
+	}
+	h(ctx, id, func(ack bool, after time.Duration) {
+		var err error
+		if ack {
+			err = msg.Ack()
+		} else {
+			err = msg.NakWithDelay(max(after, 100*time.Millisecond))
+		}
+		if err != nil {
+			slog.WarnContext(ctx, "JetStream acknowledgement failed", "ack", ack, "err", err)
+		}
+	})
 }
