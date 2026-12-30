@@ -29,19 +29,20 @@ type Decision struct {
 }
 
 type Inference struct {
-	Stage        string         `json:"stage"`
-	At           cpkit.Duration `json:"at"`
-	Action       string         `json:"action,omitempty"`
-	Request      string         `json:"request_id"`
-	Model        string         `json:"resolved_model"`
-	InputHash    string         `json:"input_hash"`
-	ResponseHash string         `json:"response_hash"`
-	Usage        gateway.Usage  `json:"usage"`
-	TTFT         time.Duration  `json:"ttft_ns"`
-	Elapsed      time.Duration  `json:"elapsed_ns"`
-	Choice       int            `json:"choice"`
-	Reason       string         `json:"reason,omitempty"`
-	Failure      string         `json:"failure,omitempty"`
+	Stage          string         `json:"stage"`
+	At             cpkit.Duration `json:"at"`
+	Action         string         `json:"action,omitempty"`
+	Request        string         `json:"request_id"`
+	Model          string         `json:"resolved_model"`
+	InputHash      string         `json:"input_hash"`
+	ResponseHash   string         `json:"response_hash"`
+	Usage          gateway.Usage  `json:"usage"`
+	TTFT           time.Duration  `json:"ttft_ns"`
+	Elapsed        time.Duration  `json:"elapsed_ns"`
+	Choice         int            `json:"choice"`
+	RejectedChoice int            `json:"rejected_choice,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	Failure        string         `json:"failure,omitempty"`
 }
 
 type Generator interface {
@@ -118,18 +119,41 @@ func (d Decision) prompt(c Case) (decisionPrompt, error) {
 	return req, nil
 }
 
+func (r decisionRequest) decode(res gateway.Response) (int, string) {
+	type answer struct {
+		Choice json.RawMessage `json:"choice"`
+		Reason string          `json:"reason"`
+	}
+	a, err := gateway.DecodeDecision[answer](res)
+	if err != nil || len(a.Choice) == 0 || strings.TrimSpace(a.Reason) == "" {
+		return -1, ""
+	}
+	if a.Choice[0] == '"' {
+		var label string
+		if json.Unmarshal(a.Choice, &label) != nil {
+			return -1, ""
+		}
+		return slices.Index(r.labels, label), a.Reason
+	}
+	var choice *int
+	if json.Unmarshal(a.Choice, &choice) != nil || choice == nil {
+		return -1, ""
+	}
+	return *choice, a.Reason
+}
+
 func (d Decision) run(ctx context.Context, model string, tenant string, gen Generator, prompt decisionPrompt, final bool) (ScriptedRun, *Inference, error) {
 	req, err := prompt.request(final)
 	if err != nil {
 		return ScriptedRun{}, nil, err
 	}
-	info := &Inference{Stage: d.Stage, At: d.At, InputHash: cpkit.MustHash(req)}
+	info := &Inference{Stage: d.Stage, At: d.At, InputHash: cpkit.MustHash(req.Request)}
 	req.ModelAlias = model
 	run := ScriptedRun{Stage: d.Stage, Duration: d.At}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	start := time.Now()
-	res, err := gen.Generate(ctx, gateway.Scope{TenantID: tenant, RunID: cpkit.NewID(), StepID: cpkit.NewID(), StepAttemptID: cpkit.NewID(), Environment: "workbench"}, req, nil)
+	res, err := gen.Generate(ctx, gateway.Scope{TenantID: tenant, RunID: cpkit.NewID(), StepID: cpkit.NewID(), StepAttemptID: cpkit.NewID(), Environment: "workbench"}, req.Request, nil)
 	info.Elapsed = time.Since(start)
 	if err != nil {
 		if ctx.Err() != nil && ctx.Err() != context.DeadlineExceeded {
@@ -142,15 +166,20 @@ func (d Decision) run(ctx context.Context, model string, tenant string, gen Gene
 	} else {
 		info.Model, info.Request, info.Usage, info.TTFT = res.ResolvedModel, res.ModelRequestID, res.Usage, res.TTFT
 		info.ResponseHash = cpkit.HashBytes([]byte(res.Text))
-		type decisionAnswer struct {
-			Choice *int   `json:"choice"`
-			Reason string `json:"reason"`
-		}
-		answer, decodeErr := gateway.DecodeDecision[decisionAnswer](res)
-		if decodeErr != nil || answer.Choice == nil || *answer.Choice < 0 || *answer.Choice > len(d.Options) || strings.TrimSpace(answer.Reason) == "" {
+		choice, reason := req.decode(res)
+		if choice < 0 || choice > len(d.Options) {
 			info.Failure = "invalid model decision"
-		} else {
-			info.Choice, info.Reason = *answer.Choice, cpkit.Truncate(answer.Reason, 1000)
+		} else if choice > 0 && len(prompt.Metrics) == 0 && len(prompt.Evidence) == 0 {
+			info.RejectedChoice, info.Failure = choice, "action without observations"
+		} else if final && choice > 0 && prompt.scalingLabels() != nil {
+			if !prompt.visibleBreach(ctx, tenant, d.Options[choice-1].Target) {
+				info.RejectedChoice, info.Failure = choice, "scaling proposal without an observed metric breach"
+			} else if !req.queues.above[choice] {
+				info.RejectedChoice, info.Failure = choice, "selected queue lacks an observed limit breach"
+			}
+		}
+		if info.Failure == "" {
+			info.Choice, info.Reason = choice, cpkit.Truncate(reason, 1000)
 			result := map[string]any{"answer": info.Reason, "loop": map[string]float64{"cost_usd": float64(res.CostMicros) / 1e6}}
 			if final && info.Choice != 0 {
 				info.Action = d.Options[info.Choice-1].Name

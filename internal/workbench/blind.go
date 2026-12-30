@@ -107,11 +107,12 @@ func blindWork(errorRate float64) (Case, Decision) {
 type httpBaseline struct{}
 
 func (httpBaseline) Generate(ctx context.Context, _ gateway.Scope, req gateway.Request, _ gateway.Sink) (gateway.Response, error) {
-	var in struct {
-		Metrics []Series `json:"metrics"`
-	}
-	if len(req.Messages) != 1 || len(req.Messages[0].Parts) != 1 || json.Unmarshal([]byte(req.Messages[0].Parts[0].Text), &in) != nil || len(in.Metrics) != 1 || len(in.Metrics[0].Points) != 1 {
+	var in decisionPrompt
+	if len(req.Messages) != 1 || len(req.Messages[0].Parts) == 0 || json.Unmarshal([]byte(req.Messages[0].Parts[0].Text), &in) != nil || len(in.Metrics) != 1 || len(in.Metrics[0].Points) != 1 {
 		return gateway.Response{}, invalid("expected one measured status rate")
+	}
+	if parts := req.Messages[0].Parts; len(parts) > 1 && (len(parts) != 2 || parts[1].Type != gateway.PartText || parts[1].Text == "" || parts[1].Text != in.review().text) {
+		return gateway.Response{}, invalid("unexpected decision review")
 	}
 	answer := `{"choice":0,"reason":"No observed HTTP error breach."}`
 	if point := in.Metrics[0].Points[0]; !point.Gap && point.V >= blindErrorLimit {
