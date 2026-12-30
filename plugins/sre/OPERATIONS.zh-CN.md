@@ -242,6 +242,8 @@ harness work-bench report bench/cases -recovery-budget 30m -out report.json
 - 每个源默认 5 QPS、突发 10，节点和 Pod 分页加载后用短 WATCH 补齐增量。同一资源版本窗口为 2 秒，版本变化后同时从原游标和一致性读取的水位观察 10 秒。采集客户端超时应覆盖该窗口。不能假定一定收到书签。遇到缺口、权限变化、断流或无法证明进度时撤销对应租约并退避。强制模式的动作不会回退到全量 LIST。推理池扩容和缩容都要求集群身份匹配，执行前再核对已批准的代次和当前水位。缩容不消耗新增设备配额，旧版缺少代次绑定的缩容计划需重新预检和审批。仅在观察到实际 Pod 归属及设备占用后反映绑定，未知状态保留预留。
 - 监控主集群 `harness_inventory_incomplete_clusters{shard}` 与 `harness_inventory_watermark_age_seconds{shard,kind}`。快照年龄上限 30 秒，两个水位差上限 15 秒。各采集进程的 `harness_inventory_collector_events_total{event}` 记录 assigned、ready、fenced、source_error 和 rebalance_error。持续阻断时按日志的 cluster_uid 和 epoch 核查集群身份、RBAC、限流、数据库锁等待、时钟和投影大小。回退前暂停派发，处理未决绑定，统一切回 shadow 或移除配置，保留迁移和对账记录。旧二进制可能拒绝未来版本，回退使用兼容新表的构建。
 
+本机可运行 `bash scripts/acceptance-local.sh --inventory`。除 Docker、Kind、kubectl 和 Go 外需要 OpenSSL 及 PostgreSQL 的 initdb、pg_ctl。命令在新建 Kind 集群签发两个短期只读身份，连接仅监听临时 Unix 套接字的 PostgreSQL。验收检查预热期间旧所有者继续可用、提升时旧代次被拒、进程退出后短暂关闭写入并自动恢复。脚本结束时清理本轮集群和数据库。这是单集群双进程故障实验，不能验证 50 个集群的吞吐。
+
 独立验收使用专属 PostgreSQL 测试库和两个只读 Kubernetes 账号。设置 `HARNESS_PG_TEST_URL`、`HARNESS_INVENTORY_TEST_UID`、`HARNESS_KUBE_TEST_URL`、`HARNESS_KUBE_TEST_CA_FILE`、`HARNESS_KUBE_TEST_TOKEN_FILE` 和 `HARNESS_KUBE_TEST_TOKEN_FILE_B` 后运行 `go test -tags=integration -race ./plugins/sre -run '^TestInventoryLiveTakeover$' -count=1 -v`。测试创建和回收隔离 schema，启动两个独立进程，核验水位推进、预热交接与旧代次拒绝，并强制终止第二个进程检查失联阻断和重新接管。测试不写入 Kubernetes 资源。
 
 本地合成回放可执行 `go test ./internal/inventory -run '^$' -bench BenchmarkS01Replay -count=3 -benchtime=1x -benchmem`。Apple M4 上三轮中，50 个集群、每集群 200 个节点与 1 万个 Pod 的冷构建耗时 1.13 至 2.06 秒，更新加编码最慢一轮 P99 为 6.526 毫秒，解码加调度计算最慢一轮 P99 为 7.319 毫秒，GC 后存活堆约 488 MiB。该结果仅涵盖进程内索引，未涵盖 API Server、网络、数据库、多副本冷启动竞争或现场故障切换。生产切换前另做 S01 端到端验证。

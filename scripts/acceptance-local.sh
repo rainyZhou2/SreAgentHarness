@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --inventory ) ]]; then
+  echo "Usage: $0 [--inventory]" >&2
+  exit 2
+fi
+if [[ ${1:-} == --inventory ]]; then
+  for tool in initdb pg_ctl openssl; do command -v "$tool" >/dev/null; done
+fi
 for tool in docker kubectl go; do command -v "$tool" >/dev/null; done
 unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH KUBERNETES_MASTER HARNESS_KUBE_TEST_URL HARNESS_KUBE_TEST_SOCKET
 export DOCKER_CONTEXT="$(docker context show)" KIND_EXPERIMENTAL_PROVIDER=docker
@@ -55,4 +62,40 @@ for suite in AcceptanceScope Deployment ScaleCompensation; do
 done
 if [[ -n ${HARNESS_INCIDENT_GATEWAY:-} ]]; then
   grep -q 'incident gateway and deployment readback completed' "$scratch/kubernetes.log"
+fi
+if [[ ${1:-} == --inventory ]]; then
+  (
+    umask 077
+    unset HARNESS_INVENTORY_CHILD HARNESS_INVENTORY_CHILD_SCHEMA
+    lab=$(mktemp -d /tmp/harness-inventory.XXXXXXXX)
+    cleanup_inventory() {
+      if [[ -e $lab/db/postmaster.pid ]]; then
+        pg_ctl -D "$lab/db" -m fast -w stop || return
+      fi
+      rm -rf -- "$lab"
+    }
+    trap cleanup_inventory EXIT
+    initdb -U postgres -D "$lab/db" -A trust --locale=C -E UTF8 >"$lab/init.log"
+    pg_ctl -D "$lab/db" -l "$lab/db.log" -o "-c listen_addresses='' -k $lab -p 55493" -w start
+    "${admin[@]}" create clusterrole inventory-watch --verb=list,watch --resource=nodes,pods
+    "${admin[@]}" create clusterrole inventory-identity --verb=get --resource=namespaces --resource-name=kube-system
+    for replica in a b; do
+      name="inventory-$replica"
+      "${scoped[@]}" create serviceaccount "$name"
+      for role in inventory-watch inventory-identity; do
+        "${admin[@]}" create clusterrolebinding "$role-$replica" --clusterrole="$role" --serviceaccount="$ns:$name"
+      done
+      "${scoped[@]}" create token "$name" --duration=10m >"$lab/$replica"
+    done
+    "${admin[@]}" config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' |
+      openssl base64 -d -A >"$lab/ca.crt"
+    uid=$("${admin[@]}" get namespace kube-system -o jsonpath='{.metadata.uid}')
+    [[ -s $lab/ca.crt && -n $uid ]]
+    HARNESS_INVENTORY_TEST_UID="$uid" HARNESS_KUBE_TEST_URL="$server" HARNESS_KUBE_TEST_CA_FILE="$lab/ca.crt" \
+      HARNESS_KUBE_TEST_TOKEN_FILE="$lab/a" HARNESS_KUBE_TEST_TOKEN_FILE_B="$lab/b" KUBECONFIG=/dev/null \
+      HARNESS_PG_TEST_URL="postgres://postgres@localhost:55493/postgres?host=$lab&sslmode=disable" \
+      go test -timeout 150s -count=1 -race -tags=integration -v -run '^TestInventoryLiveTakeover$' ./plugins/sre |
+      tee "$lab/handoff.log"
+    grep -q '^--- PASS: TestInventoryLiveTakeover ' "$lab/handoff.log"
+  )
 fi
