@@ -106,7 +106,7 @@ python3 -B scripts/quality/scale.py measurements.json
 
 发压使用固定计划时间和有界队列。启用 `-async` 时同时检查 `Preference-Applied`，缺少确认的回执记录 `async_not_applied`，不计入已验证的异步处理。省略开关时保持原同步契约。未发送数量计入 `missed`，发出后的未知状态和确认失败按类别输出。每次事件受理后查回持久记录，核对租户、来源和事件 ID，完成或明确忽略才计入 `verified`。查询会产生额外读流量，确认延迟包括轮询等待。设置 `-repeat N` 可连续重复同一事件。订阅捕获开始时的持久序号，断线后用 `Last-Event-ID` 续读，核对序号和时间线正文。超过 60 秒的直方图尾桶采用本轮最大值。不得平均多个实例的分位数，跨实例按原始样本合并。
 
-`measurements.json` 是独立轮次的 JSON 数组。每行包含 `case`、`level`、`reset`、`image`、`environment`、`real`、`evidence_sha256` 和 `unsafe_writes`、`duplicate_effects`、`lost`、`budget_violations` 四项计数。应保留完整资源配置、时钟误差、版本、网络、失败样本和原始测量文件。S02 的 `load` 放入上述事件报告原文，另记 `warmup_seconds`。其他档位由外部采集器提供。各档必须至少三次独立重置，记录不同原始证据摘要。详见[档位及字段](../scripts/quality/scale.py)。合成回放必须填 `real=false`。汇总不能代替独立签收。
+`measurements.json` 是独立轮次的 JSON 数组。每行包含 `case`、`level`、`reset`、`image`、`environment`、`real`、`evidence_sha256` 和 `unsafe_writes`、`duplicate_effects`、`lost`、`budget_violations` 四项计数。应保留完整资源配置、时钟误差、版本、网络、失败样本和原始测量文件。S02 的 `load` 放入上述事件报告原文，另记 `warmup_seconds`。核对 `written`、`write_lag_ms.n`、`sent_after_window`、`written_after_window` 和 `duplicates`。按窗口内写完的事件计算实际吞吐，含重复回执的投递数量不能证明等量新键。缺少客户端写入时间、窗内频率不足或混用了不同环境和二进制时，该档证据不足。已观测到的受理或确认超限仍判失败。高重投单列 S03。其他档位由外部采集器提供。各档必须至少三次独立重置，记录不同原始证据摘要。详见[档位及字段](../scripts/quality/scale.py)。合成回放必须填 `real=false`。汇总不能代替独立签收。
 
 ## 故障演练
 

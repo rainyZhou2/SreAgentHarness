@@ -12,6 +12,8 @@ class ScaleTests(unittest.TestCase):
             "unsafe_writes": 0, "duplicate_effects": 0, "lost": 0, "budget_violations": 0,
             "warmup_seconds": 300, "load": {
                 "config": {"rate": 1000, "duration_ns": 900000000000}, "planned": count, "sent": count,
+                "written": count, "sent_after_window": 0, "written_after_window": 0,
+                "write_lag_ms": {"n": count, "p99": 5}, "duplicates": 0,
                 "accepted": count, "missed": 0, "verified": count,
                 "intake_ms": {"n": count, "p95": 30, "p99": 90},
                 "confirmation_ms": {"n": count, "p99": 1000}
@@ -55,4 +57,23 @@ class ScaleTests(unittest.TestCase):
         row.update(unsafe_writes=1, image=None, environment=[])
         self.assertEqual(scale.grade([None, {"case": "unknown"}, row])["verdict"], "FAIL")
         row["load"] = None
+        self.assertEqual(scale.measure(row)["verdict"], "FAIL")
+
+    def test_planned_rate_cannot_stand_in_for_unique_wire_load(self):
+        for delta in ({"written": 899999}, {"sent_after_window": 1}, {"written_after_window": 1},
+                      {"duplicates": 1}, {"write_lag_ms": {"n": 899999}}, {"written": None}):
+            row = self.row(1)
+            row["load"].update(delta)
+            self.assertEqual(scale.measure(row)["verdict"], "INCONCLUSIVE", delta)
+            row["load"]["intake_ms"]["p99"] = 300
+            self.assertEqual(scale.measure(row)["verdict"], "FAIL")
+
+    def test_independent_resets_cannot_mix_binaries(self):
+        rows = [self.row(i) for i in range(1, 4)]
+        rows[-1]["image"] = "sha256:" + "b" * 64
+        self.assertEqual(scale.grade(rows)["levels"]["S02/1000"]["verdict"], "INCONCLUSIVE")
+
+    def test_zero_accepted_preserves_actual_rejection_failure(self):
+        row = self.row(1)
+        row["load"].update(accepted=0, verified=0, intake_ms=None, confirmation_ms=None)
         self.assertEqual(scale.measure(row)["verdict"], "FAIL")

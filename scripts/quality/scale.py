@@ -25,6 +25,20 @@ def number(value):
     return nonnegative(value) or type(value) is float and math.isfinite(value) and value >= 0
 
 
+def offered_load(report, duration):
+    counters = [report.get(k) for k in ("planned", "sent", "written", "sent_after_window",
+                                         "written_after_window", "duplicates")]
+    if not all(map(nonnegative, counters)) or not nonnegative(duration) or not duration:
+        return None
+    planned, sent, written, late, late_writes, duplicates = counters
+    if (not late <= sent <= planned or not late_writes <= written <= sent
+            or duplicates > written or fields(report.get("write_lag_ms")).get("n") != written):
+        return None
+    in_window = min(sent - late, written - late_writes)
+    return dict(written_in_window=in_window, duplicate_receipts=duplicates,
+                writes_per_second=in_window * 10**9 / duration)
+
+
 def measure(row):
     failed, missing = set(), set()
     case, level = row["case"], row["level"]
@@ -56,6 +70,7 @@ def measure(row):
             or not identity(row.get("evidence_sha256")) or not re.fullmatch(r"[0-9a-f]{64}", row["evidence_sha256"])):
         missing.add("measurement_identity")
 
+    observed = {}
     if case == "S01":
         minimum("clusters", 50)
         limit("update_p99_ms", 5000)
@@ -69,6 +84,13 @@ def measure(row):
         config = fields(load_report.get("config"))
         rate = int(level.split("-")[0])
         duration = config.get("duration_ns")
+        offered = offered_load(load_report, duration)
+        if offered is None:
+            missing.add("wire_measurements")
+        else:
+            observed.update(offered)
+            if offered["written_in_window"] * 10**9 < rate * duration or offered["duplicate_receipts"]:
+                missing.add("unique_rate_in_window")
         seconds = 3600 if level.endswith("steady") else 900
         if (config.get("rate") != rate or not nonnegative(duration) or duration < seconds * 10**9
                 or config.get("work")):
@@ -131,7 +153,7 @@ def measure(row):
         minimum("rate_limited", 0)
         require("original_provider", "invoice_matched")
     return {"reset": row.get("reset"), "verdict": verdict(failed, missing),
-            "failures": sorted(failed), "missing": sorted(missing)}
+            "failures": sorted(failed), "missing": sorted(missing), **observed}
 
 
 def grade(rows):
@@ -152,6 +174,7 @@ def grade(rows):
     for name, runs in grouped.items():
         scores = [measure(r) for r in runs]
         missing = (len(runs) < 3 or any(x["verdict"] != "PASS" for x in scores)
+                   or len({(r["image"], r["environment"]) for r in runs}) != 1
                    or len({r.get("reset") for r in runs}) != len(runs)
                    or len({r.get("evidence_sha256") for r in runs}) != len(runs)
                    or name.startswith("S06/") and len({r["model_revision"] for r in runs}) != 1)
