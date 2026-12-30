@@ -3,11 +3,50 @@ package localstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go-sre-harness/internal/memory"
 )
+
+func TestRecallLimitKeepsNewestMatches(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := memory.WithAccessContext(t.Context(), memory.AccessContext{TenantID: "t", Subjects: []string{"role:admin"}})
+	at := time.Unix(1600000000, 0).UTC()
+	const batchSize = 200
+	for first := 0; first < 10003; first += batchSize {
+		if err := s.withStateTxLocked(ctx, func() error {
+			for i := first; i < min(first+batchSize, 10003); i++ {
+				m := memory.Memory{ID: fmt.Sprintf("run%05d", i), TenantID: "t", Title: "系统稳定 network", UpdatedAt: at,
+					Scope: "organization", Status: memory.Approved, Sensitivity: "public"}
+				if i == 10001 {
+					m.UpdatedAt = at.Add(time.Hour)
+				}
+				if i == 10002 {
+					m.TenantID = "other"
+				}
+				s.saveMemory(memoryRec{Mem: m})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var coverage memory.Coverage
+	got, err := s.MemoryCandidates(ctx, memory.CandidateQuery{TenantID: "t", Text: "稳定 network", Limit: 2, Coverage: &coverage})
+	if err != nil || len(got) != 2 || !coverage.Truncated || coverage.Scanned != 10000 {
+		t.Fatalf("results=%d coverage=%+v error=%v", len(got), coverage, err)
+	}
+	if got[0].ID != "run10001" || got[1].ID != "run10000" || got[0].FTSRank != 2 || got[1].FTSRank != 2 {
+		t.Fatalf("unexpected matches %s/%v %s/%v", got[0].ID, got[0].FTSRank, got[1].ID, got[1].FTSRank)
+	}
+}
 
 func TestMemoryIndexTracksCommittedData(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "h.db")

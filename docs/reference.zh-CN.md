@@ -318,6 +318,7 @@ Agent 记住什么、记多久，以及记忆如何保持最新。
 - **模型 embedding**：`http` embedder 调用任意 OpenAI 兼容的 `/embeddings` 接口（`base_url`、`model`、`api_key_env`、`dimensions`、`timeout`），带小型查询缓存；调用失败时检索跳过向量分支。向量身份是完整的 `(model, version, dimensions)` 描述符，不同描述符不比较、不去重；切换后由 consolidator 的 indexer（`index`，默认开启；`index_batch`，默认 50）按批重建，APPROVED 优先。
 - **上下文边界**：所有固定 Memory（包括个人偏好与 Plan）的标题和正文都放入独立 `<<<DATA>>>` 不可信边界；伪造结束标记和聊天模板控制符会被中和，注入迹象写入 PromptManifest。清单同时记录状态、数据分级、环境、适用条件、验证引用和 Embedding 描述符，但不包含 ACL 主体。
 - **中日韩文本**：分词把 CJK 连续字符切成重叠的二字组，全文检索（Postgres 写入 `search_terms` 并纳入 `search_tsv`）、本地存储的匹配和哈希 embedder（`hash-uni-bigram-v2`）都能在不依赖分词器的情况下命中 CJK 片段。缺少检索词的记忆由 indexer 补齐检索词。
+- **本地全文召回**先按租户筛选，再按更新时间和 ID 降序取候选。最多检查 10,000 条，存在额外匹配时在请求的覆盖统计中标记截断。排序评分前仍需通过权限和适用性检查。高频词可能让 SQLite 参与排序的索引匹配数超过返回的候选数。
 
 ## 推理质量
 

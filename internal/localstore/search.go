@@ -100,7 +100,10 @@ func matchTerms(terms []string) string {
 	return strings.Join(queries, " OR ")
 }
 
+const recallScanLimit = 10000
+
 const memoryMatches = `SELECT k.id FROM memory_search JOIN memory_keys k ON memory_search.rowid=k.rowid WHERE memory_search MATCH ? AND k.tenant=?`
+const recallMatches = memoryMatches + ` ORDER BY k.updated DESC,k.id DESC LIMIT ?`
 
 func (s *Store) visitMemories(ctx context.Context, query string, visit func(memoryRec) bool, args ...any) error {
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -190,7 +193,7 @@ func (s *Store) recall(ctx context.Context, q memory.CandidateQuery, eligible fu
 	var words, vectors recallHeap
 	scanned := 0
 	visit := func() bool {
-		if scanned >= 10000 {
+		if scanned >= recallScanLimit {
 			if q.Coverage != nil {
 				q.Coverage.Truncated = true
 			}
@@ -203,7 +206,7 @@ func (s *Store) recall(ctx context.Context, q memory.CandidateQuery, eligible fu
 		return true
 	}
 	if len(terms) > 0 && (q.Channel == "" || q.Channel == memory.FullText) {
-		err := s.visitMemories(ctx, memoryMatches, func(rec memoryRec) bool {
+		err := s.visitMemories(ctx, recallMatches, func(rec memoryRec) bool {
 			if !visit() {
 				return false
 			}
@@ -213,7 +216,7 @@ func (s *Store) recall(ctx context.Context, q memory.CandidateQuery, eligible fu
 				}
 			}
 			return true
-		}, matchTerms(terms), q.TenantID)
+		}, matchTerms(terms), q.TenantID, recallScanLimit+1)
 		if err != nil {
 			return nil, err
 		}
