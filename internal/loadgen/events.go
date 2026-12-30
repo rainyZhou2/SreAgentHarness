@@ -86,11 +86,28 @@ type receiptList struct {
 	Items []receipt `json:"items"`
 }
 
-func (c Config) eventID(i int64) string {
-	return c.Run + "-" + strconv.FormatInt(i-i%max(c.Repeat, 1), 10)
+type plannedEvent struct {
+	id, subject string
+	first       int64
 }
 
-func (c Config) encodeEvent(id string, at time.Time) ([]byte, error) {
+func (c Config) event(i int64) plannedEvent {
+	repeat := max(c.Repeat, 1)
+	first, unique := i-i%repeat, i/repeat
+	if n := c.RedeliverEvery; n > 0 {
+		unique = i - (i+1)/(n+1)
+		if i%(n+1) == n {
+			first--
+		}
+	}
+	subject := c.Subject
+	if c.SubjectSpan > 0 {
+		subject += "/" + strconv.FormatInt(unique/c.SubjectSpan, 10)
+	}
+	return plannedEvent{id: c.Run + "-" + strconv.FormatInt(first, 10), subject: subject, first: first}
+}
+
+func (c Config) encodeEvent(e plannedEvent, at time.Time) ([]byte, error) {
 	data := struct {
 		Schema     int       `json:"schema_version"`
 		Event      string    `json:"event_id"`
@@ -100,7 +117,7 @@ func (c Config) encodeEvent(id string, at time.Time) ([]byte, error) {
 		Occurred   time.Time `json:"occurred_at"`
 		Observed   time.Time `json:"observed_at"`
 		Confidence int       `json:"confidence"`
-	}{2, id, c.Source, c.Type, c.Subject, at, at, 1}
+	}{2, e.id, c.Source, c.Type, e.subject, at, at, 1}
 	body, err := json.Marshal(data)
 	if err != nil || c.EventBytes == 0 {
 		return body, err
@@ -124,9 +141,9 @@ func (c *client) submit(ctx context.Context, group []Sample) (int, []receipt, st
 	}
 	for i := range group {
 		s := &group[i]
-		s.Event = c.eventID(s.Index)
-		idx := s.Index - s.Index%max(c.Repeat, 1)
-		item, err := c.encodeEvent(s.Event, c.scheduled(idx).UTC())
+		e := c.event(s.Index)
+		s.Event = e.id
+		item, err := c.encodeEvent(e, c.scheduled(e.first).UTC())
 		if err != nil {
 			return 0, nil, "encode"
 		}
@@ -215,7 +232,10 @@ func (c *client) checkReceipt(s *Sample, check receipt) string {
 		if check.Decision == "" || check.State == "PROCESSED" && check.Work == "" {
 			return "missing_decision"
 		}
-		s.Work = check.Work
+		s.Work, s.Decision = check.Work, check.Decision
+		if c.ExpectWork && check.State != "PROCESSED" {
+			return "expected_work"
+		}
 		return s.Failure
 	case "NEW", "FAILED":
 		return "pending"

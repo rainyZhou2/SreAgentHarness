@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,9 @@ func run() error {
 	flag.StringVar(&c.Subject, "subject", "", "test subject reference")
 	flag.Int64Var(&c.Rate, "rate", 1, "scheduled operations per second")
 	flag.Int64Var(&c.Repeat, "repeat", 1, "consecutive deliveries of each event")
+	flag.Int64Var(&c.RedeliverEvery, "redeliver-every", 0, "replay each Nth unique event once within the scheduled rate")
+	flag.Int64Var(&c.SubjectSpan, "subject-span", 0, "append /0, /1, ... to the subject, rotating every N unique events")
+	flag.BoolVar(&c.ExpectWork, "expect-work", false, "require a processed receipt linked to a Work")
 	flag.DurationVar(&c.Duration, "duration", time.Minute, "open-loop duration")
 	flag.DurationVar(&c.Timeout, "timeout", 15*time.Second, "per-operation deadline including confirmation")
 	flag.DurationVar(&c.ReadDelay, "read-delay", 0, "delay after a durable frame")
@@ -45,7 +49,11 @@ func run() error {
 	flag.IntVar(&c.EventBytes, "event-bytes", 0, "encoded event size including JSON padding, excluding batch framing")
 	flag.IntVar(&c.VerifyConcurrency, "verify-concurrency", 0, "independent event confirmation workers (default min(concurrency,32))")
 	path := flag.String("samples", "", "new private JSONL file for per-operation timings")
+	compress := flag.Bool("gzip-samples", false, "stream the sample file through gzip")
 	flag.Parse()
+	if *compress && *path == "" {
+		return errors.New("gzip-samples requires samples")
+	}
 	if c.BatchSize < 1 {
 		return errors.New("batch-size must be positive")
 	}
@@ -64,6 +72,15 @@ func run() error {
 		buf := bufio.NewWriterSize(f, 256<<10)
 		dest = buf
 		finish = func() error { return errors.Join(buf.Flush(), f.Sync(), f.Close()) }
+		if *compress {
+			writer, err := gzip.NewWriterLevel(buf, gzip.BestSpeed)
+			if err != nil {
+				return errors.Join(err, finish())
+			}
+			dest = writer
+			closeFile := finish
+			finish = func() error { return errors.Join(writer.Close(), closeFile()) }
+		}
 	}
 	report, err := loadgen.RunSigned(ctx, c, os.Getenv("HARNESS_LOAD_TOKEN"), os.Getenv("HARNESS_LOAD_SOURCE_KEY"), dest)
 	if finish != nil {

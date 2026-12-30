@@ -33,6 +33,9 @@ type Config struct {
 	Subject           string        `json:"subject,omitempty"`
 	Type              string        `json:"type,omitempty"`
 	Repeat            int64         `json:"repeat,omitempty"`
+	SubjectSpan       int64         `json:"subject_span,omitempty"`
+	RedeliverEvery    int64         `json:"redeliver_every,omitempty"`
+	ExpectWork        bool          `json:"expect_work,omitempty"`
 }
 
 var key = regexp.MustCompile("^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,199}$")
@@ -52,7 +55,13 @@ func (c Config) validate() error {
 		c.BatchSize > 1 && (!c.Async || c.EventBytes*c.BatchSize+c.BatchSize+1 > 1<<20) {
 		return errors.New("invalid event batch size or body size")
 	}
+	if c.SubjectSpan < 0 || c.RedeliverEvery < 0 || c.RedeliverEvery > 1_000_000 || c.RedeliverEvery != 0 && c.Repeat > 1 {
+		return errors.New("invalid subject rotation or redelivery settings")
+	}
 	if c.Work != "" {
+		if c.SubjectSpan != 0 || c.RedeliverEvery != 0 || c.ExpectWork {
+			return errors.New("event delivery options are not supported with streams")
+		}
 		if c.QueueDelay != 0 || c.BatchSize > 1 || c.EventBytes != 0 || c.Async || c.VerifyConcurrency != 0 || !key.MatchString(c.Work) || c.ReadDelay < 0 || c.ReadDelay > c.Timeout || c.ReconnectEvery < 0 || c.Source != "" || c.Subject != "" || c.Type != "" || c.Repeat > 1 {
 			return errors.New("invalid stream workload")
 		}
@@ -78,6 +87,7 @@ type Sample struct {
 	Event         string     `json:"event,omitempty"`
 	Inbox         string     `json:"inbox,omitempty"`
 	Work          string     `json:"work,omitempty"`
+	Decision      string     `json:"decision,omitempty"`
 	Duplicate     bool       `json:"duplicate,omitempty"`
 	Frames        int64      `json:"frames,omitempty"`
 	Status        int        `json:"status"`
@@ -178,9 +188,12 @@ func RunSigned(ctx context.Context, c Config, token, sourceKey string, samples i
 		return Report{}, errors.New("missing bearer token")
 	}
 	count := int64(c.Duration/time.Second)*c.Rate + (int64(c.Duration%time.Second)*c.Rate+999999999)/1000000000
-	if c.EventBytes > 0 {
-		id := c.eventID(count - 1)
-		if _, err := c.encodeEvent(id, time.Unix(0, 1).UTC()); err != nil {
+	if c.Work == "" {
+		last := c.event(count - 1)
+		if len(last.subject) > 512 {
+			return Report{}, errors.New("subject exceeds 512 bytes after rotation")
+		}
+		if _, err := c.encodeEvent(last, time.Unix(0, 1).UTC()); err != nil {
 			return Report{}, err
 		}
 	}

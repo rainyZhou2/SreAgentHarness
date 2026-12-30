@@ -33,7 +33,11 @@ Viewer 可调用 `GET /api/events?ids=<inbox_id>,<inbox_id>`，只允许一个 `
 
 `NEW`、`FAILED` 仍待处理，`DEAD` 需人工处置。只有 `IGNORED`、`PROCESSED` 且具有决策时才可确认，后者还必须包含 Work ID。仅有提交权限的来源可用相同键和内容重投获取回执。
 
-同一批领取的无匹配规则观测，只有租户、来源、主题一致，且无需告警投影、变更、触发、正文加载或过期判断时，才共享一次拓扑读取。存在邻居或活跃事件订阅会转回逐条关联。批量提交在同一事务写入每个事件的决策和终态，逐条核对租约持有者、代次、期限、原状态、内容摘要和规则版本。任一不匹配都会回滚，再按单条保护条件处理。关注 `harness_event_ingested_total` 中的 `batch_fallback`、`conflict`、`overloaded`、`dead`，结合最老队龄、连接等待和数据库执行计划判断是否减载。
+后台按领取顺序处理相邻的同租户、同来源、同主题事件，每段最多 64 条。单条直接处理，不等待凑批。无匹配规则的观测可共享一次拓扑读取。普通信号命中 `create` 或 `attach` 时，还要求事件类型、规则版本和关联键一致。需要告警投影、变更登记、触发、正文加载、过期判断、迟到处理、症状关联或历史回看时逐条处理。拓扑读取失败、发现邻居、租户有活跃事件订阅或缺少模板要求的机器目标时同样走逐条路径。不同消费者之间不保证全局顺序。
+
+同键批次在组锁内核对工单状态和关联窗口。没有可关联的工单时，`create` 只创建一个，`attach` 保留逐事件的 `no_open_work` 决策。每次创建和正常附加都独立写入时间线、唤醒消息和决策中的 `wakes` 引用。超过模板的 `max_event_rate` 后，`attached_throttled` 仍关联工单并累计命中次数，限流窗口内仅保留一次限流标记，不额外唤醒。决策时间在工单与唤醒处理后、提交前记录，包含组锁等待。确认延迟另以客户端读到终态的时间为准。
+
+工单、关联计数、时间线、Outbox、逐事件决策与 Inbox 终态在一个事务中提交。写入终态时逐项复核租约持有者、代次、期限、原状态、内容摘要和规则版本。任一不匹配都会回滚，再按单条保护条件处理，已丢失的租约不能继续写入。监控 `harness_event_correlation_batch_size` 的 `_count` 和 `_sum`，分别表示成功批次数和其中的事件数。`route="work"` 包括未找到开放工单的关联批次，`route="observations"` 表示无规则观测。结合 `harness_event_ingested_total` 中的 `batch_fallback`、`conflict`、`overloaded`、`dead` 和最老队龄、连接等待及数据库执行计划判断是否减载。
 
 ## 独立发压器
 
@@ -47,12 +51,43 @@ go run ./cmd/harness-loadgen -target "$ORIGIN" -tenant load -run "$RUN_ID" \
 ```
 
 - `-rate` 按每秒计划投递的事件数计算，`-repeat` 复用相同内容和 ID。默认每个请求一条。仅异步模式支持多条，最多聚合 5 ms 内计划到达的事件，最晚一项到期后才发送。`-event-bytes` 指每个信封编码后的字节数，不含数组分隔符。默认 0 表示不填充。
+- `-redeliver-every N` 在每 N 个唯一事件后重复投递最后一个，沿用原 ID、时间、主题和内容。这些投递计入 `-rate`，不能同时设置 `-repeat` 大于 1。例如唯一事件每秒 2,500 条，额外重投 10%，传 `-rate 2750 -redeliver-every 10`。
+- `-subject-span N` 给主题追加 `/0`、`/1` 等序号，每 N 个唯一事件递增。默认 0 保持同一主题。`-expect-work` 要求读回 `PROCESSED`、决策与工单 ID，忽略项计入失败。逐事件采样中的 `decision` 和 `work` 可与持久化记录核对。指定 `-gzip-samples -samples "$RUN_ID.jsonl.gz"` 可边写边压缩，采样文件必须为新文件。
 - `-concurrency` 限制并发发送，独立确认池默认为发送并发与 32 的较小值。`-timeout` 从发送操作开始覆盖提交、排队和最终确认。发送队列满计入 `missed`，确认队列满计入 `verification_overloaded`，均使进程非零退出。不会对拒绝或未知提交自动重投。
 - `planned = missed + sent`，`sent = verified + failures`，后者按原因求和。`sent` 统计已启动的操作，`written` 统计 HTTP 传输层报告请求写入完成的事件。`sent_after_window` 和 `written_after_window` 分别记录超出计划窗口的数量。`requests`、`written_requests` 和 `request_status` 按提交请求计数，`status` 按事件计数。确认查询另从服务指标核对。
 - `accepted` 含重复回执，唯一持久化数量需按源清单对账。`send_lag_ms`、`write_lag_ms` 从计划时刻计算，`intake_ms`、`confirmation_ms` 从发送操作开始计算。后者包含查询等待，服务端关联时延另用收件箱和决策时间核对。汇总多进程时合并 JSONL 原始时间样本再计算分位数。单条、批量、补回和持续压测分别报告。
 
 - 采样文件的 `sent_ns`、`written_ns`、`admitted_ns` 和 `finished_ns` 记录自本进程起点开始的单调时钟偏移。未写完或未收到回执时省略对应字段。用偏移与 `duration_ns` 比较窗口外数量，避免系统校时改变边界归属。跨进程对时仍需独立校准。
 - 默认发送队列容量等于提交并发的请求数。事件模式可显式指定 `-queue-delay`，按给定时段内计划到达的事件数换算排队批次，向上取整。该时段不得超过操作超时，计划事件数上限 65,536。它定义队列容量，不保证等待时长。加大缓冲时单列 `write_lag_ms`、窗口外写完量和从原始计划至确认的延迟，不能用最终补发完成代替窗口内吞吐。
+
+### 本机隔离的热点工单复验
+
+[运行脚本](../scripts/quality/hot_work.py)在新的私有目录中初始化 PostgreSQL、仅监听回环的 NATS JetStream、两个服务进程和两个发压进程。要求非 root 用户、Python 3.9+、Go、PostgreSQL 16 工具和 `pg_stat_statements`、LZ4、`nats-server`、`gzip`。数据库使用私有 Unix socket，应用以非超级用户连接。令牌和签名密钥按轮生成。工单模板只等待人工确认，禁用动作执行，不配置模型。结束后关闭本轮服务并清理临时实例。输出目录必须尚不存在。
+
+```sh
+trial=$(mktemp -d)
+go build -o "$trial/harness" ./cmd/harness
+go build -o "$trial/harness-loadgen" ./cmd/harness-loadgen
+python3 scripts/quality/hot_work.py run --bin-dir "$trial" --out "$trial/hot" \
+  --scenario hot --rate 5000 --seconds 3 --redeliver-every 10
+python3 scripts/quality/hot_work.py run --bin-dir "$trial" --out "$trial/mixed" \
+  --scenario mixed --rate 5000 --seconds 3 --redeliver-every 10
+python3 scripts/quality/hot_work.py audit --out "$trial/mixed"
+```
+
+脚本的 `--rate` 表示两个发压进程合计的每秒**唯一事件数**，须能平均分配且各自的重投次数为整数。`--redeliver-every 10` 为额外 10%，`2` 为额外 50%，默认无重投。每个信封 1 KiB，签名异步批次最多 64 条。`hot` 全部落在同一主题。`mixed` 一半落在该主题，另一半每 125 个唯一事件轮换主题，两路都匹配 `hot-signal` 创建规则。工单每分钟最多附加 120 条，超限仍逐条留存决策。根据资源余量增加 `--seconds`，每轮使用新的 `--out`。
+
+`--workers` 指**每个服务副本**的收件箱 Worker 数量，可取 1 到 32，默认 3。对照试验只改这一项，另建输出目录，检查 `profile.psv` 中关联组行锁和领取查询的调用次数、耗时与共享块命中数。减少并发可能降低同键争用，也可能影响独立工单的吞吐。
+
+临时库保留持久性设置，使用 1 GiB 共享缓存、2 GiB WAL 软上限、LZ4 压缩和下文的自动清理参数。脚本启动前按事件数预估空间，运行中监测磁盘、交换空间和服务及发压进程的内存。可用空间低于 8 GiB 时中止。单机压力测试会使用本机 CPU 和 I/O，请在专用环境运行。
+
+可传 `--pilot <已核验目录>` 校准空间预算。要求至少 5 万个唯一键通过核验，二进制、服务配置、场景和重投参数相同。按该轮数据库增长和证据大小估算每键占用，增加 35% 余量并按每键至少 4 KiB 计算，另为 WAL 和临时文件预留 3 GiB。查看 `disk.json` 中的预算和参考轮摘要。预算无法保证高峰用量，校准后仍执行运行期保护。
+
+检查 `plan.json` 中的源键与主题清单摘要、`conditions.json` 中的二进制摘要和环境、`result.json` 中的逐键核验结果。两份压缩 JSONL 保留每次投递，`events.tsv.gz` 和 `export.sql` 记录独立数据库核验。脚本核对回执、规则版本、决策、候选工单、关联命中次数、时间线和唤醒引用，分别统计决策引用与包含调度通知的全部 Outbox，并要求动作、工具效果和 Run 均为零。
+
+`controls.sql` 按工单时间线的 `occurred_at` 计算滚动 60 秒内的最大附加数与限流标记数，分别要求不超过 120 和 1。跨分钟的场景允许后续窗口继续附加。核对查询超时为 30 秒。文件摘要供 `audit` 离线复核。核验不完整、漏发、确认失败、指标缺样或不一致时进程非零退出。
+
+`windows` 按各进程计划时刻每 10 秒分组，`db_ms` 从收件箱接收时间算到决策记录时间。检查 `unique.written_in_window` 和 `counts.written_after_window` 以区分计划窗口吞吐与最终完成量。`ok` 仅表示本轮回执、对账与指标检查通过。需单独检查持续时间、P95、P99、窗口外写完数及跨进程时钟误差。该环境仅覆盖单机、单租户、同来源的普通信号创建规则，不能替代完整阶梯、跨租户、多故障域或有序告警验收。
 
 ## 积压抓取与升级
 
