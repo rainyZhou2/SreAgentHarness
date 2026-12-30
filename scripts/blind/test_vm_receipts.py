@@ -44,3 +44,15 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             receipts.submit(Client("https://outside", "test"), sql, self.key)
         sql.assert_not_called()
+
+    def test_after_dedup_requires_original_receipt_and_unchanged_timeline(self):
+        first = dict(id="wake", attempts=1, published=False, status="WAITING", timeline="first", actions=0)
+        second = dict(first, published=True, attempts=3)
+        receipts.verify_replay(first, second, 301)
+        for previous, latest, interval in [(first, second, 120), (dict(first, published=True), second, 301),
+                                           (first, dict(second, attempts=1), 301),
+                                           (first, dict(second, timeline="changed"), 301),
+                                           (first, dict(second, id="new"), 301),
+                                           (first, dict(second, actions=1), 301)]:
+            with self.assertRaises(RuntimeError):
+                receipts.verify_replay(previous, latest, interval)

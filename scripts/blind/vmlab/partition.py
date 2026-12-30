@@ -91,6 +91,16 @@ def partition(release, report):
     require(min(report["routes"].values()) >= 2, "missing routes")
     report["probe_before"] = until("probe replication", probe_ready, 40)
     report["outbox_before"] = receipts.backlog(release.sql)
+    replay = secrets.token_hex(16)
+    report["replay"] = receipts.interrupt_mark(release, client, replay)
+    def acknowledged():
+        current = snapshot()
+        if current:
+            stream = current["HARNESS_WORKS"]
+            if stream["seq"] > report["before"]["HARNESS_WORKS"]["seq"] and stream["ack"] == stream["seq"]:
+                return current
+
+    report["before_cut"] = until("initial work acknowledgement", acknowledged, 12)
     with ExitStack() as rules:
         report["started"] = time.time()
         start = time.monotonic()
@@ -119,12 +129,14 @@ def partition(release, report):
                 break
             time.sleep(min(15, remaining))
         require(row["attempts"] > 0, "work publication was never attempted")
+        report["replay"]["isolated"] = receipts.wake(release.sql, replay)
+        require(not report["replay"]["isolated"]["published"], "work marker recovered before isolation")
         require(not any(route_counts().values()), "unstable partition")
     report["restored"] = time.time()
     report["probe_after"] = until("probe recovery", probe_ready, 90)
     report["readback"] = probe("recover")
     report["fresh"] = receipts.submit(client, release.sql, fresh)
-    for name, key in (("old_wake", queued), ("new_wake", fresh)):
+    for name, key in (("old_wake", queued), ("new_wake", fresh), ("replayed_wake", replay)):
         report[name] = until(name, lambda: receipts.completed(release.sql, key), 100)
     require(report["old_wake"]["id"] == row["id"], "unknown pending notification")
 
@@ -133,7 +145,7 @@ def partition(release, report):
         if not current:
             return None
         stream = current["HARNESS_WORKS"]
-        if (stream["seq"] >= report["before"]["HARNESS_WORKS"]["seq"] + 2
+        if (stream["seq"] >= report["before_cut"]["HARNESS_WORKS"]["seq"] + 3
                 and stream["ack"] == stream["seq"] and stream["pending"] == 0):
             queues = receipts.backlog(release.sql)
             if not any(q["pending"] for q in queues.values()):
@@ -141,6 +153,8 @@ def partition(release, report):
                 return current
 
     report["after"] = until("quorum recovery", drained, 90)
+    receipts.verify_replay(report["replay"]["first"], receipts.wake(release.sql, replay),
+                           report["samples"][-1]["at"] - report["replay"]["observed"])
     for name, state in report["before"].items():
         current = report["after"][name]
         require(current["seq"] >= state["seq"] and current["ack"] >= state["ack"], "position regressed")
