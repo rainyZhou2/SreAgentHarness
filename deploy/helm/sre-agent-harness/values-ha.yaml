@@ -11,6 +11,7 @@ metrics:
 databaseBudget:
   maxConnections: 160
   reserved: 44
+  criticalReserved: 1
 artifactBackend: s3
 artifactClaim: ""
 runtimeConfigKey: config.yaml

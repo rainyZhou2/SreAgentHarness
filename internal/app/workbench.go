@@ -480,7 +480,7 @@ func openControlPlane(ctx context.Context, getenv func(string) string) (*cpsql.S
 	if err != nil {
 		return nil, nil, err
 	}
-	store := settings.control(pool)
+	store := settings.control(pool, nil)
 	return store, func() { store.Close(); pool.Close() }, nil
 }
 
@@ -536,7 +536,7 @@ func workBenchLoad(ctx context.Context, kind string, opt workbench.LoadOptions, 
 			return 2
 		}
 		defer pool.Close()
-		store = settings.control(pool)
+		store = settings.control(pool, nil)
 		defer store.Close()
 	default:
 		fmt.Fprintln(stderr, "work-bench: -store must be sqlite or postgres")

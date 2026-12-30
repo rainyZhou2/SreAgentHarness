@@ -17,6 +17,7 @@ databaseBudget:
   api: 8
   worker: 12
   scheduler: 6
+  criticalReserved: 0
 runtimeSecret: harness-runtime
 # Optional runtimeSecret keys mounted read-only as /auth/<key>.
 runtimeConfigKey: ""

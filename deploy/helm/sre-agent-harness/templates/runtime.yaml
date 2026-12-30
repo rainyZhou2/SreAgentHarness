@@ -95,6 +95,9 @@ spec:
           env:
             {{- if $.Values.databaseBudget.maxConnections }}
             - {name: HARNESS_DB_POOL_MAX, value: {{ index $.Values.databaseBudget $role | quote }}}
+            {{- if and (eq $role "scheduler") $.Values.databaseBudget.criticalReserved }}
+            - {name: HARNESS_DB_CRITICAL_RESERVED, value: {{ $.Values.databaseBudget.criticalReserved | quote }}}
+            {{- end }}
             {{- end }}
             - name: HARNESS_DATABASE_URL
               valueFrom:

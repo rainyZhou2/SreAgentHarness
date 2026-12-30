@@ -199,6 +199,10 @@ func Run(ctx context.Context, mode string, getenv func(string) string, log *slog
 	if mode == "adopt-baseline" {
 		pcfg.MaxConns, pcfg.MinConns, pcfg.MinIdleConns = 1, 0, 0
 	}
+	reserved, err := db.splitWriter(pcfg, mode)
+	if err != nil {
+		return err
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, pcfg)
 	if err != nil {
 		return err
@@ -228,7 +232,15 @@ func Run(ctx context.Context, mode string, getenv func(string) string, log *slog
 			return fmt.Errorf("database schema is %q, expected %q", v, workengine.ExpectedSchema())
 		}
 	}
-	a, err := build(ctx, mode, e, pool, log, db)
+	var critical *pgxpool.Pool
+	if reserved != nil {
+		critical, err = pgxpool.NewWithConfig(ctx, reserved)
+		if err != nil {
+			return fmt.Errorf("create critical writer: %w", err)
+		}
+		defer critical.Close()
+	}
+	a, err := build(ctx, mode, e, pool, critical, log, db)
 	if err != nil {
 		return err
 	}
@@ -266,10 +278,13 @@ func Build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	if err != nil {
 		return nil, err
 	}
-	return build(ctx, mode, e, pool, log, db)
+	if db.criticalReserved != 0 {
+		return nil, errors.New("HARNESS_DB_CRITICAL_RESERVED requires runtime-owned database pools")
+	}
+	return build(ctx, mode, e, pool, nil, log, db)
 }
 
-func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slog.Logger, db databaseSettings) (a *App, err error) {
+func build(ctx context.Context, mode string, e Env, pool, critical *pgxpool.Pool, log *slog.Logger, db databaseSettings) (a *App, err error) {
 	if pool == nil {
 		return nil, errors.New("security requires a PostgreSQL pool")
 	}
@@ -286,7 +301,10 @@ func build(ctx context.Context, mode string, e Env, pool *pgxpool.Pool, log *slo
 	metrics := obs.NewMetrics()
 	pgmetrics.Pool(metrics.Reg, pool)
 	h := plugin.NewHost(mode, log)
-	control := db.control(pool)
+	if critical != nil {
+		pgmetrics.CriticalPool(metrics.Reg, critical)
+	}
+	control := db.control(pool, critical)
 	h.Provide("inventory", control.Inventory())
 	h.OnClose(func(context.Context) error { return control.Close() })
 	defer func() {

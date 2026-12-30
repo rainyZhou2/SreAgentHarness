@@ -8,6 +8,9 @@
 
 {{- define "harness.validate" -}}
 {{- $budget := .Values.databaseBudget -}}
+{{- if and $budget.criticalReserved (or (not $budget.maxConnections) (ge (int $budget.criticalReserved) (int $budget.scheduler))) -}}
+{{- fail "criticalReserved requires an explicit database budget and at least one ordinary scheduler connection" -}}
+{{- end -}}
 {{- $required := int64 $budget.reserved -}}
 {{- range $role, $count := .Values.replicas -}}
 {{- if and $.Values.zoneSpread (lt (int $count) 3) -}}

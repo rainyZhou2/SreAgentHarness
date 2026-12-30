@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"go-sre-harness/internal/action"
+	"go-sre-harness/internal/admission"
 	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/dataguard"
@@ -187,6 +188,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 // runQueue keeps up to the queue's concurrency Works in flight; a slow Work
 // holds one slot of its own queue only.
 func (o *Orchestrator) runQueue(ctx context.Context, q work.Queue) {
+	ctx = queueContext(ctx, q)
 	o.initWake()
 	lim := o.limit(q)
 	slots := make(chan struct{}, lim.Concurrency)
@@ -229,6 +231,13 @@ func (o *Orchestrator) runQueue(ctx context.Context, q work.Queue) {
 	}
 }
 
+func queueContext(ctx context.Context, q work.Queue) context.Context {
+	if q == work.QueueCritical {
+		return admission.WithCriticalWork(ctx)
+	}
+	return ctx
+}
+
 // Tick claims due Works of every queue once (most urgent first) and
 // processes them, each queue within its own concurrency; it returns how
 // many were claimed. Run is the production loop; Tick serves tests, the
@@ -239,7 +248,8 @@ func (o *Orchestrator) Tick(ctx context.Context) (int, error) {
 	total := 0
 	for _, q := range work.Queues {
 		lim := o.limit(q)
-		works, err := o.Store.ClaimQueue(ctx, o.Owner, q, o.now(), o.Lease, lim.Batch)
+		lane := queueContext(ctx, q)
+		works, err := o.Store.ClaimQueue(lane, o.Owner, q, o.now(), o.Lease, lim.Batch)
 		if err != nil {
 			wg.Wait()
 			return total, err
@@ -253,7 +263,7 @@ func (o *Orchestrator) Tick(ctx context.Context) (int, error) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				o.process(ctx, w)
+				o.process(lane, w)
 			}(w)
 		}
 	}

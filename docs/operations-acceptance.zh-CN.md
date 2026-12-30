@@ -21,6 +21,12 @@ helm template check "$chart" -f "$chart/values-ha.yaml"
 
 每个角色预留一台滚动新增副本，每个进程再计入一条独立安全通知连接。启用预算后，最低连接数为 `reserved + Σ((replicas + 1) × (poolMax + 1))`。配置文件中的 160 来自 44 个预留和 116 个运行连接，需按现场调整。外部连接、迁移、终止中的旧实例、并行发布和额外副本由预留覆盖。在失去一个区的情况下用已有容量验证关键流量。默认 `maxConnections=0` 不覆盖已有设置。启用后向每个进程传入 `HARNESS_DB_POOL_MAX`，它只能收窄原连接池上限。连接池最小连接数过大时启动失败。
 
+### 关键工单的连接预留
+
+`databaseBudget.criticalReserved` 只向 Scheduler 传入 `HARNESS_DB_CRITICAL_RESERVED`，默认 0。HA 配置从每进程的 6 个连接中划出 1 个，普通池剩 5 个。实际总上限取 DSN 和角色预算的较小值。普通池至少保留 1 个连接，并满足 DSN 的最小连接和最小空闲数。配置冲突时启动失败。直接运行 `all` 或 `scheduler` 也可设置该变量，嵌入式调用方自行提供连接池时不支持拆分。
+
+调度器按已授权的 `critical-mitigation` 队列选择独立写池，覆盖领取和本次处理中的控制面 SQL。两个池使用相同写主检查和租户会话设置，不互相借用。模型执行、内核存储、外部调用、数据库行锁和数据库本身仍可能限制处置速度。检查 `harness_db_critical_pool_connections`、`harness_db_critical_pool_limit`、`harness_db_critical_pool_wait_seconds` 和 `harness_db_critical_pool_canceled_acquires`，同时关注普通池等待与领取延迟。回退时把预留改成 0 并滚动重启，无需迁移。
+
 ## 派发隔离
 
 1. 由独立控制者持有投影更新权限。0058 建立单行 `dispatch_epochs`，默认代次 1、未冻结、未指定地域。0059 收回通过默认表权限下发给非所有者的写权限。运行身份只读此表，不得继承所有者或控制者权限。不要在迁移后对所有表重新批量授予写权限。0060 为非空租约增加部分索引，普通建索引会等待表锁并阻塞并发写入，需安排维护窗。

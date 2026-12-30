@@ -30,10 +30,15 @@ expect(ha, {"topologyKey: topology.kubernetes.io/zone": 3, "minDomains: 3": 3,
             "whenUnsatisfiable: DoNotSchedule": 6, "nodeTaintsPolicy: Honor": 6,
             'name: HARNESS_DB_POOL_MAX, value: "8"': 1, 'name: HARNESS_DB_POOL_MAX, value: "12"': 1,
             'name: HARNESS_DB_POOL_MAX, value: "6"': 1, 'name: HARNESS_ACTIONS_ENABLED, value: "false"': 3,
+            'name: HARNESS_DB_CRITICAL_RESERVED, value: "1"': 1,
             'name: HARNESS_JETSTREAM_REPLICAS, value: "3"': 3, "persistentVolumeClaim:": 0})
 render({"zoneSpread": True}, reject=True)
 render({"databaseBudget": {"maxConnections": 119}}, reject=True)
 render({"databaseBudget": {"worker": 0}}, reject=True)
+render({"databaseBudget": {"criticalReserved": 1}}, reject=True)
+render({"databaseBudget": {"maxConnections": 160, "criticalReserved": 6}}, reject=True)
+render({"databaseBudget": {"maxConnections": 160, "criticalReserved": -1}}, reject=True)
+expect(defaults, {"HARNESS_DB_CRITICAL_RESERVED": 0})
 expect(defaults, {"HARNESS_DB_POOL_MAX": 0, "topologyKey: topology.kubernetes.io/zone": 0})
 expect(render({"strictSpread": True}), {"whenUnsatisfiable: DoNotSchedule": 3, "nodeTaintsPolicy: Honor": 3})
 expect(defaults, {"whenUnsatisfiable: ScheduleAnyway": 3})

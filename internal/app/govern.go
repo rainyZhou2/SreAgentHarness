@@ -371,7 +371,7 @@ func doctor(ctx context.Context, cfg File, e Env, flags workengine.Flags, which 
 		if err != nil {
 			add("db", errors.New("the database writer is not reachable with the configured URL"), "", "check HARNESS_DATABASE_URL, writer role and network access")
 		} else {
-			pool, store = p, settings.control(p)
+			pool, store = p, settings.control(p, nil)
 			defer store.Close()
 			if want["db"] {
 				add("db", nil, "connected to writer", "")

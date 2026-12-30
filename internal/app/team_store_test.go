@@ -169,7 +169,7 @@ func TestTeamPoolSaturationAndCleanup(t *testing.T) {
 	if _, err := settings.writer("postgres://invalid:bad%zz@localhost/db"); err == nil || strings.Contains(err.Error(), "bad%zz") {
 		t.Fatal("invalid database URL not redacted")
 	}
-	store := settings.control(pool)
+	store := settings.control(pool, nil)
 	if store.LockTimeout != 350*time.Millisecond || store.StatementTimeout != 4*time.Second || store.TxRetries != -1 {
 		t.Fatal("control plane missed overrides")
 	}

@@ -45,16 +45,24 @@ func Recovery(reg *obs.Registry, runs func(context.Context) (int64, float64, err
 }
 
 func Pool(reg *obs.Registry, pool *pgxpool.Pool) {
-	reg.Collect("harness_db_pool_connections", "PostgreSQL connections per process.", func(_ context.Context, emit func(string, map[string]string, float64)) {
+	collectPool(reg, pool, "harness_db_pool_")
+}
+
+func CriticalPool(reg *obs.Registry, pool *pgxpool.Pool) {
+	collectPool(reg, pool, "harness_db_critical_pool_")
+}
+
+func collectPool(reg *obs.Registry, pool *pgxpool.Pool, prefix string) {
+	reg.Collect(prefix+"connections", "PostgreSQL connections per process.", func(_ context.Context, emit func(string, map[string]string, float64)) {
 		stat := pool.Stat()
-		emit("harness_db_pool_connections", map[string]string{"state": "acquired"}, float64(stat.AcquiredConns()))
-		emit("harness_db_pool_connections", map[string]string{"state": "idle"}, float64(stat.IdleConns()))
-		emit("harness_db_pool_connections", map[string]string{"state": "constructing"}, float64(stat.ConstructingConns()))
-		emit("harness_db_pool_limit", nil, float64(stat.MaxConns()))
-		emit("harness_db_pool_canceled_acquires", nil, float64(stat.CanceledAcquireCount()))
-		emit("harness_db_pool_wait_seconds", nil, stat.EmptyAcquireWaitTime().Seconds())
+		emit(prefix+"connections", map[string]string{"state": "acquired"}, float64(stat.AcquiredConns()))
+		emit(prefix+"connections", map[string]string{"state": "idle"}, float64(stat.IdleConns()))
+		emit(prefix+"connections", map[string]string{"state": "constructing"}, float64(stat.ConstructingConns()))
+		emit(prefix+"limit", nil, float64(stat.MaxConns()))
+		emit(prefix+"canceled_acquires", nil, float64(stat.CanceledAcquireCount()))
+		emit(prefix+"wait_seconds", nil, stat.EmptyAcquireWaitTime().Seconds())
 	})
-	reg.Describe("harness_db_pool_limit", "Maximum PostgreSQL connections per process.")
-	reg.Describe("harness_db_pool_canceled_acquires", "Pool acquisitions canceled since process start.")
-	reg.Describe("harness_db_pool_wait_seconds", "Cumulative time waiting for a free database connection.")
+	reg.Describe(prefix+"limit", "Maximum PostgreSQL connections per process.")
+	reg.Describe(prefix+"canceled_acquires", "Pool acquisitions canceled since process start.")
+	reg.Describe(prefix+"wait_seconds", "Cumulative time waiting for a free database connection.")
 }

@@ -26,6 +26,7 @@ type databaseSettings struct {
 	admissionTimeout      time.Duration
 	admissionLimit        int
 	poolMax               int32
+	criticalReserved      int32
 }
 
 func databaseConfig(e Env) (databaseSettings, error) {
@@ -36,6 +37,13 @@ func databaseConfig(e Env) (databaseSettings, error) {
 			return databaseSettings{}, errors.New("HARNESS_DB_POOL_MAX must be between 1 and 65535")
 		}
 		cfg.poolMax = int32(n)
+	}
+	if raw := e("HARNESS_DB_CRITICAL_RESERVED"); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 16)
+		if err != nil {
+			return databaseSettings{}, errors.New("HARNESS_DB_CRITICAL_RESERVED must be between 0 and 65535")
+		}
+		cfg.criticalReserved = int32(n)
 	}
 	if raw := e("HARNESS_DB_ADMISSION_TIMEOUT"); raw != "" {
 		d, err := time.ParseDuration(raw)
@@ -121,8 +129,25 @@ func (d databaseSettings) writer(url string) (*pgxpool.Config, error) {
 	return cfg, nil
 }
 
-func (d databaseSettings) control(pool *pgxpool.Pool) *cpsql.Store {
-	store := cpsql.OpenPostgres(pgdriver.Wrap(pool))
+func (d databaseSettings) splitWriter(cfg *pgxpool.Config, mode string) (*pgxpool.Config, error) {
+	if d.criticalReserved == 0 || mode == "migrate" || mode == "adopt-baseline" {
+		return nil, nil
+	}
+	if mode != "all" && mode != "scheduler" {
+		return nil, errors.New("HARNESS_DB_CRITICAL_RESERVED requires scheduler or all mode")
+	}
+	ordinary := cfg.MaxConns - d.criticalReserved
+	if ordinary < max(1, cfg.MinConns, cfg.MinIdleConns) {
+		return nil, errors.New("HARNESS_DB_CRITICAL_RESERVED leaves insufficient ordinary connections")
+	}
+	critical := cfg.Copy()
+	critical.MaxConns, critical.MinConns, critical.MinIdleConns = d.criticalReserved, 0, 0
+	cfg.MaxConns = ordinary
+	return critical, nil
+}
+
+func (d databaseSettings) control(pool, critical *pgxpool.Pool) *cpsql.Store {
+	store := cpsql.OpenPostgres(pgdriver.WrapScheduler(pool, critical))
 	store.TxRetries = d.retries
 	if d.lock != 0 {
 		store.LockTimeout = d.lock
