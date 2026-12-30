@@ -6,6 +6,22 @@ import (
 	"time"
 )
 
+// AttachmentWindow is the Work's locked timeline at a single routing instant.
+type AttachmentWindow struct {
+	Limit, Attached int
+	Notified        bool
+}
+
+func (w *AttachmentWindow) Next(ordered bool) (attach, notify bool) {
+	if ordered || w.Attached < w.Limit {
+		w.Attached++
+		return true, false
+	}
+	notify = !w.Notified
+	w.Notified = true
+	return false, notify
+}
+
 type StormSample struct {
 	Source, RuleVersion, EpisodeID, Severity, InboxID string
 	OccurredAt                                        time.Time

@@ -247,14 +247,18 @@ func (in *Ingestor) processClaim(ctx context.Context, rec eventing.Record, first
 	if d.WorkID != "" {
 		sp.SetAttributes(attribute.String("work_id", d.WorkID))
 	}
+	sp.SetAttributes(attribute.String("event.decision", d.Decision))
+	in.recordDecision(d, time.Since(start))
+	return nil
+}
+
+func (in *Ingestor) recordDecision(d eventing.Decision, elapsed time.Duration) {
 	if d.Decision == cpsql.CorrCreated {
 		in.log().Info("work created from event", "tenant", d.TenantID, "work_id", d.WorkID, "rule", d.RuleName, "inbox_id", d.InboxID)
 	}
-	sp.SetAttributes(attribute.String("event.decision", d.Decision))
 	in.Metrics.event(metricDecision(d.Decision))
-	in.Metrics.correlated(metricDecision(d.Decision), time.Since(start))
+	in.Metrics.correlated(metricDecision(d.Decision), elapsed)
 	in.Metrics.decision(d.Basis)
-	return nil
 }
 
 func (in *Ingestor) Sweep(ctx context.Context, age time.Duration, limit int) (int, error) {
@@ -273,29 +277,40 @@ func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, 
 	if err != nil {
 		return 0, err
 	}
-	done, firstRead, err := in.completeObservations(ctx, recs)
-	if done {
-		return len(recs), nil
-	} else if err != nil {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		in.Metrics.event("batch_fallback")
-		in.log().Warn("event batch returning to individual claims", "reason", failureClass(err))
-	}
 	n := 0
 	var failures []error
-	for _, r := range recs {
+	for len(recs) > 0 {
 		if ctx.Err() != nil {
 			return n, errors.Join(append(failures, ctx.Err())...)
 		}
-		read := firstRead
-		firstRead = nil
-		if err := in.processClaim(ctx, r, read); err != nil {
-			failures = append(failures, fmt.Errorf("route inbox %s: %w", r.InboxID, err))
-			continue
+		size, rule := in.batchPrefix(recs)
+		batch := recs[:size]
+		recs = recs[size:]
+		var read *claimTopology
+		if size > 1 {
+			done, firstRead, err := in.completeBatch(ctx, batch, rule)
+			if done {
+				n += size
+				continue
+			}
+			read = firstRead
+			if err != nil && ctx.Err() == nil {
+				in.Metrics.event("batch_fallback")
+				in.log().Warn("event batch returning to individual claims", "reason", failureClass(err))
+			}
 		}
-		n++
+		for _, r := range batch {
+			if ctx.Err() != nil {
+				return n, errors.Join(append(failures, ctx.Err())...)
+			}
+			err := in.processClaim(ctx, r, read)
+			read = nil
+			if err != nil {
+				failures = append(failures, fmt.Errorf("route inbox %s: %w", r.InboxID, err))
+				continue
+			}
+			n++
+		}
 	}
 	return n, errors.Join(failures...)
 }

@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"go-sre-harness/internal/continuous"
 	"go-sre-harness/internal/cpkit"
+	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/outcome"
 	"go-sre-harness/internal/quota"
 	"go-sre-harness/internal/work"
@@ -131,16 +133,20 @@ func (s *Store) insertSubject(ctx context.Context, tx *sql.Tx, tenant, workID st
 // appendEvents writes events with consecutive sequence numbers after
 // w.LastSeq and advances it (the caller saves the row).
 func (s *Store) appendEvents(ctx context.Context, tx *sql.Tx, w *work.Work, actorType, actorID string, now time.Time, evs []work.NewEvent) error {
-	for _, e := range evs {
-		w.LastSeq++
-		payload := js(e.Payload)
-		if p, ok := payload.(string); ok && len(p) > 64<<10 {
-			payload = js(map[string]any{"truncated": true, "bytes": len(p)})
+	const insert = `INSERT INTO work_events (tenant_id, work_id, event_seq, event_id, type,
+		actor_type, actor_id, causation_id, correlation_id, correlation_key, payload, occurred_at, received_at) VALUES `
+	for batch := range slices.Chunk(evs, eventing.MaxBatch) {
+		args := make([]any, 0, 13*len(batch))
+		for _, e := range batch {
+			w.LastSeq++
+			payload := js(e.Payload)
+			if p, ok := payload.(string); ok && len(p) > 64<<10 {
+				payload = js(map[string]any{"truncated": true, "bytes": len(p)})
+			}
+			args = append(args, w.TenantID, w.ID, w.LastSeq, cpkit.NewID(), e.Type, actorType, nullStr(actorID), nullStr(e.CausationID),
+				nullStr(e.CorrelationID), nullStr(e.CorrelationKey), payload, s.t(now), s.t(now))
 		}
-		if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO work_events (tenant_id, work_id, event_seq, event_id, type,
-			actor_type, actor_id, causation_id, correlation_id, correlation_key, payload, occurred_at, received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`),
-			w.TenantID, w.ID, w.LastSeq, cpkit.NewID(), e.Type, actorType, nullStr(actorID), nullStr(e.CausationID),
-			nullStr(e.CorrelationID), nullStr(e.CorrelationKey), payload, s.t(now), s.t(now)); err != nil {
+		if err := s.insertEventRows(ctx, tx, insert, len(batch), args); err != nil {
 			return err
 		}
 	}

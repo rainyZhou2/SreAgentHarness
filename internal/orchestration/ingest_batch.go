@@ -15,6 +15,7 @@ import (
 	"go-sre-harness/internal/impact"
 	"go-sre-harness/internal/obs"
 	"go-sre-harness/internal/store/cpsql"
+	"go-sre-harness/internal/work"
 )
 
 func (in *Ingestor) AcceptBatch(ctx context.Context, events []eventing.Envelope) ([]eventing.Admission, error) {
@@ -89,48 +90,102 @@ type claimTopology struct {
 	err       error
 }
 
-func (in *Ingestor) completeObservations(ctx context.Context, claims []eventing.Record) (bool, *claimTopology, error) {
-	if len(claims) < 2 || len(claims) > eventing.MaxBatch || in.Changes != nil && in.Changes != in.Store {
-		return false, nil, nil
+// Only adjacent deliveries can share a transaction. Never move an event
+// around an ordered transition or a different rule, source or subject.
+func (in *Ingestor) batchPrefix(claims []eventing.Record) (int, eventing.Rule) {
+	if len(claims) < 2 || in.Changes != nil && in.Changes != in.Store {
+		return 1, eventing.Rule{}
 	}
-	first := claims[0].Envelope
-	policy := in.Sources[first.Source]
-	for _, claim := range claims {
+	first := claims[0]
+	policy := in.Sources[first.Envelope.Source]
+	rule, matched := in.Router.Route(&first.Envelope)
+	version, group := eventing.UnmatchedVersion, ""
+	if matched {
+		if rule.Action == eventing.ActionIgnore || rule.Key == eventing.KeySymptom || rule.Lookback != 0 {
+			return 1, rule
+		}
+		version, group = rule.Version(), rule.WorkGroup(&first.Envelope)
+	}
+	n := 0
+	for _, claim := range claims[:min(len(claims), eventing.MaxBatch)] {
 		e := claim.Envelope
-		if e.Source != first.Source || e.TenantID != first.TenantID || e.SubjectRef != first.SubjectRef ||
+		if e.Source != first.Envelope.Source || e.TenantID != first.Envelope.TenantID || e.SubjectRef != first.Envelope.SubjectRef ||
 			e.PayloadStored || e.Trigger || e.ExpiresAt != nil || strings.HasPrefix(e.Source, triggerSource) ||
-			!policy.AllowsType(e.Type) || alerting.SupportedEvent(e) || claim.CanonicalDigest == "" ||
-			claim.RoutingVersion != eventing.UnmatchedVersion || in.Router.VersionFor(e) != eventing.UnmatchedVersion {
-			return false, nil, nil
+			!policy.AllowsType(e.Type) || alerting.SupportedEvent(e) || claim.CanonicalDigest == "" || claim.RoutingVersion != version {
+			break
 		}
 		if _, change := impact.FromEvent(e); change {
-			return false, nil, nil
+			break
 		}
+		current, ok := in.Router.Route(&e)
+		if matched != ok || matched && (current.Name != rule.Name || e.Type != first.Envelope.Type || rule.WorkGroup(&e) != group) {
+			break
+		}
+		n++
 	}
+	return max(n, 1), rule
+}
+
+func (in *Ingestor) completeBatch(ctx context.Context, claims []eventing.Record, rule eventing.Rule) (bool, *claimTopology, error) {
 	start := time.Now()
 	op, stop := context.WithTimeout(ctx, 20*time.Second)
 	defer stop()
-	op, span := obs.Tracer().Start(op, "event.correlate.observations", trace.WithAttributes(attribute.Int("event.count", len(claims))))
+	route := "observations"
+	if rule.Name != "" {
+		route = "work"
+	}
+	op, span := obs.Tracer().Start(op, "event.correlate."+route, trace.WithAttributes(attribute.Int("event.count", len(claims))))
 	defer span.End()
-	neighbors, err := in.prepare(op, &claims[0])
+	first := claims[0]
+	router := in.Router
+	neighbors, err := in.prepare(op, &first)
 	firstRead := &claimTopology{neighbors: neighbors, err: err}
 	if err != nil || len(neighbors) != 0 {
 		return false, firstRead, nil
 	}
-	now := in.Clock.Now()
-	decisions := make([]eventing.Decision, len(claims))
-	for i, claim := range claims {
-		d := eventing.Decision{TenantID: first.TenantID, InboxID: claim.InboxID, Basis: "none", At: now, Late: policy.Late(&claim.Envelope, now)}
-		d.Decision = noRuleDecision(&d)
-		decisions[i] = d
+	if in.Router != router {
+		return false, firstRead, eventing.ErrRuleChanged
 	}
-	done, err := in.Store.CompleteIgnored(op, claims, decisions)
-	if done {
-		for _, d := range decisions {
-			in.Metrics.event(d.Decision)
-			in.Metrics.correlated(d.Decision, time.Since(start))
-			in.Metrics.decision(d.Basis)
+	now := in.Clock.Now()
+	policy := in.Sources[first.Envelope.Source]
+	var decisions []eventing.Decision
+	if rule.Name != "" {
+		for _, c := range claims {
+			if !policy.AllowsType(c.Envelope.Type) || policy.Late(&c.Envelope, now) {
+				return false, firstRead, nil
+			}
+		}
+		var create *work.NewWork
+		if rule.Action == eventing.ActionCreate {
+			n, err := in.newWork(rule, first)
+			if err != nil || n.Template.RequireMachineSuccess && n.Goal.Success == nil {
+				return false, firstRead, err
+			}
+			create = &n
+		}
+		decisions, err = in.Store.CompleteCorrelated(op, claims, rule, create, now)
+		if err != nil || len(decisions) == 0 {
+			return false, firstRead, err
+		}
+		if decisions[0].WorkID != "" {
+			span.SetAttributes(attribute.String("work_id", decisions[0].WorkID))
+		}
+	} else {
+		decisions = make([]eventing.Decision, len(claims))
+		for i, claim := range claims {
+			d := eventing.Decision{TenantID: first.Envelope.TenantID, InboxID: claim.InboxID, Basis: "none", At: now, Late: policy.Late(&claim.Envelope, now)}
+			d.Decision = noRuleDecision(&d)
+			decisions[i] = d
+		}
+		if done, err := in.Store.CompleteIgnored(op, claims, decisions); !done || err != nil {
+			return false, firstRead, err
 		}
 	}
-	return done, firstRead, err
+	if in.Metrics != nil {
+		in.Metrics.batchSize.Observe(float64(len(decisions)), route)
+	}
+	for _, d := range decisions {
+		in.recordDecision(d, time.Since(start))
+	}
+	return true, nil, nil
 }

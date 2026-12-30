@@ -185,23 +185,24 @@ type CorrelateRequest struct {
 // A group whose Work closed, or whose window lapsed, starts a new Work.
 func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work, string, error) {
 	for range 4 {
-		w, d, err := s.correlateOnce(ctx, req)
+		w, decisions, err := s.correlateOnce(ctx, []CorrelateRequest{req})
 		if !errors.Is(err, errRetryCreate) || s.eventTx != nil {
-			return w, d, err
+			return w, decisions[0], err
 		}
 	}
 	return work.Work{}, "", work.ErrVersionConflict
 }
 
-func (s *Store) correlateOnce(ctx context.Context, req CorrelateRequest) (work.Work, string, error) {
+func (s *Store) correlateOnce(ctx context.Context, requests []CorrelateRequest) (work.Work, []string, error) {
+	req := requests[0]
 	now := req.Now
 	if now.IsZero() {
 		now = s.now()
 	}
 	var out work.Work
-	var decision string
+	decisions := make([]string, len(requests))
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		decision = ""
+		clear(decisions)
 		var workID string
 		var exp ts
 		var rawStorm jb
@@ -230,44 +231,11 @@ func (s *Store) correlateOnce(ctx context.Context, req CorrelateRequest) (work.W
 						s.eventTx.storm = storm
 					}
 				}
-				// Storm guard (RFC §20.3 max_event_rate): past the rate, the
-				// event stays linked through the inbox and the correlation
-				// count, but neither grows the timeline nor wakes the Work;
-				// one work.events_throttled marks each throttled minute.
-				attached, throttled, err := s.recentAttachments(ctx, tx, w, now.Add(-time.Minute))
-				if err != nil {
+				if err := s.attachGroup(ctx, tx, &w, now, requests, decisions, ordered); err != nil {
 					return err
 				}
-				evs := []work.NewEvent{{Type: "work.event_attached", CausationID: req.EventID, CorrelationID: req.CorrelationID, CorrelationKey: req.CorrelationKey, Payload: req.Payload}}
-				decision = CorrAttached
-				if lim := w.Template.Limits.EventRate(); attached >= lim && !ordered {
-					decision, evs = CorrThrottled, nil
-					if !throttled {
-						evs = []work.NewEvent{{Type: "work.events_throttled", CausationID: req.EventID,
-							Payload: map[string]any{"max_event_rate": lim, "window": "1m"}}}
-					}
-				}
-				if len(evs) > 0 {
-					if err := s.appendEvents(ctx, tx, &w, "system", "correlator", now, evs); err != nil {
-						return err
-					}
-					wake := any(s.t(now))
-					if decision == CorrThrottled {
-						wake = nil
-					}
-					if _, err := tx.ExecContext(ctx, s.q(`UPDATE agent_works SET last_event_seq=?, wake_at=coalesce(?, wake_at),
-						version=version+1, updated_at=? WHERE tenant_id=? AND id=?`), w.LastSeq, wake, s.t(now), w.TenantID, w.ID); err != nil {
-						return err
-					}
-					w.Version++
-					if decision == CorrAttached {
-						if err := s.enqueueWorkWake(ctx, tx, w.TenantID, w.ID, now); err != nil {
-							return err
-						}
-					}
-				}
-				if _, err := tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET hits=hits+1, last_seen=?, expires_at=?,storm=?
-					WHERE tenant_id=? AND group_key=?`), s.t(now), s.t(now.Add(req.Window)), js(storm), req.TenantID, req.GroupKey); err != nil {
+				if err := eventUpdated(tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET hits=hits+?, last_seen=?, expires_at=?,storm=?
+					WHERE tenant_id=? AND group_key=?`), len(requests), s.t(now), s.t(now.Add(req.Window)), js(storm), req.TenantID, req.GroupKey)); err != nil {
 					return err
 				}
 				out = w
@@ -282,12 +250,14 @@ func (s *Store) correlateOnce(ctx context.Context, req CorrelateRequest) (work.W
 					WHERE tenant_id=? AND group_key=?`), s.t(now), req.TenantID, req.GroupKey); err != nil {
 					return err
 				}
-				out, decision = w, CorrSuppressedRetry
+				out, decisions[0] = w, CorrSuppressedRetry
 				return nil
 			}
 		}
 		if req.Create == nil {
-			decision = CorrNoWork
+			for i := range decisions {
+				decisions[i] = CorrNoWork
+			}
 			return nil
 		}
 		n := *req.Create
@@ -307,25 +277,68 @@ func (s *Store) correlateOnce(ctx context.Context, req CorrelateRequest) (work.W
 				s.eventTx.storm = initial
 			}
 		}
+		var result sql.Result
 		if existing {
-			_, err = tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET storm=?,work_id=?, rule=?, hits=1, first_seen=?, last_seen=?,
-				expires_at=? WHERE tenant_id=? AND group_key=?`), js(initial), w.ID, req.Rule, s.t(now), s.t(now), s.t(now.Add(req.Window)),
+			result, err = tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET storm=?,work_id=?, rule=?, hits=?, first_seen=?, last_seen=?,
+				expires_at=? WHERE tenant_id=? AND group_key=?`), js(initial), w.ID, req.Rule, len(requests), s.t(now), s.t(now), s.t(now.Add(req.Window)),
 				req.TenantID, req.GroupKey)
 		} else {
-			_, err = tx.ExecContext(ctx, s.q(`INSERT INTO work_correlations (tenant_id, group_key, work_id, rule, hits, first_seen,
-				last_seen, expires_at,storm) VALUES (?,?,?,?,1,?,?,?,?)`), req.TenantID, req.GroupKey, w.ID, req.Rule, s.t(now), s.t(now),
+			result, err = tx.ExecContext(ctx, s.q(`INSERT INTO work_correlations (tenant_id, group_key, work_id, rule, hits, first_seen,
+				last_seen, expires_at,storm) VALUES (?,?,?,?,?,?,?,?,?)`), req.TenantID, req.GroupKey, w.ID, req.Rule, len(requests), s.t(now), s.t(now),
 				s.t(now.Add(req.Window)), js(initial))
 		}
 		if isUnique(err, "") {
 			return errRetryCreate // a concurrent delivery created the group; re-run attaches
 		}
-		if err != nil {
+		if err := eventUpdated(result, err); err != nil {
 			return err
 		}
-		out, decision = w, CorrCreated
-		return nil
+		out, decisions[0] = w, CorrCreated
+		return s.attachGroup(ctx, tx, &out, now, requests[1:], decisions[1:], false)
 	})
-	return out, decision, err
+	return out, decisions, err
+}
+
+func (s *Store) attachGroup(ctx context.Context, tx *sql.Tx, w *work.Work, now time.Time, requests []CorrelateRequest, decisions []string, ordered bool) error {
+	if len(requests) == 0 {
+		return nil
+	}
+	attached, notified, err := s.recentAttachments(ctx, tx, *w, now.Add(-time.Minute))
+	if err != nil {
+		return err
+	}
+	window := eventing.AttachmentWindow{Limit: w.Template.Limits.EventRate(), Attached: attached, Notified: notified}
+	var events []work.NewEvent
+	wakes := 0
+	for i, req := range requests {
+		attach, notify := window.Next(ordered)
+		decisions[i] = CorrThrottled
+		if attach {
+			decisions[i] = CorrAttached
+			wakes++
+			events = append(events, work.NewEvent{Type: "work.event_attached", CausationID: req.EventID,
+				CorrelationID: req.CorrelationID, CorrelationKey: req.CorrelationKey, Payload: req.Payload})
+		} else if notify {
+			events = append(events, work.NewEvent{Type: "work.events_throttled", CausationID: req.EventID,
+				Payload: map[string]any{"max_event_rate": window.Limit, "window": "1m"}})
+		}
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	if err := s.appendEvents(ctx, tx, w, "system", "correlator", now, events); err != nil {
+		return err
+	}
+	var wake any
+	if wakes > 0 {
+		wake = s.t(now)
+		if err := s.enqueueWorkWakes(ctx, tx, w.TenantID, w.ID, now, wakes); err != nil {
+			return err
+		}
+	}
+	w.Version += int64(len(events))
+	return eventUpdated(tx.ExecContext(ctx, s.q(`UPDATE agent_works SET last_event_seq=?, wake_at=coalesce(?, wake_at),
+		version=?, updated_at=? WHERE tenant_id=? AND id=?`), w.LastSeq, wake, w.Version, s.t(now), w.TenantID, w.ID))
 }
 
 // createWorkTx creates a Work inside an existing transaction (no

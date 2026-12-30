@@ -33,6 +33,7 @@ type Metrics struct {
 	workCost       obs.Histogram
 	replans        obs.Counter
 	correlation    obs.Histogram
+	batchSize      obs.Histogram
 	watchLag       obs.Histogram
 	wakeLag        obs.Histogram
 	factStaleness  obs.Histogram
@@ -103,6 +104,8 @@ func NewMetrics(reg *obs.Registry, store *cpsql.Store) *Metrics {
 		replans: reg.Counter("harness_work_replans_total", "Replans by cause (stage_failure, operator, reopen, retry).", "cause"),
 		correlation: reg.Histogram("harness_event_correlation_seconds", "Event routing and correlation latency.",
 			fastBuckets, "decision"),
+		batchSize: reg.Histogram("harness_event_correlation_batch_size", "Events committed per successful routing batch.",
+			[]float64{2, 4, 8, 16, 32, 64}, "route"),
 		watchLag: reg.Histogram("harness_watch_due_lag_seconds", "Delay from a watch being due to its firing.",
 			lagBuckets, "kind"),
 		wakeLag: reg.Histogram("harness_work_wake_lag_seconds", "Delay from a Work's wake time to its processing.",

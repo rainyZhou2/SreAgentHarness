@@ -190,7 +190,7 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		}
 		return "", noRuleDecision(dec), eventing.StateIgnored, nil
 	}
-	group := "rule:" + rule.GroupName() + "|" + rule.GroupKey(&env)
+	group := rule.WorkGroup(&env)
 	if rule.Key == eventing.KeySymptom {
 		if alertProjection == nil {
 			return "", "", "", fmt.Errorf("%w: symptom correlation requires an alert event", eventing.ErrRule)
@@ -202,8 +202,7 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		window = eventing.DefaultWindow
 	}
 	dec.GroupKey, dec.Basis = group, "deterministic"
-	payload := map[string]any{"inbox_id": rec.InboxID, "type": env.Type, "source": env.Source,
-		"subject_ref": env.SubjectRef, "rule": rule.Name}
+	payload := rule.AttachmentPayload(rec)
 	if alertProjection != nil {
 		payload["alert_instance_id"] = alertProjection.Instance.ID
 		payload["alert_episode_id"] = alertProjection.Instance.EpisodeID
@@ -257,11 +256,10 @@ func (in *Ingestor) route(ctx context.Context, rec eventing.Record, dec *eventin
 		} else if related != "" && firedWork == "" {
 			return related, "related", eventing.StateProcessed, nil
 		}
-		dec.Reason = firstNonEmpty(dec.Reason, "the correlation group has no open Work")
+		dec.Reason = firstNonEmpty(dec.Reason, eventing.NoOpenWorkReason)
 		return firedWork, decision, eventing.StateIgnored, nil
 	}
-	dec.Candidates = append(dec.Candidates, eventing.Candidate{WorkID: w.ID, Relation: "same_group", Score: 1, Chosen: true,
-		Reason: "rule " + rule.Name + " keys the event to this Work"})
+	dec.ChooseGroupWork(w.ID)
 	if decision == cpsql.CorrCreated && rule.Lookback > 0 {
 		if err := in.attachPrior(ctx, rule, group, window, rec, now); err != nil {
 			return "", "", "", err
@@ -326,7 +324,7 @@ func (in *Ingestor) attachPrior(ctx context.Context, rule eventing.Rule, group s
 		}
 		pe := p.Envelope
 		pr, ok := in.Router.Route(&pe)
-		if !ok || "rule:"+pr.GroupName()+"|"+pr.GroupKey(&pe) != group {
+		if !ok || pr.WorkGroup(&pe) != group {
 			continue
 		}
 		err := in.Store.AttachPrior(ctx, pr.Version(), cpsql.CorrelateRequest{TenantID: env.TenantID, GroupKey: group,

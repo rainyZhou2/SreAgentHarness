@@ -142,6 +142,16 @@ func (r *Rule) GroupKey(e *Envelope) string {
 	return r.GroupName() + "|" + cpkit.HashBytes([]byte(v))[7:39]
 }
 
+// WorkGroup preserves the persisted prefix shared by live and lookback routing.
+func (r *Rule) WorkGroup(e *Envelope) string {
+	return "rule:" + r.GroupName() + "|" + r.GroupKey(e)
+}
+
+func (r *Rule) AttachmentPayload(rec Record) map[string]any {
+	e := rec.Envelope
+	return map[string]any{"inbox_id": rec.InboxID, "type": e.Type, "source": e.Source, "subject_ref": e.SubjectRef, "rule": r.Name}
+}
+
 // RenderTitle substitutes ${...} placeholders from the event. Unknown
 // placeholders are left empty; nothing is evaluated.
 func (r *Rule) RenderTitle(e *Envelope) string {

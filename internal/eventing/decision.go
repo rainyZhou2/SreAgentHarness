@@ -6,6 +6,8 @@ import (
 	"go-sre-harness/internal/cpkit"
 )
 
+const NoOpenWorkReason = "the correlation group has no open Work"
+
 // Version identifies a rule's content: a recorded decision names the rule
 // version that made it, so a changed rule can be compared and rolled back.
 func (r Rule) Version() string { return cpkit.MustHash(r)[7:19] }
@@ -56,4 +58,10 @@ type Candidate struct {
 	Score    float64 `json:"score"`
 	Chosen   bool    `json:"chosen"`
 	Reason   string  `json:"reason,omitempty"`
+}
+
+func (d *Decision) ChooseGroupWork(id string) {
+	d.WorkID, d.Basis = id, "deterministic"
+	d.Candidates = append(d.Candidates, Candidate{WorkID: id, Relation: "same_group", Score: 1, Chosen: true,
+		Reason: "rule " + d.RuleName + " keys the event to this Work"})
 }
