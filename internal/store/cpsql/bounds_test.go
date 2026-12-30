@@ -151,6 +151,24 @@ func TestCorrelateThrottlesStorms(t *testing.T) {
 		if got.WakeAt == nil || got.WakeAt.After(t0.Add(3*time.Second)) {
 			t.Fatalf("throttled events must not move the wake: %v", got.WakeAt)
 		}
+		for i, at := range []time.Time{t0.Add(-time.Minute), t0.Add(9 * time.Second)} {
+			events := make([]work.NewEvent, 1+i*72)
+			for j := range events {
+				events[j].Type = "work.note"
+			}
+			var err error
+			got, err = s.ApplyWork(ctx, work.Mutation{TenantID: tn, WorkID: w.ID, ExpectedVersion: got.Version,
+				ActorType: "system", ActorID: "audit", Now: at, Events: events})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, d := corr(20+i, t0.Add(10*time.Second)); d != CorrThrottled {
+				t.Errorf("unrelated activity at %v bypassed storm limit: %s", at, d)
+			}
+		}
+		if a, th := count(); a != 3 || th != 1 {
+			t.Fatalf("noisy timeline: attached=%d throttled=%d", a, th)
+		}
 		// A minute later the Work hears events again.
 		if _, d := corr(100, t0.Add(2*time.Minute)); d != CorrAttached {
 			t.Fatalf("after the window: %s", d)

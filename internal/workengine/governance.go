@@ -37,7 +37,7 @@ func govFlags(f Flags) governance.Flags {
 		Preauthorized: f.Preauthorized, ModelMaxDataClass: f.ModelMaxDataClass}
 }
 
-func ExpectedSchema() string { return "0063_inbox_dead_letters" }
+func ExpectedSchema() string { return "0064_correlation_window" }
 
 // GateInput assembles what the governance gate judges.
 func GateInput(d Deployment, f Flags, schema string, capabilities []string, actions []action.Descriptor, metricSources []string,

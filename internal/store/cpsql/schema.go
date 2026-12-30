@@ -50,6 +50,9 @@ var sqliteMigrations = sync.OnceValues(func() ([]sqliteVersion, error) {
 		{version: "0056_inbox_claims", body: sqliteInboxClaims},
 		{version: "0057_inventory", body: sqliteInventorySchema},
 		{version: "0061_inventory_handoff", body: sqliteInventoryHandoff},
+		{version: "0064_correlation_window", body: `CREATE INDEX idx_work_event_window
+ ON work_events (tenant_id, work_id, type, occurred_at)
+ WHERE type='work.event_attached' OR type='work.events_throttled';`},
 	})
 })
 

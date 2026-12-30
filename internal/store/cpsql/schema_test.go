@@ -9,6 +9,24 @@ import (
 	"testing"
 )
 
+func TestSQLiteCorrelationWindowIndex(t *testing.T) {
+	store, err := OpenSQLite(t.TempDir() + "/control.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, kind := range []string{"work.event_attached", "work.events_throttled"} {
+		var id, parent, unused int
+		var plan string
+		err := store.DB().QueryRowContext(t.Context(), `EXPLAIN QUERY PLAN SELECT 1 FROM work_events
+			WHERE tenant_id=? AND work_id=? AND type='`+kind+`' AND occurred_at>=? LIMIT ?`,
+			"t", "w", 1, 120).Scan(&id, &parent, &unused, &plan)
+		if err != nil || !strings.Contains(plan, "idx_work_event_window") {
+			t.Fatalf("%s: plan %s, err %v", kind, plan, err)
+		}
+	}
+}
+
 func TestSQLiteFreshLedgerAndReopen(t *testing.T) {
 	path := t.TempDir() + "/control #1.db"
 	store, err := OpenSQLite(path)
@@ -17,8 +35,8 @@ func TestSQLiteFreshLedgerAndReopen(t *testing.T) {
 	}
 	defer store.Close()
 	var count int
-	if err := store.DB().QueryRow("SELECT count(*) FROM cp_schema_migrations").Scan(&count); err != nil || count != 5 {
-		t.Fatalf("fresh migration count = %d, want 5: %v", count, err)
+	if err := store.DB().QueryRow("SELECT count(*) FROM cp_schema_migrations").Scan(&count); err != nil || count != 6 {
+		t.Fatalf("fresh migration count = %d, want 6: %v", count, err)
 	}
 	var version, checksum string
 	var applied int64
@@ -111,7 +129,7 @@ func TestSQLiteFutureMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	next := sqliteVersion{version: "0062_history", body: `CREATE TABLE cp_history (id TEXT PRIMARY KEY);
+	next := sqliteVersion{version: "0065_history", body: `CREATE TABLE cp_history (id TEXT PRIMARY KEY);
 INSERT INTO shared_capacity VALUES ('target', 2);`}
 	current, err := sqliteMigrations()
 	if err != nil {

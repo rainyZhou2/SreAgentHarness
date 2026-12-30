@@ -471,31 +471,18 @@ func (s *Store) PurgeCorrelations(ctx context.Context, before time.Time, limit i
 // `since` and reports whether a work.events_throttled was recorded since
 // then. It reads only the newest events, so a storm costs a bounded scan.
 func (s *Store) recentAttachments(ctx context.Context, tx *sql.Tx, w work.Work, since time.Time) (int, bool, error) {
-	limit := w.Template.Limits.EventRate() + 64
-	rows, err := tx.QueryContext(ctx, s.q(`SELECT type, occurred_at FROM work_events WHERE tenant_id=? AND work_id=?
-		ORDER BY event_seq DESC LIMIT ?`), w.TenantID, w.ID, limit)
-	if err != nil {
-		return 0, false, err
-	}
-	defer rows.Close()
-	n, throttled := 0, false
-	for rows.Next() {
-		var typ string
-		var at ts
-		if err := rows.Scan(&typ, &at); err != nil {
-			return 0, false, err
-		}
-		if at.T.Before(since) {
-			break
-		}
-		switch typ {
-		case "work.event_attached":
-			n++
-		case "work.events_throttled":
-			throttled = true
-		}
-	}
-	return n, throttled, rows.Err()
+	var n int
+	var throttled bool
+	cutoff := s.t(since)
+	err := tx.QueryRowContext(ctx, s.q(`SELECT
+		(SELECT count(*) FROM (
+			SELECT 1 FROM work_events WHERE tenant_id=? AND work_id=? AND type='work.event_attached'
+				AND occurred_at>=? LIMIT ?
+		) recent),
+		EXISTS(SELECT 1 FROM work_events WHERE tenant_id=? AND work_id=? AND type='work.events_throttled'
+			AND occurred_at>=?)`),
+		w.TenantID, w.ID, cutoff, w.Template.Limits.EventRate(), w.TenantID, w.ID, cutoff).Scan(&n, &throttled)
+	return n, throttled, err
 }
 
 // GetDecision reads the routing decision of an inbox record.

@@ -120,6 +120,28 @@ func TestCorrelatedBatchRollbackAndReclaim(t *testing.T) {
 	})
 }
 
+func TestCorrelationCountersBeyondInt32(t *testing.T) {
+	runStoreContract(t, true, func(t *testing.T, s *Store) {
+		ctx, tn := t.Context(), tenant()
+		rule, claims := correlationClaims(t, s, tn)
+		create := workFromClaim(claims[0])
+		if _, err := s.CompleteCorrelated(ctx, claims[:2], rule, &create, t0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, s.q("UPDATE work_correlations SET hits=2147483647 WHERE tenant_id=?"), tn); err != nil {
+			t.Fatal(err)
+		}
+		create = workFromClaim(claims[2])
+		if _, err := s.CompleteCorrelated(ctx, claims[2:], rule, &create, t0); err != nil {
+			t.Fatal(err)
+		}
+		var hits int64
+		if err := s.db.QueryRowContext(ctx, s.q("SELECT hits FROM work_correlations WHERE tenant_id=?"), tn).Scan(&hits); err != nil || hits != 2147483647+int64(len(claims)-2) {
+			t.Fatalf("hits=%d err=%v", hits, err)
+		}
+	})
+}
+
 func TestConcurrentCorrelatedBatches(t *testing.T) {
 	runStoreContract(t, true, func(t *testing.T, s *Store) {
 		ctx, tn := t.Context(), tenant()
