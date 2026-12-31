@@ -271,6 +271,27 @@ func (in *Ingestor) Sweep(ctx context.Context, age time.Duration, limit int) (in
 func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, limit int) (int, error) {
 	ctx, finish := context.WithTimeout(ctx, cpsql.InboxLease)
 	defer finish()
+	if in.Inbox.Async && age == 0 && limit >= 2 && limit <= eventing.MaxBatch {
+		start := time.Now()
+		op, stop := context.WithTimeout(ctx, 5*time.Second)
+		decisions, handled, err := in.Store.TryCorrelateFresh(op, limit, in.planFresh)
+		stop()
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			in.Metrics.event("batch_fallback")
+			in.log().Warn("event batch returning to leased claims", "reason", failureClass(err))
+		} else if handled {
+			if len(decisions) > 0 {
+				_, span := obs.Tracer().Start(ctx, "event.correlate.work", trace.WithTimestamp(start), trace.WithAttributes(
+					attribute.Int("event.count", len(decisions)), attribute.String("work_id", decisions[0].WorkID), attribute.Bool("event.single_write", true)))
+				in.observeBatch(decisions, "work", start)
+				span.End()
+			}
+			return len(decisions), nil
+		}
+	}
 	claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	recs, err := in.Store.ClaimEvents(claimCtx, owner, cpsql.InboxLease, age, limit)
 	cancel()

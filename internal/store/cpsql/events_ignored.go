@@ -35,7 +35,7 @@ func (s *Store) CompleteIgnored(ctx context.Context, claims []eventing.Record, d
 		if err != nil || len(watches) != 0 {
 			return err
 		}
-		if err := s.finishBatch(ctx, tx, claims, decisions, eventing.StateIgnored); err != nil {
+		if err := s.finishBatch(ctx, tx, claims, decisions, eventing.StateIgnored, leasedBatch); err != nil {
 			return err
 		}
 		done = true

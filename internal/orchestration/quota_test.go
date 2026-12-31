@@ -66,6 +66,11 @@ func quotaStores(t *testing.T, fn func(t *testing.T, s *cpsql.Store)) {
 		defer s.Close()
 		fn(t, s)
 	})
+	postgresOrchestrationStore(t, fn)
+}
+
+func postgresOrchestrationStore(t *testing.T, fn func(t *testing.T, s *cpsql.Store)) {
+	t.Helper()
 	t.Run("postgres", func(t *testing.T) {
 		raw := os.Getenv("HARNESS_PG_TEST_URL")
 		if raw == "" {

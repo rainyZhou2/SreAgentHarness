@@ -39,6 +39,32 @@ func groupRequest(rule eventing.Rule, rec eventing.Record, now time.Time) Correl
 // CompleteCorrelated only accepts a contiguous run of ordinary deliveries.
 // No decisions means a watch needs the individual routing path.
 func (s *Store) CompleteCorrelated(ctx context.Context, claims []eventing.Record, rule eventing.Rule, create *work.NewWork, now time.Time) ([]eventing.Decision, error) {
+	var decisions []eventing.Decision
+	for range 4 {
+		err := s.tx(ctx, func(tx *sql.Tx) error {
+			var err error
+			decisions, err = s.correlateBatch(ctx, tx, claims, rule, create, now, leasedBatch)
+			return err
+		})
+		if errors.Is(err, errRetryCreate) && ctx.Err() == nil {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return decisions, nil
+	}
+	return nil, work.ErrVersionConflict
+}
+
+type batchOwnership uint8
+
+const (
+	leasedBatch batchOwnership = iota
+	lockedBatch
+)
+
+func (s *Store) correlateBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Record, rule eventing.Rule, create *work.NewWork, now time.Time, mode batchOwnership) ([]eventing.Decision, error) {
 	if len(claims) < 2 || len(claims) > eventing.MaxBatch || now.IsZero() || rule.Window <= 0 || rule.Lookback != 0 || rule.Key == eventing.KeySymptom ||
 		(rule.Action != eventing.ActionCreate && rule.Action != eventing.ActionAttach) || (create != nil) != (rule.Action == eventing.ActionCreate) {
 		return nil, eventing.ErrInvalid
@@ -51,8 +77,10 @@ func (s *Store) CompleteCorrelated(ctx context.Context, claims []eventing.Record
 	for i, r := range claims {
 		e := r.Envelope
 		requests[i] = groupRequest(rule, r, now)
-		if r.LeaseOwner == "" || r.LeaseOwner != first.LeaseOwner || r.LeaseEpoch < 1 || r.State != eventing.StateNew && r.State != eventing.StateFailed ||
-			r.CanonicalDigest == "" || e.TenantID != first.Envelope.TenantID || e.Source != first.Envelope.Source || e.Type != first.Envelope.Type ||
+		if mode == leasedBatch && (r.LeaseOwner == "" || r.LeaseOwner != first.LeaseOwner || r.LeaseEpoch < 1 || r.State != eventing.StateNew && r.State != eventing.StateFailed) {
+			return nil, eventing.ErrInvalid
+		}
+		if r.CanonicalDigest == "" || e.TenantID != first.Envelope.TenantID || e.Source != first.Envelope.Source || e.Type != first.Envelope.Type ||
 			e.SubjectRef != first.Envelope.SubjectRef || e.Trigger || e.PayloadStored || e.ExpiresAt != nil || requests[i].GroupKey != requests[0].GroupKey {
 			return nil, eventing.ErrInvalid
 		}
@@ -61,58 +89,49 @@ func (s *Store) CompleteCorrelated(ctx context.Context, claims []eventing.Record
 		}
 	}
 	requests[0].Create = create
-	var decisions []eventing.Decision
-	for range 4 {
-		err := s.tx(ctx, func(tx *sql.Tx) error {
-			decisions = nil
-			scoped := *s
-			scoped.snapshot, scoped.eventTx, scoped.ownsDB = tx, &eventTransaction{tx: tx}, false
-			watches, err := scoped.ActiveEventWatches(ctx, first.Envelope.TenantID, 1)
-			if err != nil || len(watches) != 0 {
-				return err
-			}
-			if err := s.lockBatch(ctx, tx, claims); err != nil {
-				return err
-			}
-			w, results, err := scoped.correlateOnce(ctx, requests)
-			if err != nil {
-				return err
-			}
-			wakes := scoped.eventTx.wakes
-			state := eventing.StateProcessed
-			decidedAt := workTimestamp(s.now())
-			decisions = make([]eventing.Decision, len(claims))
-			for i, result := range results {
-				d := eventing.Decision{TenantID: first.Envelope.TenantID, InboxID: claims[i].InboxID, RuleName: rule.Name, RuleVersion: version,
-					Decision: result, GroupKey: requests[i].GroupKey, At: decidedAt}
-				if result == CorrNoWork {
-					state = eventing.StateIgnored
-					d.Basis, d.Reason = "none", eventing.NoOpenWorkReason
-				} else {
-					d.ChooseGroupWork(w.ID)
-					if result == CorrCreated || result == CorrAttached {
-						if len(wakes) == 0 || wakes[0].WorkID != w.ID {
-							return eventing.ErrInvalid
-						}
-						d.Wakes, wakes = wakes[:1:1], wakes[1:]
-					}
-				}
-				decisions[i] = d
-			}
-			if len(wakes) != 0 {
-				return eventing.ErrInvalid
-			}
-			return s.finishBatch(ctx, tx, claims, decisions, state)
-		})
-		if errors.Is(err, errRetryCreate) && ctx.Err() == nil {
-			continue
-		}
-		if err != nil {
+	scoped := *s
+	scoped.snapshot, scoped.eventTx, scoped.ownsDB = tx, &eventTransaction{tx: tx}, false
+	watches, err := scoped.ActiveEventWatches(ctx, first.Envelope.TenantID, 1)
+	if err != nil || len(watches) != 0 {
+		return nil, err
+	}
+	if mode == leasedBatch {
+		if err := s.lockBatch(ctx, tx, claims); err != nil {
 			return nil, err
 		}
-		return decisions, nil
 	}
-	return nil, work.ErrVersionConflict
+	w, results, err := scoped.correlateOnce(ctx, requests)
+	if err != nil {
+		return nil, err
+	}
+	wakes := scoped.eventTx.wakes
+	state := eventing.StateProcessed
+	decidedAt := workTimestamp(s.now())
+	decisions := make([]eventing.Decision, len(claims))
+	for i, result := range results {
+		d := eventing.Decision{TenantID: first.Envelope.TenantID, InboxID: claims[i].InboxID, RuleName: rule.Name, RuleVersion: version,
+			Decision: result, GroupKey: requests[i].GroupKey, At: decidedAt}
+		if result == CorrNoWork {
+			state = eventing.StateIgnored
+			d.Basis, d.Reason = "none", eventing.NoOpenWorkReason
+		} else {
+			d.ChooseGroupWork(w.ID)
+			if result == CorrCreated || result == CorrAttached {
+				if len(wakes) == 0 || wakes[0].WorkID != w.ID {
+					return nil, eventing.ErrInvalid
+				}
+				d.Wakes, wakes = wakes[:1:1], wakes[1:]
+			}
+		}
+		decisions[i] = d
+	}
+	if len(wakes) != 0 {
+		return nil, eventing.ErrInvalid
+	}
+	if err := s.finishBatch(ctx, tx, claims, decisions, state, mode); err != nil {
+		return nil, err
+	}
+	return decisions, nil
 }
 
 // Keep the same lock order as CompleteEvent (Inbox, group, Work). The final
@@ -135,7 +154,7 @@ func (s *Store) lockBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Rec
 	return err
 }
 
-func (s *Store) finishBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Record, decisions []eventing.Decision, state string) error {
+func (s *Store) finishBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Record, decisions []eventing.Decision, state string, mode batchOwnership) error {
 	claimRow, deadline := "(?,?,?,?,?,?)", "?"
 	if s.d == Postgres {
 		claimRow = "(?::uuid,?::bigint,?::text,?::text,?::text,?::text)"
@@ -157,15 +176,22 @@ func (s *Store) finishBatch(ctx context.Context, tx *sql.Tx, claims []eventing.R
 		return err
 	}
 	d := decisions[0]
-	claimArgs = append(claimArgs, state, nullStr(d.WorkID), s.t(d.At), d.TenantID, claims[0].LeaseOwner)
-	if s.d == SQLite {
-		claimArgs = append(claimArgs, s.t(s.now()))
+	claimArgs = append(claimArgs, state, nullStr(d.WorkID), s.t(d.At), d.TenantID)
+	epoch, guard := "", " AND lease_owner=? AND lease_until>"+deadline
+	if mode == lockedBatch {
+		epoch = ",lease_epoch=lease_epoch+1"
+		guard = " AND lease_owner IS NULL AND lease_until IS NULL AND lease_epoch=0 AND processing_state='NEW'"
+	} else {
+		claimArgs = append(claimArgs, claims[0].LeaseOwner)
+		if s.d == SQLite {
+			claimArgs = append(claimArgs, s.t(s.now()))
+		}
 	}
 	update := `WITH batch(inbox_id,epoch,state,version,digest,result) AS (VALUES ` + claimRow + strings.Repeat(","+claimRow, len(claims)-1) + `)
  UPDATE event_inbox SET processing_state=?,decision=batch.result,work_id=?,last_error=NULL,lease_owner=NULL,lease_until=NULL,
- next_attempt_at=NULL,attempts=attempts+1,updated_at=? FROM batch
- WHERE event_inbox.id=batch.inbox_id AND tenant_id IS NOT DISTINCT FROM ? AND lease_owner=? AND lease_epoch=batch.epoch
- AND processing_state=batch.state AND routing_version=batch.version AND canonical_digest=batch.digest AND lease_until>` + deadline
+ next_attempt_at=NULL,attempts=attempts+1,updated_at=?` + epoch + ` FROM batch
+ WHERE event_inbox.id=batch.inbox_id AND tenant_id IS NOT DISTINCT FROM ? AND lease_epoch=batch.epoch
+ AND processing_state=batch.state AND routing_version=batch.version AND canonical_digest=batch.digest` + guard
 	res, err := tx.ExecContext(ctx, s.q(update), claimArgs...)
 	if err != nil {
 		return err

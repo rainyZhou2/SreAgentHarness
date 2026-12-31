@@ -126,6 +126,37 @@ func (in *Ingestor) batchPrefix(claims []eventing.Record) (int, eventing.Rule) {
 	return max(n, 1), rule
 }
 
+func (in *Ingestor) planFresh(records []eventing.Record) (cpsql.FreshCorrelation, bool, error) {
+	size, rule := in.batchPrefix(records)
+	if size != len(records) || size < 2 || rule.Action != eventing.ActionCreate {
+		return cpsql.FreshCorrelation{}, false, nil
+	}
+	now := in.Clock.Now()
+	create, ok, err := in.batchWork(records, rule, now)
+	if !ok || create == nil {
+		return cpsql.FreshCorrelation{}, false, err
+	}
+	return cpsql.FreshCorrelation{Rule: rule, Create: *create, Now: now}, true, nil
+}
+
+func (in *Ingestor) batchWork(records []eventing.Record, rule eventing.Rule, now time.Time) (*work.NewWork, bool, error) {
+	policy := in.Sources[records[0].Envelope.Source]
+	for i := range records {
+		e := &records[i].Envelope
+		if !policy.AllowsType(e.Type) || policy.Late(e, now) {
+			return nil, false, nil
+		}
+	}
+	if rule.Action != eventing.ActionCreate {
+		return nil, true, nil
+	}
+	n, err := in.newWork(rule, records[0])
+	if err != nil || n.Template.RequireMachineSuccess && n.Goal.Success == nil {
+		return nil, false, err
+	}
+	return &n, true, nil
+}
+
 func (in *Ingestor) completeBatch(ctx context.Context, claims []eventing.Record, rule eventing.Rule) (bool, *claimTopology, error) {
 	start := time.Now()
 	op, stop := context.WithTimeout(ctx, 20*time.Second)
@@ -147,21 +178,11 @@ func (in *Ingestor) completeBatch(ctx context.Context, claims []eventing.Record,
 		return false, firstRead, eventing.ErrRuleChanged
 	}
 	now := in.Clock.Now()
-	policy := in.Sources[first.Envelope.Source]
 	var decisions []eventing.Decision
 	if rule.Name != "" {
-		for _, c := range claims {
-			if !policy.AllowsType(c.Envelope.Type) || policy.Late(&c.Envelope, now) {
-				return false, firstRead, nil
-			}
-		}
-		var create *work.NewWork
-		if rule.Action == eventing.ActionCreate {
-			n, err := in.newWork(rule, first)
-			if err != nil || n.Template.RequireMachineSuccess && n.Goal.Success == nil {
-				return false, firstRead, err
-			}
-			create = &n
+		create, ok, planErr := in.batchWork(claims, rule, now)
+		if !ok {
+			return false, firstRead, planErr
 		}
 		decisions, err = in.Store.CompleteCorrelated(op, claims, rule, create, now)
 		if err != nil || len(decisions) == 0 {
@@ -171,6 +192,7 @@ func (in *Ingestor) completeBatch(ctx context.Context, claims []eventing.Record,
 			span.SetAttributes(attribute.String("work_id", decisions[0].WorkID))
 		}
 	} else {
+		policy := in.Sources[first.Envelope.Source]
 		decisions = make([]eventing.Decision, len(claims))
 		for i, claim := range claims {
 			d := eventing.Decision{TenantID: first.Envelope.TenantID, InboxID: claim.InboxID, Basis: "none", At: now, Late: policy.Late(&claim.Envelope, now)}
@@ -181,11 +203,15 @@ func (in *Ingestor) completeBatch(ctx context.Context, claims []eventing.Record,
 			return false, firstRead, err
 		}
 	}
+	in.observeBatch(decisions, route, start)
+	return true, nil, nil
+}
+
+func (in *Ingestor) observeBatch(decisions []eventing.Decision, route string, start time.Time) {
 	if in.Metrics != nil {
 		in.Metrics.batchSize.Observe(float64(len(decisions)), route)
 	}
 	for _, d := range decisions {
 		in.recordDecision(d, time.Since(start))
 	}
-	return true, nil, nil
 }

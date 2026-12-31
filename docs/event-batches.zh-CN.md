@@ -37,7 +37,9 @@ Viewer 可调用 `GET /api/events?ids=<inbox_id>,<inbox_id>`，只允许一个 `
 
 同键批次在组锁内核对工单状态和关联窗口。没有可关联的工单时，`create` 只创建一个，`attach` 保留逐事件的 `no_open_work` 决策。每次创建和正常附加都独立写入时间线、唤醒消息和决策中的 `wakes` 引用。超过模板的 `max_event_rate` 后，`attached_throttled` 仍关联工单并累计命中次数，限流窗口内仅保留一次限流标记，不额外唤醒。决策时间在工单与唤醒处理后、提交前记录，包含组锁等待。确认延迟另以客户端读到终态的时间为准。
 
-工单、关联计数、时间线、Outbox、逐事件决策与 Inbox 终态在一个事务中提交。写入终态时逐项复核租约持有者、代次、期限、原状态、内容摘要和规则版本。任一不匹配都会回滚，再按单条保护条件处理，已丢失的租约不能继续写入。监控 `harness_event_correlation_batch_size` 的 `_count` 和 `_sum`，分别表示成功批次数和其中的事件数。`route="work"` 包括未找到开放工单的关联批次，`route="observations"` 表示无规则观测。结合 `harness_event_ingested_total` 中的 `batch_fallback`、`conflict`、`overloaded`、`dead` 和最老队龄、连接等待及数据库执行计划判断是否减载。
+启用异步收件后，PostgreSQL 对同组、首次处理且命中普通 `create` 规则的批次使用 `FOR UPDATE SKIP LOCKED`。行锁、路由复核和终态写入位于同一短事务，期限 5 秒。只允许使用本地策略和模板，不进行外部调用。提交时核对租户、原始状态、零代次、无租约、摘要及规则版本，代次在写入终态时递增。崩溃或取消时未提交的事务回滚，其他进程可立即重新领取。跟踪跨度 `event.correlate.work` 的 `event.single_write` 标记此路径。
+
+混合批次、旧租约、失败重试、活跃订阅、外部读取和 SQLite 保留原租约流程。工单、关联计数、时间线、Outbox、逐事件决策与 Inbox 终态在一个事务中提交。持有租约的路径写入终态时逐项复核租约持有者、代次、期限、原状态、内容摘要和规则版本。任一不匹配都会回滚，再按单条保护条件处理，已丢失的租约不能继续写入。监控 `harness_event_correlation_batch_size` 的 `_count` 和 `_sum`，分别表示成功批次数和其中的事件数。`route="work"` 包括未找到开放工单的关联批次，`route="observations"` 表示无规则观测。结合 `harness_event_ingested_total` 中的 `batch_fallback`、`conflict`、`overloaded`、`dead` 和最老队龄、连接等待及数据库执行计划判断是否减载。
 
 ## 独立发压器
 
