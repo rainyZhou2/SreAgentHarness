@@ -265,16 +265,16 @@ func (in *Ingestor) Sweep(ctx context.Context, age time.Duration, limit int) (in
 	if limit <= 0 {
 		limit = 64
 	}
-	return in.sweep(ctx, cpkit.NewID(), age, min(limit, 500))
+	return in.sweep(ctx, cpkit.NewID(), age, min(limit, 500), min(limit, in.Inbox.CorrelationLimit()))
 }
 
-func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, limit int) (int, error) {
+func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, limit, freshLimit int) (int, error) {
 	ctx, finish := context.WithTimeout(ctx, cpsql.InboxLease)
 	defer finish()
-	if in.Inbox.Async && age == 0 && limit >= 2 && limit <= eventing.MaxBatch {
+	if in.Inbox.Async && age == 0 && freshLimit >= 2 {
 		start := time.Now()
 		op, stop := context.WithTimeout(ctx, 5*time.Second)
-		decisions, handled, err := in.Store.TryCorrelateFresh(op, limit, in.planFresh)
+		decisions, handled, err := in.Store.TryCorrelateFresh(op, freshLimit, in.planFresh)
 		stop()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -304,7 +304,7 @@ func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, 
 		if ctx.Err() != nil {
 			return n, errors.Join(append(failures, ctx.Err())...)
 		}
-		size, rule := in.batchPrefix(recs)
+		size, rule := in.batchPrefix(recs[:min(len(recs), eventing.MaxBatch)])
 		batch := recs[:size]
 		recs = recs[size:]
 		var read *claimTopology
@@ -339,15 +339,20 @@ func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, 
 func (in *Ingestor) RunInbox(ctx context.Context) error {
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return in.auditInbox(ctx) })
+	freshLimit := in.Inbox.CorrelationLimit()
+	drainAt := eventing.MaxBatch
+	if freshLimit > 1 {
+		drainAt = min(freshLimit, drainAt)
+	}
 	for range min(32, max(1, in.Inbox.Workers)) {
 		group.Go(func() error {
 			owner := cpkit.NewID()
 			for ctx.Err() == nil {
-				n, err := in.sweep(ctx, owner, 0, 64)
+				n, err := in.sweep(ctx, owner, 0, eventing.MaxBatch, freshLimit)
 				if ctx.Err() != nil {
 					return nil
 				}
-				if err == nil && n == 64 {
+				if err == nil && n >= drainAt {
 					continue
 				}
 				delay := 5 * time.Millisecond

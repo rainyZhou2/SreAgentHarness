@@ -3,9 +3,11 @@ package orchestration
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"go-sre-harness/internal/cpkit"
 	"go-sre-harness/internal/eventing"
 	"go-sre-harness/internal/store/cpsql"
 	"go-sre-harness/internal/work"
@@ -147,6 +149,76 @@ func TestFreshCorrelationRequiresOrdinaryCreate(t *testing.T) {
 		change(&records[1])
 		if _, ok, err := h.ing.planFresh(records); ok || err != nil {
 			t.Fatal(name, ok, err)
+		}
+	}
+}
+
+func TestFreshCorrelationBoundedBacklog(t *testing.T) {
+	postgresOrchestrationStore(t, func(t *testing.T, s *cpsql.Store) {
+		h := signalHarness(t)
+		h.store, h.ing.Store = s, s
+		ctx := t.Context()
+		kinds := make([]string, 64)
+		for i := range kinds {
+			kinds[i] = "start"
+		}
+		for range 4 {
+			admitSignals(t, h, kinds...)
+		}
+		const limit = 256
+		d, ok, err := s.TryCorrelateFresh(ctx, limit, h.ing.planFresh)
+		if !ok || err != nil || len(d) != limit {
+			t.Fatalf("decisions=%d handled=%v err=%v", len(d), ok, err)
+		}
+		attached, throttled := 0, 0
+		for i, v := range d {
+			if v.WorkID != d[0].WorkID || i == 0 && v.Decision != cpsql.CorrCreated {
+				t.Fatal(i, v)
+			}
+			switch v.Decision {
+			case cpsql.CorrAttached:
+				attached++
+			case cpsql.CorrThrottled:
+				throttled++
+			}
+		}
+		if attached != 120 || throttled != 135 {
+			t.Fatal(attached, throttled)
+		}
+		a, err := s.AuditInbox(ctx, "", 500)
+		if err != nil || a.Completed != limit || a.MissingDecision+a.MissingWake+a.MissingWork != 0 {
+			t.Fatal(a, err)
+		}
+		if _, _, err := s.TryCorrelateFresh(ctx, limit+1, h.ing.planFresh); !errors.Is(err, eventing.ErrInvalid) {
+			t.Fatalf("unbounded batch: %v", err)
+		}
+		inputs := make([]eventing.Envelope, 12)
+		for i := range inputs {
+			inputs[i] = eventing.Envelope{TenantID: "t1", Source: "probe", ID: cpkit.NewID(), Type: "signal.start", SubjectRef: "deployment://prod/checkout", Payload: []byte(`"` + strings.Repeat("p", 512<<10) + `"`)}
+		}
+		if _, err := h.ing.AcceptBatch(ctx, inputs); err != nil {
+			t.Fatal(err)
+		}
+		d, ok, err = s.TryCorrelateFresh(ctx, limit, h.ing.planFresh)
+		if !ok || err != nil || len(d) != 7 {
+			t.Fatalf("byte bound: decisions=%d handled=%v err=%v", len(d), ok, err)
+		}
+		if n, err := h.ing.Sweep(ctx, 0, 64); err != nil || n != 5 {
+			t.Fatal(n, err)
+		}
+	})
+}
+
+func TestFreshCorrelationConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		value, want int
+		invalid     bool
+	}{
+		{-1, 0, true}, {0, 64, false}, {1, 1, false}, {48, 48, false}, {256, 256, false}, {257, 0, true},
+	} {
+		p := eventing.InboxPolicy{CorrelationBatch: tc.value}
+		if err := p.Validate(); (err != nil) != tc.invalid || err == nil && p.CorrelationLimit() != tc.want {
+			t.Fatalf("limit=%d resolved=%d err=%v", tc.value, p.CorrelationLimit(), err)
 		}
 	}
 }

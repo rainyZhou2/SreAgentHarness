@@ -107,7 +107,7 @@ func (in *Ingestor) batchPrefix(claims []eventing.Record) (int, eventing.Rule) {
 		version, group = rule.Version(), rule.WorkGroup(&first.Envelope)
 	}
 	n := 0
-	for _, claim := range claims[:min(len(claims), eventing.MaxBatch)] {
+	for _, claim := range claims {
 		e := claim.Envelope
 		if e.Source != first.Envelope.Source || e.TenantID != first.Envelope.TenantID || e.SubjectRef != first.Envelope.SubjectRef ||
 			e.PayloadStored || e.Trigger || e.ExpiresAt != nil || strings.HasPrefix(e.Source, triggerSource) ||

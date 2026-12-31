@@ -29,14 +29,18 @@ func (l IntakeLimits) Validate() error {
 }
 
 type InboxPolicy struct {
-	AsyncSources []string     `json:"async_sources,omitempty"`
-	Async        bool         `json:"async,omitempty"`
-	Tenant       IntakeLimits `json:"tenant,omitempty"`
-	Workers      int          `json:"workers,omitempty"`
-	OffloadBytes int          `json:"offload_bytes,omitempty"`
+	CorrelationBatch int          `json:"correlation_batch,omitempty"`
+	AsyncSources     []string     `json:"async_sources,omitempty"`
+	Async            bool         `json:"async,omitempty"`
+	Tenant           IntakeLimits `json:"tenant,omitempty"`
+	Workers          int          `json:"workers,omitempty"`
+	OffloadBytes     int          `json:"offload_bytes,omitempty"`
 }
 
 func (p InboxPolicy) Validate() error {
+	if p.CorrelationBatch < 0 || p.CorrelationBatch > MaxCorrelationBatch {
+		return invalid("correlation_batch must be in [0,%d]", MaxCorrelationBatch)
+	}
 	if p.Workers < 0 || p.Workers > 32 || p.OffloadBytes < 0 || p.OffloadBytes > MaxPayloadBytes {
 		return invalid("workers must be in [0,32] and offload_bytes in [0,1048576]")
 	}
@@ -78,7 +82,17 @@ func (rt *Router) VersionFor(e Envelope) string {
 	return UnmatchedVersion
 }
 
-const MaxBatch = 64
+const (
+	MaxBatch            = 64
+	MaxCorrelationBatch = 256
+)
+
+func (p InboxPolicy) CorrelationLimit() int {
+	if p.CorrelationBatch == 0 {
+		return MaxBatch
+	}
+	return p.CorrelationBatch
+}
 
 type Admission struct {
 	Record  Record

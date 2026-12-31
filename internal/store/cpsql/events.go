@@ -17,22 +17,27 @@ const inboxCols = `id, envelope, processing_state, attempts, last_error, work_id
  lease_owner, lease_epoch, lease_until, next_attempt_at, canonical_digest, routing_version, payload_purged_at`
 
 func scanInbox(r rowScanner) (eventing.Record, error) {
+	rec, _, err := scanInboxSize(r)
+	return rec, err
+}
+
+func scanInboxSize(r rowScanner) (eventing.Record, int, error) {
 	var rec eventing.Record
 	var env jb
 	var lastErr, workID, decision ns
 	var recv, upd, until, next, purged ts
 	var owner, digest, version ns
 	if err := r.Scan(&rec.InboxID, &env, &rec.State, &rec.Attempts, &lastErr, &workID, &decision, &recv, &upd, &owner, &rec.LeaseEpoch, &until, &next, &digest, &version, &purged); err != nil {
-		return rec, err
+		return rec, 0, err
 	}
 	if err := json.Unmarshal(env, &rec.Envelope); err != nil {
-		return rec, err
+		return rec, 0, err
 	}
 	rec.LastError, rec.WorkID, rec.Decision = lastErr.S(), workID.S(), decision.S()
 	rec.ReceivedAt, rec.UpdatedAt = recv.T, upd.T
 	rec.LeaseOwner, rec.LeaseUntil, rec.NextAttemptAt = owner.S(), until.ptr(), next.ptr()
 	rec.CanonicalDigest, rec.RoutingVersion, rec.PurgedAt = digest.S(), version.S(), purged.ptr()
-	return rec, nil
+	return rec, len(env), nil
 }
 
 func (s *Store) getEventBy(ctx context.Context, where string, args ...any) (eventing.Record, error) {

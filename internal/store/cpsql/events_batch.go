@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Store) insertEventRows(ctx context.Context, tx *sql.Tx, insert string, count int, args []any) error {
-	if count < 1 || count > eventing.MaxBatch || len(args)%count != 0 {
+	if count < 1 || count > eventing.MaxCorrelationBatch || len(args)%count != 0 {
 		return eventing.ErrInvalid
 	}
 	row := "(" + placeholders(len(args)/count) + ")"
@@ -65,7 +65,11 @@ const (
 )
 
 func (s *Store) correlateBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Record, rule eventing.Rule, create *work.NewWork, now time.Time, mode batchOwnership) ([]eventing.Decision, error) {
-	if len(claims) < 2 || len(claims) > eventing.MaxBatch || now.IsZero() || rule.Window <= 0 || rule.Lookback != 0 || rule.Key == eventing.KeySymptom ||
+	maxRows := eventing.MaxBatch
+	if mode == lockedBatch {
+		maxRows = eventing.MaxCorrelationBatch
+	}
+	if len(claims) < 2 || len(claims) > maxRows || now.IsZero() || rule.Window <= 0 || rule.Lookback != 0 || rule.Key == eventing.KeySymptom ||
 		(rule.Action != eventing.ActionCreate && rule.Action != eventing.ActionAttach) || (create != nil) != (rule.Action == eventing.ActionCreate) {
 		return nil, eventing.ErrInvalid
 	}

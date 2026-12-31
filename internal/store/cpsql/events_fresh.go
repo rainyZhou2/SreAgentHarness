@@ -22,7 +22,7 @@ func (s *Store) TryCorrelateFresh(ctx context.Context, limit int, plan func([]ev
 	if s.d != Postgres || limit < 2 {
 		return nil, false, nil
 	}
-	if limit > eventing.MaxBatch || plan == nil || s.eventTx != nil {
+	if limit > eventing.MaxCorrelationBatch || plan == nil || s.eventTx != nil {
 		return nil, false, eventing.ErrInvalid
 	}
 	var decisions []eventing.Decision
@@ -63,6 +63,7 @@ func (s *Store) TryCorrelateFresh(ctx context.Context, limit int, plan func([]ev
 }
 
 func (s *Store) lockDue(ctx context.Context, tx *sql.Tx, limit int) ([]eventing.Record, error) {
+	const maxDecodedBytes = 4 << 20
 	if _, err := tx.ExecContext(ctx, "SET LOCAL enable_sort=off"); err != nil {
 		return nil, err
 	}
@@ -73,10 +74,18 @@ func (s *Store) lockDue(ctx context.Context, tx *sql.Tx, limit int) ([]eventing.
 	}
 	defer rows.Close()
 	var records []eventing.Record
+	remaining := maxDecodedBytes
 	for rows.Next() {
-		r, err := scanInbox(rows)
+		r, size, err := scanInboxSize(rows)
 		if err != nil {
 			return nil, err
+		}
+		remaining -= size
+		if remaining < 0 && len(records) > 0 {
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+			break
 		}
 		records = append(records, r)
 	}
