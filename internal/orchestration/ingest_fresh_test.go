@@ -129,6 +129,44 @@ func TestFreshCorrelationRollbackAndConcurrentClaims(t *testing.T) {
 	})
 }
 
+func TestFreshCorrelationRejectsPartialCommit(t *testing.T) {
+	postgresOrchestrationStore(t, func(t *testing.T, s *cpsql.Store) {
+		h := signalHarness(t)
+		h.store, h.ing.Store = s, s
+		ctx := t.Context()
+		items := admitSignals(t, h, "start", "start")
+		id := items[1].Record.InboxID
+		for _, injection := range []struct{ table, body string }{
+			{"agent_works", `UPDATE event_inbox SET attempts=1 WHERE id='` + id + `'; RETURN NEW;`},
+			{"event_correlation_decisions", `IF NEW.inbox_id='` + id + `' THEN RETURN NULL; END IF; RETURN NEW;`},
+		} {
+			for _, sql := range []string{
+				`CREATE OR REPLACE FUNCTION inject_conflict() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` + injection.body + ` END; $$`,
+				`CREATE TRIGGER inject_conflict BEFORE INSERT ON ` + injection.table + ` FOR EACH ROW EXECUTE FUNCTION inject_conflict()`,
+			} {
+				if _, err := s.DB().ExecContext(ctx, sql); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if d, ok, err := s.TryCorrelateFresh(ctx, 2, h.ing.planFresh); err == nil || ok || len(d) != 0 {
+				t.Fatalf("%s: decisions=%d handled=%v err=%v", injection.table, len(d), ok, err)
+			}
+			if _, err := s.DB().ExecContext(ctx, "DROP TRIGGER inject_conflict ON "+injection.table); err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range items {
+				r, err := s.GetEvent(ctx, "t1", item.Record.InboxID)
+				if err != nil || r.State != eventing.StateNew || r.LeaseEpoch != 0 || r.Attempts != 0 {
+					t.Fatalf("state=%s epoch=%d attempts=%d err=%v", r.State, r.LeaseEpoch, r.Attempts, err)
+				}
+			}
+		}
+		if d, ok, err := s.TryCorrelateFresh(ctx, 2, h.ing.planFresh); err != nil || !ok || len(d) != 2 || d[0].Decision != cpsql.CorrCreated {
+			t.Fatal(d, ok, err)
+		}
+	})
+}
+
 func TestFreshCorrelationRequiresOrdinaryCreate(t *testing.T) {
 	h := signalHarness(t)
 	for _, kinds := range [][]string{{"start", "follow"}, {"start", "unmatched"}, {"follow", "follow"}} {

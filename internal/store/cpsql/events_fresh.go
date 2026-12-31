@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"go-sre-harness/internal/eventing"
@@ -90,4 +91,29 @@ func (s *Store) lockDue(ctx context.Context, tx *sql.Tx, limit int) ([]eventing.
 		records = append(records, r)
 	}
 	return records, rows.Err()
+}
+
+func (s *Store) finishFresh(ctx context.Context, tx *sql.Tx, claims []eventing.Record, decisions []eventing.Decision, state string) error {
+	const row = "(?::uuid,?::text,?::text,?::jsonb)"
+	args := make([]any, 0, 4*len(claims)+6)
+	for i, r := range claims {
+		args = append(args, r.InboxID, r.CanonicalDigest, decisions[i].Decision, js(decisions[i]))
+	}
+	first := decisions[0]
+	args = append(args, state, first.WorkID, first.At, first.TenantID, first.RuleVersion, first.RuleName)
+	query := `WITH batch(id,digest,result,detail) AS (VALUES ` + row + strings.Repeat(","+row, len(claims)-1) + `),
+ completed AS (
+ UPDATE event_inbox i SET processing_state=?,decision=b.result,work_id=?,last_error=NULL,
+ attempts=1,lease_epoch=1,updated_at=? FROM batch b
+ WHERE i.id=b.id AND i.tenant_id=? AND i.routing_version=? AND i.canonical_digest=b.digest
+ AND i.processing_state='NEW' AND i.attempts=0 AND i.lease_epoch=0 AND i.lease_owner IS NULL
+ AND i.lease_until IS NULL AND i.next_attempt_at IS NULL
+ RETURNING i.tenant_id,i.id,i.routing_version,i.decision,i.work_id,b.detail,i.updated_at)
+ INSERT INTO event_correlation_decisions (tenant_id,inbox_id,rule_name,rule_version,decision,work_id,detail,created_at)
+ SELECT tenant_id,id,?,routing_version,decision,work_id,detail,updated_at FROM completed`
+	res, err := tx.ExecContext(ctx, s.q(query), args...)
+	if err != nil {
+		return err
+	}
+	return checkBatchSize(res, len(claims))
 }

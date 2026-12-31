@@ -159,6 +159,9 @@ func (s *Store) lockBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Rec
 }
 
 func (s *Store) finishBatch(ctx context.Context, tx *sql.Tx, claims []eventing.Record, decisions []eventing.Decision, state string, mode batchOwnership) error {
+	if mode == lockedBatch {
+		return s.finishFresh(ctx, tx, claims, decisions, state)
+	}
 	claimRow, deadline := "(?,?,?,?,?,?)", "?"
 	if s.d == Postgres {
 		claimRow = "(?::uuid,?::bigint,?::text,?::text,?::text,?::text)"
@@ -180,28 +183,25 @@ func (s *Store) finishBatch(ctx context.Context, tx *sql.Tx, claims []eventing.R
 		return err
 	}
 	d := decisions[0]
-	claimArgs = append(claimArgs, state, nullStr(d.WorkID), s.t(d.At), d.TenantID)
-	epoch, guard := "", " AND lease_owner=? AND lease_until>"+deadline
-	if mode == lockedBatch {
-		epoch = ",lease_epoch=lease_epoch+1"
-		guard = " AND lease_owner IS NULL AND lease_until IS NULL AND lease_epoch=0 AND processing_state='NEW'"
-	} else {
-		claimArgs = append(claimArgs, claims[0].LeaseOwner)
-		if s.d == SQLite {
-			claimArgs = append(claimArgs, s.t(s.now()))
-		}
+	claimArgs = append(claimArgs, state, nullStr(d.WorkID), s.t(d.At), d.TenantID, claims[0].LeaseOwner)
+	if s.d == SQLite {
+		claimArgs = append(claimArgs, s.t(s.now()))
 	}
 	update := `WITH batch(inbox_id,epoch,state,version,digest,result) AS (VALUES ` + claimRow + strings.Repeat(","+claimRow, len(claims)-1) + `)
  UPDATE event_inbox SET processing_state=?,decision=batch.result,work_id=?,last_error=NULL,lease_owner=NULL,lease_until=NULL,
- next_attempt_at=NULL,attempts=attempts+1,updated_at=?` + epoch + ` FROM batch
- WHERE event_inbox.id=batch.inbox_id AND tenant_id IS NOT DISTINCT FROM ? AND lease_epoch=batch.epoch
- AND processing_state=batch.state AND routing_version=batch.version AND canonical_digest=batch.digest` + guard
+ next_attempt_at=NULL,attempts=attempts+1,updated_at=? FROM batch
+ WHERE event_inbox.id=batch.inbox_id AND tenant_id IS NOT DISTINCT FROM ? AND lease_owner=? AND lease_epoch=batch.epoch
+ AND processing_state=batch.state AND routing_version=batch.version AND canonical_digest=batch.digest AND lease_until>` + deadline
 	res, err := tx.ExecContext(ctx, s.q(update), claimArgs...)
 	if err != nil {
 		return err
 	}
+	return checkBatchSize(res, len(claims))
+}
+
+func checkBatchSize(res sql.Result, size int) error {
 	n, err := res.RowsAffected()
-	if err == nil && n != int64(len(claims)) {
+	if err == nil && n != int64(size) {
 		return work.ErrLeaseLost
 	}
 	return err
