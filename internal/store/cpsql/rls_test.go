@@ -67,6 +67,18 @@ func TestRowLevelSecurity(t *testing.T) {
 
 	ta, tb := tenant(), tenant()
 	ctxA, ctxB := pg.WithTenant(ctx, ta), pg.WithTenant(ctx, tb)
+	for _, scope := range []struct {
+		ctx  context.Context
+		want int
+	}{{ctxA, 0}, {ctx, 1}} {
+		var rows int
+		if err := s.db.QueryRowContext(scope.ctx, "SELECT count(*) FROM event_inbox_audit").Scan(&rows); err != nil || rows != scope.want {
+			t.Fatalf("audit cursor visibility: rows=%d want=%d err=%v", rows, scope.want, err)
+		}
+	}
+	if _, ok, err := s.ScheduledInboxAudit(ctxA, "", 1, time.Second, time.Minute); err == nil || ok {
+		t.Fatalf("tenant advanced the global audit: claimed=%v err=%v", ok, err)
+	}
 	w, created, err := s.CreateWork(ctxA, newWork(ta, cpkit.NewID()))
 	if err != nil || !created {
 		t.Fatalf("create in own tenant: %v", err)

@@ -382,27 +382,29 @@ func (in *Ingestor) Replay(ctx context.Context, rec eventing.Record) error {
 }
 
 func (in *Ingestor) auditInbox(ctx context.Context) error {
+	const pageGap, cycleGap = 50 * time.Millisecond, time.Minute
 	cursor := ""
 	for ctx.Err() == nil {
 		pageCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		result, err := in.Store.AuditInbox(pageCtx, cursor, 500)
+		result, claimed, err := in.Store.ScheduledInboxAudit(pageCtx, cursor, 500, pageGap, cycleGap)
 		cancel()
 		delay := time.Second
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			in.Metrics.event("audit_failed")
 			in.log().Warn("event consistency check failed", "reason", failureClass(err))
-		} else {
+		} else if claimed {
 			if result.MissingDecision+result.MissingWake+result.MissingWork > 0 {
 				in.Metrics.event("audit_mismatch")
-				in.log().Error("event receipts inconsistent", "missing_decisions", result.MissingDecision, "missing_work", result.MissingWork, "missing_wake", result.MissingWake, "after", cursor)
+				in.log().Error("event receipts inconsistent", "missing_decisions", result.MissingDecision, "missing_work", result.MissingWork, "missing_wake", result.MissingWake, "after", result.After)
 			}
 			cursor = result.Next
 			if cursor == "" {
-				delay = time.Minute
+				delay = cycleGap
 			} else {
-				delay = 50 * time.Millisecond
+				delay = pageGap
 			}
 		}
 		timer := time.NewTimer(delay)
