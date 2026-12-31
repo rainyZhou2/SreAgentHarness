@@ -107,12 +107,12 @@ class Lab:
     def pg(self, sql):
         return run(*self.psql, "-c", sql, env=dict(self.env, PGOPTIONS="-c statement_timeout=30000"))
 
-    def start_db(self):
+    def start_db(self, wal_gib):
         data = self.root / "pg"
         run("initdb", "--no-locale", "-E", "UTF8", "-D", data, "-U", "dbadmin",
             "--auth-local=trust", "--auth-host=reject", env=self.env)
         opts = (f"-p {self.port} -k {self.root} -c listen_addresses='' -c shared_preload_libraries=pg_stat_statements "
-                "-c shared_buffers=1GB -c max_wal_size=2GB -c autovacuum_naptime=2s "
+                f"-c shared_buffers=1GB -c max_wal_size={wal_gib}GB -c autovacuum_naptime=2s "
                 "-c autovacuum_vacuum_cost_delay=0 -c autovacuum_vacuum_scale_factor=0.05 -c wal_compression=lz4")
         self.cleanup.callback(self.stop_db, data)
         run("pg_ctl", "-D", data, "-l", self.out / "postgres.log", "-o", opts, "-w", "-t", "30", "start", env=self.env)
@@ -132,8 +132,8 @@ class Lab:
         self.cleanup.callback(stop, proc)
         return proc
 
-    def start(self, settings):
-        url = self.start_db()
+    def start(self, settings, wal_gib):
+        url = self.start_db(wal_gib)
         port, secret, key, token = free_port(), secrets.token_hex(32), secrets.token_hex(32), secrets.token_hex(32)
         nats_config = self.root / "nats.conf"
         nats_config.write_text(f'authorization {{ token: "{secret}" }}')
@@ -245,13 +245,17 @@ class Lab:
                 raise RuntimeError("incomplete database export")
 
 
-def disk_budget(plan, binaries, settings, pilot):
+def disk_budget(plan, binaries, settings, pilot, wal_gib=2):
+    if type(wal_gib) is not int or not 1 <= wal_gib <= 32:
+        raise ValueError("wal-gib must be an integer in 1..32")
     per_key = 6144 if plan["scenario"] == "hot" else 12288
     measured = None
     if pilot is not None:
         report = hot_audit.audit(pilot)
         source = hot_audit.read(pilot / "plan.json")
         env = hot_audit.read(pilot / "conditions.json")
+        if env.get("postgres_settings", [])[:1] != [f"{wal_gib}GB"]:
+            raise ValueError("pilot requires matching PostgreSQL max_wal_size")
         rows = report["unique"]["persisted"]
         if (not report["ok"] or rows < 50000 or env["binaries"] != binaries or hot_audit.read(pilot / "config.json") != settings
                 or source["scenario"] != plan["scenario"] or source["redeliver_every"] != plan["redeliver_every"]):
@@ -260,8 +264,9 @@ def disk_budget(plan, binaries, settings, pilot):
         evidence = sum(path.stat().st_size for path in pilot.iterdir() if path.is_file())
         measured = math.ceil((growth + evidence) / rows)
         per_key = max(4096, math.ceil(measured * 1.35))
-    required = FLOOR + 3*GIB + plan["rate"] * plan["seconds"] * per_key
-    return dict(required=required, reserve=FLOOR, wal_and_temp=3*GIB, bytes_per_key=per_key,
+    wal_and_temp = (wal_gib + 1) * GIB
+    required = FLOOR + wal_and_temp + plan["rate"] * plan["seconds"] * per_key
+    return dict(required=required, reserve=FLOOR, wal_and_temp=wal_and_temp, bytes_per_key=per_key,
                 measured_per_key=measured, pilot_sha256=hot_audit.digest(pilot / "hashes.json") if pilot else None)
 
 
@@ -273,7 +278,7 @@ def execute(args):
     binaries = args.bin_dir.resolve()
     tmp = "/private/tmp" if sys.platform == "darwin" else "/tmp"
     hashes = {name: hot_audit.digest(binaries / name) for name in ("harness", "harness-loadgen")}
-    budget = disk_budget(plan, hashes, settings, args.pilot)
+    budget = disk_budget(plan, hashes, settings, args.pilot, args.wal_gib)
     save(out / "disk.json", budget)
     if min(shutil.disk_usage(path).free for path in (out, tmp)) < budget["required"]:
         raise RuntimeError(f"insufficient free space, projected requirement {budget['required']} bytes including reserve")
@@ -281,7 +286,7 @@ def execute(args):
     save(out / "plan.json", plan)
     with tempfile.TemporaryDirectory(dir=tmp, prefix="hot-work-") as root, ExitStack() as cleanup:
         lab = Lab(Path(root), out, binaries, cleanup)
-        hosts, env = lab.start(settings)
+        hosts, env = lab.start(settings, args.wal_gib)
         safety = lab.pg("SHOW fsync; SHOW synchronous_commit; SHOW full_page_writes; "
                         "SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname='receiver'").splitlines()
         if safety != ["on", "on", "on", "f|f"]:
@@ -293,6 +298,8 @@ def execute(args):
                           postgres_settings=lab.pg("SHOW max_wal_size; SHOW wal_compression; SHOW shared_buffers; "
                                                    "SHOW autovacuum_naptime; SHOW autovacuum_vacuum_cost_delay; "
                                                    "SHOW autovacuum_vacuum_scale_factor").splitlines())
+        if conditions["postgres_settings"][:1] != [f"{args.wal_gib}GB"]:
+            raise RuntimeError("unexpected PostgreSQL max_wal_size")
         save(out / "conditions.json", conditions)
         lab.guard()
         lab.pg("SELECT pg_stat_statements_reset()")
@@ -311,6 +318,7 @@ def main():
     load = commands.add_parser("run")
     load.add_argument("--bin-dir", required=True, type=Path)
     load.add_argument("--workers", type=int, default=3, help="inbox workers per service replica (1..32)")
+    load.add_argument("--wal-gib", type=int, default=2, help="isolated PostgreSQL max_wal_size in GiB (1..32)")
     load.add_argument("--pilot", type=Path, help="calibrate disk projections from a reconciled run")
     load.add_argument("--scenario", choices=["hot", "mixed"], default="hot")
     load.add_argument("--rate", type=int, default=1000, help="unique events/s, excluding redeliveries")

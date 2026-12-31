@@ -55,17 +55,24 @@ class HotWorkTests(unittest.TestCase):
         settings = hot_work.config(1)
         default = hot_work.disk_budget(self.plan, {}, settings, None)
         self.assertGreater(default["required"], 11 * hot_work.GIB)
+        expanded = hot_work.disk_budget(self.plan, {}, settings, None, 14)
+        self.assertEqual(expanded["required"] - default["required"], 12 * hot_work.GIB)
+        for wal in (0, -1, 33, 2.5):
+            with self.assertRaises(ValueError):
+                hot_work.disk_budget(self.plan, {}, settings, None, wal)
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
             hot_work.save(out / "hashes.json", {})
             hot_work.save(out / "config.json", settings)
-            hot_work.save(out / "conditions.json", dict(binaries={}, initial_bytes=100))
+            hot_work.save(out / "conditions.json", dict(binaries={}, initial_bytes=100, postgres_settings=["2GB"]))
             hot_work.save(out / "execution.json", dict(final_bytes=200000100))
             hot_work.save(out / "plan.json", self.plan)
             report = dict(ok=True, unique={"persisted": 50000})
             with patch.object(hot_audit, "audit", return_value=report):
                 calibrated = hot_work.disk_budget(self.plan, {}, settings, out)
                 self.assertGreaterEqual(calibrated["bytes_per_key"], 5400)
+                with self.assertRaises(ValueError):
+                    hot_work.disk_budget(self.plan, {}, settings, out, 14)
                 with self.assertRaises(ValueError):
                     hot_work.disk_budget(self.plan, {}, hot_work.config(3), out)
                 report["ok"] = False
