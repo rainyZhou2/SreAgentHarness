@@ -211,6 +211,40 @@ func TestLiveDecisionQueueComparisonsPreserveRawAndMissingLimits(t *testing.T) {
 	}
 }
 
+func TestLiveDecisionReviewDistinguishesMeasuredOverloads(t *testing.T) {
+	c, d := ttftDecisionFixture(t)
+	for _, tc := range []struct {
+		raw   string
+		count int
+	}{
+		{"prefill queue 2 (limit 3); decode queue 5 (limit 5)", 0},
+		{"prefill queue 500; decode queue 9", 0},
+		{"decode queue 19 (limit 13); prefill queue 21", 1},
+		{"prefill queue 9 (limit 3); decode queue 10 (limit 7)", 2},
+	} {
+		c.Evidence[0].Summary = tc.raw
+		p, err := d.prompt(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := p.request(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := req.Messages[0].Parts
+		count := 0
+		for _, above := range req.queues.above {
+			if above {
+				count++
+			}
+		}
+		if count != tc.count || len(parts) != 2 || strings.Contains(parts[1].Text, "Queues strictly above a measured limit: 0") != (tc.count == 0) ||
+			!strings.Contains(parts[0].Text, tc.raw) || !strings.Contains(parts[1].Text, "Options: abstain | decode | prefill") {
+			t.Fatalf("missing comparison or changed evidence and options: %v", parts)
+		}
+	}
+}
+
 func TestLiveDecisionQueueComparisonRequiresUniqueValidReadings(t *testing.T) {
 	c, d := ttftDecisionFixture(t)
 	for _, raw := range []string{

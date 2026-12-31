@@ -11,6 +11,15 @@ type queueMeasurements struct {
 	above map[int]bool
 }
 
+func (q queueMeasurements) hasBreach() bool {
+	for _, above := range q.above {
+		if above {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep every clause in the original evidence. In the review, measurements
 // with explicit limits precede incomplete ones regardless of their values.
 func compareQueues(labels, summaries []string) (queueMeasurements, bool) {
