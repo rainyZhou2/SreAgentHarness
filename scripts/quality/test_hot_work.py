@@ -9,6 +9,36 @@ import hot_work
 
 
 class HotWorkTests(unittest.TestCase):
+    def test_burst_includes_each_replay_and_drain(self):
+        plan = hot_audit.workload("hot", 20000, 60, 10, 200)
+        self.assertEqual(plan["clients"]["a"]["batch_rate"], 200)
+        totals = dict(planned=1320000, written=1320000, sent_after_window=0, written_after_window=0)
+        gate = hot_audit.burst_window
+        self.assertTrue(gate(plan, True, totals, 1200000, 300000, 300)["passed"])
+        for changed in [dict(written_after_window=1), dict(sent_after_window=1), dict(written=1319999)]:
+            self.assertFalse(gate(plan, True, dict(totals, **changed), 1200000, 0, 0)["passed"])
+        for args in [(False, 1200000, 0, 0), (True, 1199999, 0, 0), (True, 1200000, None, 0),
+                     (True, 1200000, 300001, 0), (True, 1200000, 0, 301)]:
+            self.assertFalse(gate(plan, args[0], totals, *args[1:])["passed"])
+        self.assertFalse(gate(dict(plan, seconds=59), True, totals, 1200000, 0, 0)["passed"])
+
+    def test_batched_schedule_is_checked(self):
+        self.assertNotIn("batch_rate", self.plan)
+        for rate in [-1, 125, 201, 11000, 200.0]:
+            with self.assertRaises(ValueError):
+                hot_audit.workload("hot", 20000, 60, 10, rate)
+        plan = hot_audit.workload("hot", 20000, 1, 10, 200)
+        for index, size, sent in [(0, 54, 0), (1, 55, 0), (55, 55, 4999999)]:
+            with self.assertRaises(ValueError):
+                hot_audit.Reconciliation(plan).sample("a", dict(index=index, event=f"a-{index}", sent_ns=sent,
+                                                               request_events=size, failure="transport"), Counter())
+        ledger = hot_audit.Reconciliation(plan)
+        ledger.sample("a", dict(index=55, event="a-55", sent_ns=5000000, request_events=55, failure="transport"), Counter())
+        ledger.sample("a", dict(index=56, event="a-56", sent_ns=5000000, failure="transport"), Counter())
+        self.assertEqual(ledger.latencies["send_lag_ms"], {0: 2})
+        self.assertTrue(hot_work.config(3, True)["work"]["event_inbox"]["compress_payloads"])
+        self.assertNotIn("compress_payloads", hot_work.config(3)["work"]["event_inbox"])
+
     def test_sustained_window_requires_latency_and_complete_delivery(self):
         plan = hot_audit.workload("hot", 5000, 900, 10)
         times = {"intake_ms": dict(n=4950000, p95=100, p99=250), "db_ms": dict(n=4500000, p99=5000)}

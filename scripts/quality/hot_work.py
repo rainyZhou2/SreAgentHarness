@@ -78,7 +78,7 @@ def swap_bytes():
     return (int(info["SwapTotal"]) - int(info["SwapFree"])) * 1024
 
 
-def config(workers):
+def config(workers, compress_payloads=False):
     if not 1 <= workers <= 32:
         raise ValueError("each replica requires 1..32 event workers")
     work = {
@@ -90,6 +90,8 @@ def config(workers):
         "templates": [{"id": "review", "version": 1, "kind": "incident",
                        "stages": [{"id": "ack", "type": "confirm", "confirm": {"prompt": "Review signal"}}]}],
     }
+    if compress_payloads:
+        work["event_inbox"]["compress_payloads"] = True
     return {"settings": {"default_tenant": "load"}, "work": work}
 
 
@@ -226,6 +228,12 @@ class Lab:
         for p in self.servers[1:]:
             stop(p)
         self.servers = self.servers[:1]
+        save(self.out / "storage.json", json.loads(self.pg("""
+            SELECT json_build_object('rows_sampled', count(*), 'packed', count(payload_snappy),
+                'packed_bytes', sum(octet_length(payload_snappy)), 'inbox_bytes', pg_total_relation_size('event_inbox'),
+                'wal', (SELECT row_to_json(w) FROM pg_stat_wal w),
+                'inbox', (SELECT row_to_json(t) FROM pg_stat_user_tables t WHERE relid='event_inbox'::regclass))
+            FROM (SELECT payload_snappy FROM event_inbox ORDER BY id LIMIT 10000) sample""")))
         save(self.out / "controls.json", json.loads(self.pg(hot_audit.CONTROLS)))
         (self.out / "controls.sql").write_text(hot_audit.CONTROLS)
         sql = hot_audit.EVENTS
@@ -264,6 +272,7 @@ def disk_budget(plan, binaries, settings, pilot, wal_gib=2, vacuum_ms=0):
             raise ValueError("pilot requires matching vacuum delay")
         rows = report["unique"]["persisted"]
         if (not report["ok"] or rows < 50000 or env["binaries"] != binaries or hot_audit.read(pilot / "config.json") != settings
+                or source.get("batch_rate") != plan.get("batch_rate")
                 or source["scenario"] != plan["scenario"] or source["redeliver_every"] != plan["redeliver_every"]):
             raise ValueError("pilot requires 50000+ reconciled keys and matching binaries, settings, scenario and redelivery")
         growth = hot_audit.read(pilot / "execution.json")["final_bytes"] - env["initial_bytes"]
@@ -277,8 +286,8 @@ def disk_budget(plan, binaries, settings, pilot, wal_gib=2, vacuum_ms=0):
 
 
 def execute(args):
-    plan = hot_audit.workload(args.scenario, args.rate, args.seconds, args.redeliver_every)
-    settings = config(args.workers)
+    plan = hot_audit.workload(args.scenario, args.rate, args.seconds, args.redeliver_every, args.batch_rate)
+    settings = config(args.workers, args.compress_payloads)
     out = args.out.resolve()
     out.mkdir(mode=0o700)
     binaries = args.bin_dir.resolve()
@@ -333,9 +342,13 @@ def main():
     load.add_argument("--rate", type=int, default=1000, help="unique events/s, excluding redeliveries")
     load.add_argument("--seconds", type=int, default=3)
     load.add_argument("--redeliver-every", type=int, default=0, help="extra copy per N unique events")
+    load.add_argument("--batch-rate", type=int, default=0, help="batch arrivals/s per client (default individual arrivals)")
+    load.add_argument("--compress-payloads", action="store_true", help="enable PostgreSQL inbox compression on both replicas")
     for cmd in (load, commands.add_parser("audit")):
         cmd.add_argument("--out", type=Path, required=True)
-        cmd.add_argument("--require-sustained-window", action="store_true", help="also enforce the normal-load window thresholds")
+        gate = cmd.add_mutually_exclusive_group()
+        gate.add_argument("--require-sustained-window", action="store_true", help="also enforce the normal-load window thresholds")
+        gate.add_argument("--require-burst-window", action="store_true", help="also enforce 20k/s for 60s and drain within 300s")
     args = parser.parse_args()
     os.umask(0o077)
     def interrupt(signum, frame):
@@ -344,7 +357,9 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     result = execute(args) if args.command == "run" else hot_audit.audit(args.out)
     print(json.dumps(result, indent=2))
-    return 0 if result["ok"] and (not args.require_sustained_window or result["sustained_window"]["passed"]) else 1
+    passed = (result["ok"] and (not args.require_sustained_window or result["sustained_window"]["passed"])
+              and (not args.require_burst_window or result["burst_window"]["passed"]))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

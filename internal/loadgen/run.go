@@ -24,6 +24,7 @@ type Config struct {
 	QueueDelay        time.Duration `json:"queue_delay_ns,omitempty"`
 	VerifyConcurrency int           `json:"verify_concurrency,omitempty"`
 	BatchSize         int           `json:"batch_size,omitempty"`
+	BatchRate         int64         `json:"batch_rate,omitempty"`
 	EventBytes        int           `json:"event_bytes,omitempty"`
 	Timeout           time.Duration `json:"timeout_ns"`
 	Work              string        `json:"work,omitempty"`
@@ -54,6 +55,11 @@ func (c Config) validate() error {
 	if c.BatchSize < 0 || c.BatchSize > 64 || c.EventBytes < 0 || c.EventBytes > 1<<20 ||
 		c.BatchSize > 1 && (!c.Async || c.EventBytes*c.BatchSize+c.BatchSize+1 > 1<<20) {
 		return errors.New("invalid event batch size or body size")
+	}
+	if c.BatchRate != 0 && (c.BatchRate < int64(time.Second/maxBatchWait) || c.BatchRate > c.Rate/2 ||
+		c.Rate%c.BatchRate != 0 || c.Rate/c.BatchRate > int64(c.BatchSize) ||
+		int64(c.Duration%time.Second)*c.BatchRate%int64(time.Second) != 0) {
+		return errors.New("batch-rate requires at least 200 whole batches/s, 2..batch-size events each and a whole number of batches")
 	}
 	if c.SubjectSpan < 0 || c.RedeliverEvery < 0 || c.RedeliverEvery > 1_000_000 || c.RedeliverEvery != 0 && c.Repeat > 1 {
 		return errors.New("invalid subject rotation or redelivery settings")
@@ -278,8 +284,15 @@ func (c Config) senderCapacity(count, width int64) int {
 	return int((min(count, queued) + width - 1) / width)
 }
 
+func (c Config) batchWidth() int64 {
+	if c.BatchRate > 0 {
+		return c.Rate / c.BatchRate
+	}
+	return min(int64(max(c.BatchSize, 1)), c.Rate*int64(maxBatchWait)/int64(time.Second)+1)
+}
+
 func (c *client) startWorkers(ctx context.Context, count int64) <-chan Sample {
-	width := min(int64(max(c.BatchSize, 1)), c.Rate*int64(maxBatchWait)/int64(time.Second)+1)
+	width := c.batchWidth()
 	jobs := make(chan []Sample, c.senderCapacity(count, width))
 	results := make(chan Sample, c.Concurrency)
 	var senders, verifiers sync.WaitGroup
@@ -385,5 +398,8 @@ func finish(ctx context.Context, s *Sample) {
 }
 
 func (c *client) scheduled(i int64) time.Time {
+	if c.BatchRate > 0 {
+		i -= i % c.batchWidth()
+	}
 	return c.start.Add(time.Duration(i/c.Rate)*time.Second + time.Duration((i%c.Rate)*int64(time.Second)/c.Rate))
 }

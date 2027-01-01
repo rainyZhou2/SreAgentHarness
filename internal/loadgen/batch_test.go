@@ -144,6 +144,37 @@ func TestSignedBatchMixedStatusesAndReadback(t *testing.T) {
 	}
 }
 
+func TestBatchArrivalClock(t *testing.T) {
+	c := client{Config: batchConfig("http://127.0.0.1:1234"), start: time.Now()}
+	c.Rate, c.Duration, c.BatchSize = 11000, time.Minute, 64
+	if c.batchWidth() != 56 || c.scheduled(1).Sub(c.start) != time.Second/11000 {
+		t.Fatal("unexpected individual arrival clock")
+	}
+	c.BatchRate = 200
+	if err := c.validate(); err != nil || c.batchWidth() != 55 {
+		t.Fatal(err, c.batchWidth())
+	}
+	for i := int64(0); i < 660000; i++ {
+		if got, want := c.scheduled(i).Sub(c.start), time.Duration(i/55)*5*time.Millisecond; got != want {
+			t.Fatalf("event %d: %s, want %s", i, got, want)
+		}
+	}
+	for _, rate := range []int64{-1, 125, 199, 203, 11000, 22000} {
+		c.BatchRate = rate
+		if c.validate() == nil {
+			t.Errorf("accepted batch rate %d", rate)
+		}
+	}
+	c.BatchRate, c.BatchSize = 200, 54
+	if c.validate() == nil {
+		t.Fatal("accepted oversized group")
+	}
+	c.BatchSize, c.Duration = 64, time.Minute+time.Millisecond
+	if c.validate() == nil {
+		t.Fatal("accepted partial group")
+	}
+}
+
 func TestBatchBoundsAndMalformedResponses(t *testing.T) {
 	invalid := []func(*Config){
 		func(c *Config) { c.BatchSize = 65 },
