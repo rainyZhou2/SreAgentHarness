@@ -71,7 +71,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def workload(scenario, rate, seconds, every, batch_rate=0):
+def workload(scenario, rate, seconds, every, batch_rate=0, recovery_seconds=0):
     if (scenario not in ("hot", "mixed") or not 2 <= rate <= 20000 or rate % 2 or not 1 <= seconds <= 3600
             or not 0 <= every <= rate//2 or every and (rate//2) % every):
         raise ValueError("require 2..20000 unique/s, an even split with whole redeliveries, and 1..3600 seconds")
@@ -80,13 +80,40 @@ def workload(scenario, rate, seconds, every, batch_rate=0):
                                                      or not 2 <= per_client//batch_rate <= 64):
         raise ValueError("require at least 200 batches/s per client with 2..64 deliveries in each whole batch")
     arrival = dict(batch_rate=batch_rate) if batch_rate else {}
+    recovery = {}
+    if type(recovery_seconds) is not int or not 0 <= recovery_seconds <= 300:
+        raise ValueError("recovery requires 0..300 seconds")
+    if recovery_seconds:
+        if (rate, seconds) != (20000, 60) or not batch_rate or every and 2500 % every:
+            raise ValueError("recovery requires a 60s 20k/s batch source with whole replays at 5k/s")
+        lower = 2500 + (2500//every if every else 0)
+        if lower % batch_rate or lower < 2*batch_rate:
+            raise ValueError("recovery requires whole batches at 5k/s")
+        recovery = dict(recovery_rate=5000, recovery_seconds=recovery_seconds)
     clients = {}
     for name in ("a", "b"):
         clients[name] = dict(tenant="load", source="probe", type="signal.observed", subject="service://lab/pool",
                              rate=per_client, redeliver_every=every, batch_size=64, event_bytes=1024,
                              subject_span=125 if name == "b" and scenario == "mixed" else 0,
                              concurrency=64, verify_concurrency=32, **arrival)
-    return dict(scenario=scenario, rate=rate, seconds=seconds, redeliver_every=every, clients=clients, **arrival)
+        if recovery:
+            clients[name].update(recovery_rate=lower, recovery_seconds=recovery_seconds)
+    return dict(scenario=scenario, rate=rate, seconds=seconds, redeliver_every=every, clients=clients, **arrival, **recovery)
+
+
+def planned_keys(plan):
+    return plan["rate"] * plan["seconds"] + plan.get("recovery_rate", 0) * plan.get("recovery_seconds", 0)
+
+
+def deliveries(cfg, seconds):
+    return cfg["rate"] * seconds + cfg.get("recovery_rate", 0) * cfg.get("recovery_seconds", 0)
+
+
+def phase(cfg, seconds, index):
+    boundary = seconds * cfg["rate"]
+    if index < boundary:
+        return index, cfg["rate"], 0, seconds
+    return index - boundary, cfg["recovery_rate"], seconds, seconds + cfg["recovery_seconds"]
 
 
 def source_key(name, cfg, ordinal):
@@ -99,7 +126,7 @@ def source_key(name, cfg, ordinal):
 def source_digest(plan):
     h = hashlib.sha256()
     for name, cfg in plan["clients"].items():
-        for ordinal in range(plan["rate"]//2 * plan["seconds"]):
+        for ordinal in range(planned_keys(plan)//2):
             event, subject = source_key(name, cfg, ordinal)
             h.update(f"{event}\t{subject}\n".encode())
     return h.hexdigest()
@@ -141,18 +168,18 @@ ORIGINAL, REPLAY, ACK, NEW, VERIFIED, ON_TIME = (1, 2, 4, 8, 16, 32)
 
 def identity(plan, name, index):
     cfg = plan["clients"][name]
-    check(0 <= index < cfg["rate"] * plan["seconds"], "index out of bounds")
+    check(0 <= index < deliveries(cfg, plan["seconds"]), "index out of bounds")
     n = cfg["redeliver_every"]
     ordinal = index - ((index+1)//(n+1) if n else 0)
     event, subject = source_key(name, cfg, ordinal)
-    slot = ordinal + (plan["rate"]//2 * plan["seconds"] if name == "b" else 0)
+    slot = ordinal + (planned_keys(plan)//2 if name == "b" else 0)
     return slot, event, subject
 
 
 class Reconciliation:
     def __init__(self, plan):
         self.plan = plan
-        self.unique = plan["rate"] * plan["seconds"]
+        self.unique = planned_keys(plan)
         self.receipts = bytearray(16 * self.unique)
         self.flags = bytearray(self.unique)
         self.decisions = bytearray(self.unique)
@@ -202,7 +229,8 @@ class Reconciliation:
         group["throttled"] += decision == "attached_throttled"
         group["seen"] += 1
         group["last"] = max(group["last"], int(at))
-        self.observe(int(index)//self.plan["clients"][name]["rate"], "db_ms", int(us)*1000)
+        offset, rate, start, _ = phase(self.plan["clients"][name], self.plan["seconds"], int(index))
+        self.observe(start + offset//rate, "db_ms", int(us)*1000)
 
     def controls(self, counters):
         for key in ("actions", "effects", "runs", "bad_outbox", "bad_sequences"):
@@ -230,14 +258,15 @@ class Reconciliation:
         bit = ORIGINAL if event == f"{name}-{index}" else REPLAY
         check(sample["event"] == event and not self.flags[slot] & bit, "duplicate or invalid sample " + event)
         flags = self.flags[slot] | bit
-        second = index//cfg["rate"]
-        duration = self.plan["seconds"] * 10**9
-        first = index
+        offset, rate, start, end = phase(cfg, self.plan["seconds"], index)
+        second = start + offset//rate
+        duration = end * 10**9
+        first = offset
         if cfg.get("batch_rate"):
-            width = cfg["rate"]//cfg["batch_rate"]
-            first -= index % width
-            check(sample.get("request_events") == (width if first == index else None), "unexpected batch boundary")
-        scheduled, sent = first * 10**9//cfg["rate"], sample["sent_ns"]
+            width = rate//cfg["batch_rate"]
+            first -= offset % width
+            check(sample.get("request_events") == (width if first == offset else None), "unexpected batch boundary")
+        scheduled, sent = start * 10**9 + first * 10**9//rate, sample["sent_ns"]
         totals["sent"] += 1
         totals["sent_after_window"] += sent >= duration
         totals["requests"] += "request_events" in sample
@@ -278,8 +307,10 @@ class Reconciliation:
                         duration_ns=self.plan["seconds"]*10**9, timeout_ns=12*10**9, queue_delay_ns=3*10**9)
         expected["async"] = True
         expected.setdefault("batch_rate", 0)
+        expected.setdefault("recovery_rate", 0)
+        expected.setdefault("recovery_seconds", 0)
         check(all(config.get(k, 0) == v for k, v in expected.items()), "changed generator settings")
-        totals = Counter(planned=config["rate"] * self.plan["seconds"])
+        totals = Counter(planned=deliveries(config, self.plan["seconds"]))
         failures = Counter()
         with gzip.open(out / (name + ".jsonl.gz"), "rt") as stream:
             for raw in stream:
@@ -303,6 +334,10 @@ class Reconciliation:
                 check(not any(self.receipts[16*offset:16*offset+16]), "unsubmitted key persisted")
         summary = {key: sum(n for f, n in counts.items() if f & mask) for key, mask in
                    (("sent", ORIGINAL | REPLAY), ("written_in_window", ON_TIME), ("accepted", ACK), ("verified", VERIFIED))}
+        if self.plan.get("recovery_seconds"):
+            span = self.plan["rate"] * self.plan["seconds"]//2
+            summary["burst_written_in_window"] = sum(bool(f & ON_TIME) for base in (0, self.unique//2)
+                                                     for f in self.flags[base:base+span])
         persisted = sum(self.db[k] for k in ("PROCESSED", "NEW", "FAILED", "DEAD"))
         return dict(summary, planned=self.unique, persisted=persisted, missing=self.unique-persisted,
                     unknown_commits=persisted-summary["accepted"])
@@ -342,7 +377,7 @@ def sustained_window(plan, reconciled, times, written):
 def burst_window(plan, reconciled, totals, written, last_ms, drained_s):
     checks = dict(
         workload=plan["rate"] == 20000 and plan["seconds"] == 60,
-        reconciled=reconciled, unique_in_window=written == plan["rate"] * plan["seconds"],
+        reconciled=reconciled, unique_in_window=written == planned_keys(plan),
         deliveries_in_window=totals["written"] == totals["planned"] and
         totals["sent_after_window"] == totals["written_after_window"] == 0,
         decisions=last_ms is not None and last_ms <= 300000, drained=drained_s <= 300)
@@ -358,7 +393,8 @@ def audit(out):
     for name, checksum in hashes.items():
         check(name == (out / name).name and digest(out / name) == checksum, "changed evidence " + name)
     plan = read(out / "plan.json")
-    frozen = workload(plan["scenario"], plan["rate"], plan["seconds"], plan["redeliver_every"], plan.get("batch_rate", 0))
+    frozen = workload(plan["scenario"], plan["rate"], plan["seconds"], plan["redeliver_every"],
+                      plan.get("batch_rate", 0), plan.get("recovery_seconds", 0))
     check(plan == dict(frozen, source_sha256=source_digest(frozen)), "source manifest mismatch")
     ledger = Reconciliation(plan)
     with gzip.open(out / "events.tsv.gz", "rt") as stream:
@@ -391,7 +427,7 @@ def audit(out):
     burst = burst_window(plan, ok, totals, unique["written_in_window"], after_window, drain["after_window"])
     return dict(ok=ok, sustained_window=window, burst_window=burst, drained=drained, metrics_match=consistent, metrics=observed, counts=totals,
                 start_skew_ms=round((max(starts)-min(starts))/10**6, 3), last_decision_after_window_ms=after_window,
-                unique_written_per_second=round(unique["written_in_window"]/plan["seconds"], 3),
+                unique_written_per_second=round(unique.get("burst_written_in_window", unique["written_in_window"])/plan["seconds"], 3),
                 unique=unique, failures=failures, database=ledger.db, controls=controls, latencies=latencies,
                 windows=[dict(start_s=s, **{k: percentiles(h) for k, h in hists.items()})
                          for s, hists in sorted(ledger.windows.items())])

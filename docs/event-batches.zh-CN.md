@@ -85,6 +85,8 @@ python3 scripts/quality/hot_work.py audit --out "$trial/mixed"
 
 例如 `--rate 20000 --seconds 60 --redeliver-every 10 --batch-rate 200 --require-burst-window` 会让两个进程各每 5 ms 发一批 55 条。运行和复核都支持 `--require-burst-window`。要求全部 120 万唯一事件及重投在窗口内写完、逐条对账成功、300 秒内决策并排空。无恢复段时只覆盖突发窗口和停流排空。单看 `ok` 只能说明对账通过。
 
+连续恢复测试可用 `--rate 20000 --seconds 60 --redeliver-every 10 --batch-rate 250 --recovery-seconds 60 --require-burst-window`。每个进程在同一时钟上每 4 ms 发一批，首分钟每批 44 条，下一分钟每批 11 条。发压器的 `-recovery-rate` 含重投。两段共 150 万个唯一事件，保持同一工单、连接池、数据库和确认队列。首次窗口按 60 秒截断，后一段按自身截止时间检查。总投递数包括恢复段，`unique_written_per_second` 仅统计突发段。`drain.json` 从突发结束计时，包含恢复段耗时。按 10 秒分桶复核积压与延迟。
+
 `--compress-payloads` 打开两个副本的正文压缩。查看 `storage.json` 中按 ID 取前一万条的压缩命中和字节数、全表含索引大小、WAL 及清理统计。填充内容可高度压缩，上线前需用实际载荷复验。
 
 临时库保留持久性设置，使用 1 GiB 共享缓存、默认 2 GiB WAL 软上限（`--wal-gib` 可设为 1–32，启动时核对数据库实际值）、LZ4 压缩和下文的自动清理参数。脚本启动前按事件数预估空间，运行中监测磁盘、交换空间和服务及发压进程的内存。可用空间低于 8 GiB 时中止。单机压力测试会使用本机 CPU 和 I/O，请在专用环境运行。

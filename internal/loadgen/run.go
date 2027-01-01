@@ -25,6 +25,8 @@ type Config struct {
 	VerifyConcurrency int           `json:"verify_concurrency,omitempty"`
 	BatchSize         int           `json:"batch_size,omitempty"`
 	BatchRate         int64         `json:"batch_rate,omitempty"`
+	RecoveryRate      int64         `json:"recovery_rate,omitempty"`
+	RecoverySeconds   int64         `json:"recovery_seconds,omitempty"`
 	EventBytes        int           `json:"event_bytes,omitempty"`
 	Timeout           time.Duration `json:"timeout_ns"`
 	Work              string        `json:"work,omitempty"`
@@ -60,6 +62,12 @@ func (c Config) validate() error {
 		c.Rate%c.BatchRate != 0 || c.Rate/c.BatchRate > int64(c.BatchSize) ||
 		int64(c.Duration%time.Second)*c.BatchRate%int64(time.Second) != 0) {
 		return errors.New("batch-rate requires at least 200 whole batches/s, 2..batch-size events each and a whole number of batches")
+	}
+	if c.RecoveryRate != 0 || c.RecoverySeconds != 0 {
+		if c.BatchRate == 0 || c.RecoveryRate < 2*c.BatchRate || c.RecoveryRate >= c.Rate ||
+			c.RecoveryRate%c.BatchRate != 0 || c.RecoverySeconds < 1 || c.RecoverySeconds > int64((48*time.Hour-c.Duration)/time.Second) {
+			return errors.New("recovery requires a lower whole-batch rate and a positive duration within the 48 hour limit")
+		}
 	}
 	if c.SubjectSpan < 0 || c.RedeliverEvery < 0 || c.RedeliverEvery > 1_000_000 || c.RedeliverEvery != 0 && c.Repeat > 1 {
 		return errors.New("invalid subject rotation or redelivery settings")
@@ -193,7 +201,7 @@ func RunSigned(ctx context.Context, c Config, token, sourceKey string, samples i
 	if token == "" {
 		return Report{}, errors.New("missing bearer token")
 	}
-	count := int64(c.Duration/time.Second)*c.Rate + (int64(c.Duration%time.Second)*c.Rate+999999999)/1000000000
+	count := c.planned()
 	if c.Work == "" {
 		last := c.event(count - 1)
 		if len(last.subject) > 512 {
@@ -224,6 +232,7 @@ func RunSigned(ctx context.Context, c Config, token, sourceKey string, samples i
 	out := json.NewEncoder(samples)
 	for s := range results {
 		r.Sent++
+		windowEnd := r.Started.Add(c.windowEnd(s.Index))
 		if s.RequestSize > 0 {
 			r.Requests++
 			r.RequestStatuses[s.RequestStatus]++
@@ -234,11 +243,11 @@ func RunSigned(ctx context.Context, c Config, token, sourceKey string, samples i
 				r.Writes++
 			}
 			writtenLag.add(s.Written.Sub(s.Scheduled))
-			if !s.Written.Before(r.Started.Add(c.Duration)) {
+			if !s.Written.Before(windowEnd) {
 				r.WrittenLate++
 			}
 		}
-		if !s.Sent.Before(r.Started.Add(c.Duration)) {
+		if !s.Sent.Before(windowEnd) {
 			r.AfterWindow++
 		}
 		lag.add(s.Sent.Sub(s.Scheduled))
@@ -282,6 +291,21 @@ func (c Config) senderCapacity(count, width int64) int {
 	}
 	queued := (c.Rate*int64(c.QueueDelay) + int64(time.Second) - 1) / int64(time.Second)
 	return int((min(count, queued) + width - 1) / width)
+}
+
+func (c Config) initialCount() int64 {
+	return int64(c.Duration/time.Second)*c.Rate + (int64(c.Duration%time.Second)*c.Rate+999999999)/1000000000
+}
+
+func (c Config) planned() int64 {
+	return c.initialCount() + c.RecoveryRate*c.RecoverySeconds
+}
+
+func (c Config) windowEnd(index int64) time.Duration {
+	if c.RecoveryRate > 0 && index >= c.initialCount() {
+		return c.Duration + time.Duration(c.RecoverySeconds)*time.Second
+	}
+	return c.Duration
 }
 
 func (c Config) batchWidth() int64 {
@@ -333,6 +357,9 @@ func (c *client) schedule(ctx context.Context, count, width int64, jobs chan<- [
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for first := int64(0); first < count && ctx.Err() == nil; first += width {
+		if c.RecoveryRate > 0 && first == c.initialCount() {
+			width = c.RecoveryRate / c.BatchRate
+		}
 		n := min(width, count-first)
 		if delay := time.Until(c.scheduled(first + n - 1)); delay > 0 {
 			timer.Reset(delay)
@@ -398,6 +425,11 @@ func finish(ctx context.Context, s *Sample) {
 }
 
 func (c *client) scheduled(i int64) time.Time {
+	if c.RecoveryRate > 0 && i >= c.initialCount() {
+		offset := i - c.initialCount()
+		batch := offset / (c.RecoveryRate / c.BatchRate)
+		return c.start.Add(c.Duration + time.Duration(batch*int64(time.Second)/c.BatchRate))
+	}
 	if c.BatchRate > 0 {
 		i -= i % c.batchWidth()
 	}

@@ -197,7 +197,7 @@ class Lab:
             clients.append(proc)
         while any(p.poll() is None for p in clients):
             self.guard(clients)
-            if time.monotonic() - started > plan["seconds"] + 45:
+            if time.monotonic() - started > plan["seconds"] + plan.get("recovery_seconds", 0) + 45:
                 raise TimeoutError("client deadline exceeded")
             time.sleep(0.5)
         drain = []
@@ -280,13 +280,14 @@ def disk_budget(plan, binaries, settings, pilot, wal_gib=2, vacuum_ms=0):
         measured = math.ceil((growth + evidence) / rows)
         per_key = max(4096, math.ceil(measured * 1.35))
     wal_and_temp = (wal_gib + 1) * GIB
-    required = FLOOR + wal_and_temp + plan["rate"] * plan["seconds"] * per_key
+    required = FLOOR + wal_and_temp + hot_audit.planned_keys(plan) * per_key
     return dict(required=required, reserve=FLOOR, wal_and_temp=wal_and_temp, bytes_per_key=per_key,
                 measured_per_key=measured, pilot_sha256=hot_audit.digest(pilot / "hashes.json") if pilot else None)
 
 
 def execute(args):
-    plan = hot_audit.workload(args.scenario, args.rate, args.seconds, args.redeliver_every, args.batch_rate)
+    plan = hot_audit.workload(args.scenario, args.rate, args.seconds, args.redeliver_every, args.batch_rate,
+                              args.recovery_seconds)
     settings = config(args.workers, args.compress_payloads)
     out = args.out.resolve()
     out.mkdir(mode=0o700)
@@ -343,6 +344,7 @@ def main():
     load.add_argument("--seconds", type=int, default=3)
     load.add_argument("--redeliver-every", type=int, default=0, help="extra copy per N unique events")
     load.add_argument("--batch-rate", type=int, default=0, help="batch arrivals/s per client (default individual arrivals)")
+    load.add_argument("--recovery-seconds", type=int, default=0, help="continue at 5k/s after the 20k/s burst")
     load.add_argument("--compress-payloads", action="store_true", help="enable PostgreSQL inbox compression on both replicas")
     for cmd in (load, commands.add_parser("audit")):
         cmd.add_argument("--out", type=Path, required=True)

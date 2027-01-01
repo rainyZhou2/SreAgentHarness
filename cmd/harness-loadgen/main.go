@@ -47,6 +47,8 @@ func run() error {
 	flag.DurationVar(&c.QueueDelay, "queue-delay", 0, "size the pending event queue by a planned arrival interval (0 uses concurrency)")
 	flag.IntVar(&c.BatchSize, "batch-size", 1, "maximum async events per signed request (1..64, 5ms collection window)")
 	flag.Int64Var(&c.BatchRate, "batch-rate", 0, "signed batch arrivals per second (0 for individual event arrivals)")
+	flag.Int64Var(&c.RecoveryRate, "recovery-rate", 0, "lower delivery rate after the initial window, at the same batch cadence")
+	flag.Int64Var(&c.RecoverySeconds, "recovery-seconds", 0, "seconds to continue at the recovery rate")
 	flag.IntVar(&c.EventBytes, "event-bytes", 0, "encoded event size including JSON padding, excluding batch framing")
 	flag.IntVar(&c.VerifyConcurrency, "verify-concurrency", 0, "independent event confirmation workers (default min(concurrency,32))")
 	path := flag.String("samples", "", "new private JSONL file for per-operation timings")

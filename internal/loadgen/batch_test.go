@@ -175,6 +175,37 @@ func TestBatchArrivalClock(t *testing.T) {
 	}
 }
 
+func TestRecoveryKeepsBurstDeadline(t *testing.T) {
+	c := client{Config: batchConfig("http://127.0.0.1:1234"), start: time.Now()}
+	c.Rate, c.Duration, c.BatchSize, c.BatchRate = 11000, time.Minute, 64, 250
+	c.RecoveryRate, c.RecoverySeconds = 2750, 60
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.planned() != 825000 || c.windowEnd(659999) != time.Minute || c.windowEnd(660000) != 2*time.Minute {
+		t.Fatal("recovery changed the burst boundary")
+	}
+	for index, offset := range map[int64]int64{659999: 59996, 660000: 60000, 660010: 60000, 660011: 60004, 824999: 119996} {
+		if c.scheduled(index).Sub(c.start) != time.Duration(offset)*time.Millisecond {
+			t.Fatalf("incorrect phase clock at %d", index)
+		}
+	}
+	for _, invalid := range []func(*Config){
+		func(c *Config) { c.BatchRate = 0 },
+		func(c *Config) { c.RecoveryRate = 0 },
+		func(c *Config) { c.RecoveryRate = 2751 },
+		func(c *Config) { c.RecoveryRate = c.Rate },
+		func(c *Config) { c.RecoverySeconds = 0 },
+		func(c *Config) { c.RecoverySeconds = 1 << 60 },
+	} {
+		bad := c.Config
+		invalid(&bad)
+		if bad.validate() == nil {
+			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
 func TestBatchBoundsAndMalformedResponses(t *testing.T) {
 	invalid := []func(*Config){
 		func(c *Config) { c.BatchSize = 65 },

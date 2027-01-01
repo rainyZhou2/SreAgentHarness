@@ -9,6 +9,25 @@ import hot_work
 
 
 class HotWorkTests(unittest.TestCase):
+    def test_recovery_has_a_separate_clock_and_full_ledger(self):
+        plan = hot_audit.workload("hot", 20000, 60, 10, 250, 60)
+        self.assertEqual(hot_audit.planned_keys(plan), 1500000)
+        self.assertEqual(hot_audit.identity(plan, "b", 824999)[0], 1499999)
+        with self.assertRaises(ValueError):
+            hot_audit.identity(plan, "b", 825000)
+        for batch, recovery in [(0, 5), (200, 5), (250, -1), (250, 301)]:
+            with self.assertRaises(ValueError):
+                hot_audit.workload("hot", 20000, 60, 10, batch, recovery)
+        ledger = hot_audit.Reconciliation(plan)
+        totals = Counter()
+        for index, size, when in [(659956, 44, 60), (660000, 11, 60), (824989, 11, 120)]:
+            key = hot_audit.identity(plan, "a", index)[1]
+            ledger.sample("a", dict(index=index, event=key, sent_ns=when*10**9, written=True,
+                                    written_ns=when*10**9, request_events=size, failure="transport"), totals)
+        self.assertEqual(totals["written_after_window"], 2)
+        self.assertEqual(totals["sent_after_window"], 2)
+        self.assertEqual(ledger.latencies["send_lag_ms"], {4: 2, 0: 1})
+
     def test_burst_includes_each_replay_and_drain(self):
         plan = hot_audit.workload("hot", 20000, 60, 10, 200)
         self.assertEqual(plan["clients"]["a"]["batch_rate"], 200)
