@@ -21,6 +21,10 @@ func TestCompactEvalWithoutModelSaysSo(t *testing.T) {
 			t.Errorf("output missing %q:\n%s", want, s)
 		}
 	}
+	out.Reset()
+	if code := RunCompactEval(t.Context(), []string{"-data", t.TempDir(), "-require-exact-evidence"}, &out, &errb); code != 1 || !strings.Contains(out.String(), "NOT run") {
+		t.Fatalf("unmeasured evidence must fail closed, got %d: %s", code, errb.String())
+	}
 }
 
 func TestCompactEvalJSON(t *testing.T) {

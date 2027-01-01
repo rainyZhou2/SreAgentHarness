@@ -121,30 +121,47 @@ type Retention struct {
 }
 
 type CitationEvidence struct {
-	Cited     int
-	Resolved  int
-	Supported int
+	Cited        int
+	Resolved     int
+	Supported    int
+	ExpectedRows int
+	MatchedRows  int
+}
+
+func ExactEvidence(results []Result) bool {
+	for _, r := range results {
+		e := r.Evidence
+		if !r.ModelCalled || r.CacheHit || r.Fallback != "" || r.Err != nil || r.RejectedRows != 0 || len(r.Leaked) != 0 ||
+			e == nil || e.ExpectedRows == 0 || e.MatchedRows != e.ExpectedRows || e.Supported != e.Cited || e.Cited != e.ExpectedRows {
+			return false
+		}
+	}
+	return len(results) > 0
 }
 
 // Support is conservative: the complete cited row must match the input.
 func citationEvidence(text, digest string, cs Case) *CitationEvidence {
 	wanted := make(map[string]bool)
 	for _, o := range cs.Observations {
-		wanted[cognitive.ObsPartRef(o.StepSeq, o.Part)] = true
+		wanted[cognitive.ObsPartRef(o.StepSeq, o.Part)] = false
 	}
 	rows := make(map[string]bool)
 	for _, line := range strings.Split(digest, "\n") {
 		rows[strings.TrimPrefix(strings.TrimSpace(line), "- ")] = true
 	}
-	e := &CitationEvidence{}
+	e := &CitationEvidence{ExpectedRows: len(cs.Observations)}
 	for _, line := range strings.Split(text, "\n") {
 		row := strings.TrimPrefix(strings.TrimSpace(line), "- ")
 		for _, ref := range refRe.FindAllString(row, -1) {
 			e.Cited++
-			if wanted[ref] {
+			if matched, ok := wanted[ref]; ok {
 				e.Resolved++
 				if strings.HasPrefix(row, ref+" ") && rows[row] {
 					e.Supported++
+					if !matched {
+						wanted[ref] = true
+						e.MatchedRows++
+					}
 				}
 			}
 		}
@@ -347,6 +364,8 @@ func Summarize(rs []Result) Summary {
 			s.Evidence.Cited += r.Evidence.Cited
 			s.Evidence.Resolved += r.Evidence.Resolved
 			s.Evidence.Supported += r.Evidence.Supported
+			s.Evidence.ExpectedRows += r.Evidence.ExpectedRows
+			s.Evidence.MatchedRows += r.Evidence.MatchedRows
 		}
 		if r.Effective != nil {
 			if s.Effective == nil {

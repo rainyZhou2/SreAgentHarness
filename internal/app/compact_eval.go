@@ -28,6 +28,7 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	data := fs.String("data", localapp.DataDirFromEnv(os.Getenv), "read settings from <data>/local.env")
 	alias := fs.String("alias", "sre-reasoning", "model alias used for summaries")
 	asJSON := fs.Bool("json", false, "machine-readable output")
+	requireExact := fs.Bool("require-exact-evidence", false, "require one complete original row per observation in every raw model response")
 	stress := fs.Bool("stress", false, "add negative findings, unit changes and out-of-order samples at different log positions")
 	runs := fs.Int("runs", 1, "repeat the model-backed compactor this many times (shows variance)")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *runs < 1 || *runs > 100 {
@@ -90,6 +91,10 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	if rows[0].Summary.Failed(false) || llm.Summary.Failed(real) {
 		exit = 1
 	}
+	if *requireExact && !compacteval.ExactEvidence(llm.Cases) {
+		fmt.Fprintln(stderr, "harness compact-eval: incomplete raw model evidence")
+		exit = 1
+	}
 	if *asJSON {
 		b, err := json.MarshalIndent(map[string]any{"model_configured": real, "results": rows}, "", "  ")
 		if err != nil {
@@ -118,8 +123,8 @@ func RunCompactEval(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	fmt.Fprintln(stdout, "\nfact recall: key facts still in the summary. model input: key facts present in what the model is shown (an upper bound on its recall).")
 	if e := llm.Summary.Evidence; e != nil {
-		fmt.Fprintf(stdout, "model %s, calls %d, cache hits %d, fallbacks %d, citations %d resolved / %d cited, %d exact source rows, %d rejected rows\n",
-			llm.ConfiguredModel, llm.Summary.ModelCalls, llm.Summary.CacheHits, llm.Summary.Fallbacks, e.Resolved, e.Cited, e.Supported, llm.Summary.RejectedRows)
+		fmt.Fprintf(stdout, "model %s, calls %d, cache hits %d, fallbacks %d, citations %d resolved / %d cited, %d/%d distinct exact source rows, %d rejected rows\n",
+			llm.ConfiguredModel, llm.Summary.ModelCalls, llm.Summary.CacheHits, llm.Summary.Fallbacks, e.Resolved, e.Cited, e.MatchedRows, e.ExpectedRows, llm.Summary.RejectedRows)
 	}
 	if m := llm.Summary.Effective; m != nil {
 		fmt.Fprintf(stdout, "effective retention after restoration and safety facts: recall %s, citations %s, safety facts %d/%d\n", pct(m.FactRecall), pct(m.CitationsKept), llm.Summary.SafetyFacts-llm.Summary.MissingSafety, llm.Summary.SafetyFacts)

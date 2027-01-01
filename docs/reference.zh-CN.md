@@ -17,7 +17,7 @@
 | `harness memory list \| set KEY VALUE \| rm KEY` | 查看和编辑智能体记住的个人偏好（桌面端在**记忆**页提供同样功能）。 |
 | `harness memory review \| show ID \| approve ID \| reject ID [原因] \| archive ID` | 审核智能体提议记住的内容（CANDIDATE 与已机器验证的 VERIFIED 记忆）。人工 approve 只接受 VERIFIED，并通过固定版本审批端点发布为 APPROVED；普通 semantic 可召回 VERIFIED/APPROVED，procedural 必须 APPROVED。reject/archive 统一撤销，STALE 不能由 CLI 直接恢复发布。ID 可缩写为唯一前缀。 |
 | `harness memory curate \| suggestions \| apply ID \| dismiss ID` | 查找值得搁置的记忆并审核建议（见“记忆整理”）。`apply` 把它们置为 STALE，恢复需要新证据和重新机器验证；`dismiss` 保留它们，同一发现不会再次提出。 |
-| `harness compact-eval [-runs N]` | 用固定的排障历史衡量压缩器保留了什么：关键事实召回、模型看到的内容、引用保留、注入泄漏。未配置模型时只测确定性基线，并明确说明模型压缩器没有运行。 |
+| `harness compact-eval [-runs N]` | 用固定的排障历史衡量压缩器保留了什么：关键事实召回、模型看到的内容、引用保留、注入泄漏。未配置模型时只测确定性基线，并明确说明模型压缩器没有运行。 加 `-require-exact-evidence` 后每次原始响应都必须逐条完整匹配，缺调用、命中缓存、回退、拒收行和引用不匹配均失败。已测调用按 `raw_evidence.MatchedRows` 和 `ExpectedRows` 核对去重覆盖。 |
 | `harness local doctor` | 检查数据目录、token、数据库完整性与版本、端口、磁盘占用、模型密钥和 Prometheus；有失败项时退出码为 1。 |
 | `harness local backup [-out F]` | 为 `harness.db` 和存在的默认 `controlplane.db` 创建快照，并复制配置、事件归档和产物。令牌文件与 `local.env` 保留在本机。 |
 | `harness local restore FILE` | 恢复备份；原数据目录保留为 `<dir>.before-restore-<时间>`，凭据保留在本机安装上。 |

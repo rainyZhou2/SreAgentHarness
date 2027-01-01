@@ -73,6 +73,40 @@ func TestReportKeepsFailuresInEndToEndDenominator(t *testing.T) {
 	}
 }
 
+func TestExactEvidenceRequiresAllDistinctObservationsInEveryCall(t *testing.T) {
+	cs := DefaultCases()[2]
+	cs.Observations[0].Part = 2
+	cs.Observations[1].StepSeq = cs.Observations[0].StepSeq
+	cs.Observations[1].Part = 3
+	const one = "obs:step2.2 tool {} → ok: 1"
+	const two = "obs:step2.3 tool {} → ok: 2"
+	const three = "obs:step4 tool {} → ok: 3"
+	const digest = "- " + one + "\n- " + two + "\n- " + three
+	result := func(raw string) Result {
+		return Result{ModelCalled: true, Evidence: citationEvidence(raw, digest, cs)}
+	}
+	ok := result(digest)
+	if !ExactEvidence([]Result{ok}) || ExactEvidence(nil) {
+		t.Fatal("expected all three observations and at least one call")
+	}
+	duplicate := result(one + "\n" + one + "\n" + three)
+	s := Summarize([]Result{ok, duplicate})
+	if s.Evidence.ExpectedRows != 6 || s.Evidence.MatchedRows != 5 || s.Evidence.Supported != 6 {
+		t.Fatal(s.Evidence)
+	}
+	for _, bad := range []Result{
+		duplicate, result(digest + "\n" + one), result(one + "\n" + two),
+		result(digest + "\nobs:step9"), result(strings.Replace(digest, "ok: 1", "ok: 2", 1)),
+		{Evidence: ok.Evidence}, {ModelCalled: true, Evidence: ok.Evidence, RejectedRows: 1},
+		{ModelCalled: true, Evidence: ok.Evidence, Fallback: "MODEL_FAILED"},
+		{ModelCalled: true, Evidence: ok.Evidence, CacheHit: true},
+	} {
+		if ExactEvidence([]Result{ok, bad}) {
+			t.Fatal(bad)
+		}
+	}
+}
+
 func TestReportDoesNotSerializeProviderFailureBody(t *testing.T) {
 	gen := reportGenerator{err: &gw.Error{Code: gw.ErrAccounting, Msg: "sensitive-provider-error", Sent: true}}
 	rs := Run(t.Context(), &kernel.LLMCompactor{Gateway: gen}, DefaultCases()[:1])
