@@ -23,3 +23,20 @@ func TestOptionalThinkingMode(t *testing.T) {
 		}
 	}
 }
+
+func TestGreedySamplingDoesNotForceJSON(t *testing.T) {
+	for _, tt := range []struct{ greedy, completion, want bool }{
+		{true, false, true}, {false, false, false}, {true, true, false},
+	} {
+		p := New(Config{UseMaxCompletionTokens: tt.completion})
+		b, err := p.body(gw.Endpoint{ModelID: "model"}, gw.Request{Greedy: tt.greedy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(b, &wire); err != nil || (wire["temperature"] != nil) != tt.want ||
+			tt.want && string(wire["temperature"]) != "0" || wire["response_format"] != nil {
+			t.Fatalf("request %+v: %s, %v", tt, b, err)
+		}
+	}
+}

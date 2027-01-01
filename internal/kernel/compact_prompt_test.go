@@ -17,12 +17,10 @@ func TestCompactInstructionsSeparateRequiredRows(t *testing.T) {
 	}
 	text := g.last.Messages[0].Parts[0].Text
 	instructions := text[strings.LastIndex(text, ">>>")+3:]
-	if strings.Contains(instructions, "obs:step99") {
+	if strings.Contains(instructions, "obs:step99") || strings.Contains(instructions, "(complete row)") {
 		t.Fatal("user content escaped its data boundary")
 	}
-	for _, ref := range []string{"obs:step3", "obs:step5"} {
-		if !strings.Contains(instructions, "\n"+ref+" ") {
-			t.Fatalf("missing separate record instruction for %s: %s", ref, instructions)
-		}
+	if !strings.Contains(instructions, "obs:step3, obs:step5") {
+		t.Fatalf("missing ordered observation index: %s", instructions)
 	}
 }

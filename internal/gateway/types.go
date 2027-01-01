@@ -74,6 +74,7 @@ type Request struct {
 	Messages        []Message     `json:"messages"`
 	Tools           []ToolSchema  `json:"tools,omitempty"`
 	MaxOutputTokens int64         `json:"max_output_tokens"`
+	Greedy          bool          `json:"greedy,omitempty"`
 	Effort          string        `json:"effort,omitempty"` // low|medium|high (provider-mapped)
 	// Capabilities the request needs; used as hard filters.
 	NeedTools     bool `json:"need_tools"`

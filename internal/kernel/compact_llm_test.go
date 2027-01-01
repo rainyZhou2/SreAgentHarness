@@ -75,6 +75,28 @@ func TestLLMCompactorFallsBack(t *testing.T) {
 	}
 }
 
+func TestCompactorShowsEachEvidenceRowOnlyOnce(t *testing.T) {
+	in := obsInput()
+	in.Observations[0].Part = 2
+	g := &fakeGen{resp: gw.Response{Text: "obs:step3.2"}}
+	c := &LLMCompactor{Gateway: g}
+	raw, err := c.CompactWithTrace(t.Context(), in)
+	if err != nil || !raw.ModelCalled || raw.RejectedRows != 1 || raw.Raw != "obs:step3.2" {
+		t.Fatal(raw, err)
+	}
+	user := g.last.Messages[0].Parts[0].Text
+	_, body, ok := strings.Cut(user, "source=run-history")
+	evidence, _, _ := strings.Cut(body, "<<<END DATA")
+	for _, ref := range []string{"obs:step3.2", "obs:step5"} {
+		if !ok || strings.Count(evidence, ref) != 1 || !strings.Contains(evidence, "- "+ref+" ") {
+			t.Fatalf("ambiguous references for %s", ref)
+		}
+	}
+	if !strings.Contains(user, "source=run-history") || !strings.Contains(user, "source=goal") {
+		t.Fatal("untrusted data boundaries lost")
+	}
+}
+
 func TestLLMCompactorCachesForRetry(t *testing.T) {
 	g := &fakeGen{resp: gw.Response{Text: "first obs:step3 obs:step5"}}
 	c := &LLMCompactor{Gateway: g, Alias: "a"}

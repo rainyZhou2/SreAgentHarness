@@ -109,8 +109,10 @@ func (p *Provider) body(ep gw.Endpoint, req gw.Request) ([]byte, error) {
 	if p.cfg.DisableThinking {
 		body["thinking"] = map[string]string{"type": "disabled"}
 	}
-	if p.cfg.JSONDecision {
+	if p.cfg.JSONDecision || (req.Greedy && !p.cfg.UseMaxCompletionTokens) {
 		body["temperature"] = 0
+	}
+	if p.cfg.JSONDecision {
 		body["response_format"] = map[string]string{"type": "json_object"}
 	}
 	if p.cfg.UseMaxCompletionTokens {
