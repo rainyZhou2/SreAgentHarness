@@ -29,6 +29,7 @@ func (l IntakeLimits) Validate() error {
 }
 
 type InboxPolicy struct {
+	CompressPayloads bool         `json:"compress_payloads,omitempty"`
 	CorrelationBatch int          `json:"correlation_batch,omitempty"`
 	AsyncSources     []string     `json:"async_sources,omitempty"`
 	Async            bool         `json:"async,omitempty"`

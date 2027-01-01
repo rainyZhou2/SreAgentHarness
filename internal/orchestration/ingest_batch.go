@@ -40,7 +40,7 @@ func (in *Ingestor) AcceptBatch(ctx context.Context, events []eventing.Envelope)
 		if max := in.Inbox.OffloadBytes; max > 0 && len(e.Payload) > max && e.PayloadRef == "" {
 			individual = true
 		}
-		inputs[i] = cpsql.EventInput{Envelope: e, Options: cpsql.EventAdmission{Tenant: in.Inbox.Tenant, Source: limits, RoutingVersion: in.Router.VersionFor(e)}}
+		inputs[i] = cpsql.EventInput{Envelope: e, Options: in.intakeOptions(e)}
 	}
 	var items []eventing.Admission
 	if !individual {

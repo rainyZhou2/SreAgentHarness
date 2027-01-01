@@ -230,19 +230,26 @@ func TestFreshCorrelationBoundedBacklog(t *testing.T) {
 		if _, _, err := s.TryCorrelateFresh(ctx, limit+1, h.ing.planFresh); !errors.Is(err, eventing.ErrInvalid) {
 			t.Fatalf("unbounded batch: %v", err)
 		}
-		inputs := make([]eventing.Envelope, 12)
-		for i := range inputs {
-			inputs[i] = eventing.Envelope{TenantID: "t1", Source: "probe", ID: cpkit.NewID(), Type: "signal.start", SubjectRef: "deployment://prod/checkout", Payload: []byte(`"` + strings.Repeat("p", 512<<10) + `"`)}
-		}
-		if _, err := h.ing.AcceptBatch(ctx, inputs); err != nil {
-			t.Fatal(err)
-		}
-		d, ok, err = s.TryCorrelateFresh(ctx, limit, h.ing.planFresh)
-		if !ok || err != nil || len(d) != 7 {
-			t.Fatalf("byte bound: decisions=%d handled=%v err=%v", len(d), ok, err)
-		}
-		if n, err := h.ing.Sweep(ctx, 0, 64); err != nil || n != 5 {
-			t.Fatal(n, err)
+		for _, compressed := range []bool{false, true} {
+			h.ing.Inbox.CompressPayloads = compressed
+			inputs := make([]eventing.Envelope, 12)
+			for i := range inputs {
+				inputs[i] = eventing.Envelope{TenantID: "t1", Source: "probe", ID: cpkit.NewID(), Type: "signal.start", SubjectRef: "deployment://prod/checkout", Payload: []byte(`"` + strings.Repeat("p", 512<<10) + `"`)}
+			}
+			if _, err := h.ing.AcceptBatch(ctx, inputs); err != nil {
+				t.Fatal(err)
+			}
+			var packed int
+			if err := s.DB().QueryRowContext(ctx, "SELECT count(*) FROM event_inbox WHERE processing_state='NEW' AND payload_snappy IS NOT NULL").Scan(&packed); err != nil || compressed && packed != len(inputs) || !compressed && packed != 0 {
+				t.Fatalf("compressed=%v packed=%d err=%v", compressed, packed, err)
+			}
+			d, ok, err = s.TryCorrelateFresh(ctx, limit, h.ing.planFresh)
+			if !ok || err != nil || len(d) != 7 {
+				t.Fatalf("byte bound: decisions=%d handled=%v err=%v", len(d), ok, err)
+			}
+			if n, err := h.ing.Sweep(ctx, 0, 64); err != nil || n != 5 {
+				t.Fatal(n, err)
+			}
 		}
 	})
 }

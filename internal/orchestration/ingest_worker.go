@@ -33,12 +33,17 @@ func (in *Ingestor) Accept(ctx context.Context, env eventing.Envelope, async boo
 	return in.accept(ctx, env, async && in.Inbox.AllowsAsync(env.Source))
 }
 
+func (in *Ingestor) intakeOptions(env eventing.Envelope) cpsql.EventAdmission {
+	return cpsql.EventAdmission{Tenant: in.Inbox.Tenant, Source: in.Sources[env.Source].Intake,
+		RoutingVersion: in.Router.VersionFor(env), CompressPayload: in.Inbox.CompressPayloads}
+}
+
 func (in *Ingestor) accept(ctx context.Context, env eventing.Envelope, async bool) (eventing.Record, bool, error) {
 	now := in.Clock.Now()
 	if err := env.Normalize(now); err != nil {
 		return eventing.Record{}, false, err
 	}
-	opts := cpsql.EventAdmission{Tenant: in.Inbox.Tenant, Source: in.Sources[env.Source].Intake, RoutingVersion: in.Router.VersionFor(env)}
+	opts := in.intakeOptions(env)
 	if !async {
 		opts.Owner = cpkit.NewID()
 	}

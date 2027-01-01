@@ -68,7 +68,7 @@ func (s *Store) lockDue(ctx context.Context, tx *sql.Tx, limit int) ([]eventing.
 	if _, err := tx.ExecContext(ctx, "SET LOCAL enable_sort=off"); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+inboxCols+` FROM event_inbox WHERE `+inboxPending+` AND `+inboxDue+` <= statement_timestamp()
+	rows, err := tx.QueryContext(ctx, `SELECT `+s.inboxCols()+` FROM event_inbox WHERE `+inboxPending+` AND `+inboxDue+` <= statement_timestamp()
  AND updated_at <= statement_timestamp() ORDER BY `+inboxDue+`,received_at,id LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
 		return nil, err

@@ -35,7 +35,7 @@ func (s *Store) PurgeEvents(ctx context.Context, now time.Time, r InboxRetention
 	}
 	const terminal = `processing_state IN ('PROCESSED','IGNORED','DEAD')`
 	if r.Payload > 0 {
-		strip := `envelope - 'payload'`
+		strip := `envelope - 'payload', payload_snappy=NULL`
 		if s.d != Postgres {
 			strip = `json_remove(envelope, '$.payload')`
 		}

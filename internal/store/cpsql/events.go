@@ -13,8 +13,15 @@ import (
 	"go-sre-harness/internal/work"
 )
 
-const inboxCols = `id, envelope, processing_state, attempts, last_error, work_id, decision, received_at, updated_at,
+const inboxFields = `id, envelope, processing_state, attempts, last_error, work_id, decision, received_at, updated_at,
  lease_owner, lease_epoch, lease_until, next_attempt_at, canonical_digest, routing_version, payload_purged_at`
+
+func (s *Store) inboxCols() string {
+	if s.d == Postgres {
+		return inboxFields + ", payload_snappy"
+	}
+	return inboxFields + ", NULL"
+}
 
 func scanInbox(r rowScanner) (eventing.Record, error) {
 	rec, _, err := scanInboxSize(r)
@@ -24,24 +31,34 @@ func scanInbox(r rowScanner) (eventing.Record, error) {
 func scanInboxSize(r rowScanner) (eventing.Record, int, error) {
 	var rec eventing.Record
 	var env jb
+	var packed []byte
 	var lastErr, workID, decision ns
 	var recv, upd, until, next, purged ts
 	var owner, digest, version ns
-	if err := r.Scan(&rec.InboxID, &env, &rec.State, &rec.Attempts, &lastErr, &workID, &decision, &recv, &upd, &owner, &rec.LeaseEpoch, &until, &next, &digest, &version, &purged); err != nil {
+	if err := r.Scan(&rec.InboxID, &env, &rec.State, &rec.Attempts, &lastErr, &workID, &decision, &recv, &upd, &owner, &rec.LeaseEpoch, &until, &next, &digest, &version, &purged, &packed); err != nil {
 		return rec, 0, err
 	}
 	if err := json.Unmarshal(env, &rec.Envelope); err != nil {
 		return rec, 0, err
 	}
+	if packed != nil {
+		if err := unpackPayload(&rec.Envelope, packed); err != nil {
+			return rec, 0, err
+		}
+	}
 	rec.LastError, rec.WorkID, rec.Decision = lastErr.S(), workID.S(), decision.S()
 	rec.ReceivedAt, rec.UpdatedAt = recv.T, upd.T
 	rec.LeaseOwner, rec.LeaseUntil, rec.NextAttemptAt = owner.S(), until.ptr(), next.ptr()
 	rec.CanonicalDigest, rec.RoutingVersion, rec.PurgedAt = digest.S(), version.S(), purged.ptr()
-	return rec, len(env), nil
+	size := len(env)
+	if packed != nil {
+		size += len(rec.Envelope.Payload)
+	}
+	return rec, size, nil
 }
 
 func (s *Store) getEventBy(ctx context.Context, where string, args ...any) (eventing.Record, error) {
-	rec, err := scanInbox(s.db.QueryRowContext(ctx, s.q(`SELECT `+inboxCols+` FROM event_inbox WHERE `+where), args...))
+	rec, err := scanInbox(s.db.QueryRowContext(ctx, s.q(`SELECT `+s.inboxCols()+` FROM event_inbox WHERE `+where), args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return rec, work.ErrNotFound
 	}
@@ -87,7 +104,7 @@ func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]eventing.Recor
 	if f.Limit > 5000 {
 		f.Limit = 5000
 	}
-	q := `SELECT ` + inboxCols + ` FROM event_inbox WHERE tenant_id=?`
+	q := `SELECT ` + s.inboxCols() + ` FROM event_inbox WHERE tenant_id=?`
 	args := []any{f.TenantID}
 	if f.WorkID != "" {
 		if !cpkit.ValidID(f.WorkID) {

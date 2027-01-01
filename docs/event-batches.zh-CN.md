@@ -95,6 +95,12 @@ python3 scripts/quality/hot_work.py audit --out "$trial/mixed"
 
 `windows` 按各进程计划时刻每 10 秒分组，`db_ms` 从收件箱接收时间算到决策记录时间。检查 `unique.written_in_window` 和 `counts.written_after_window` 以区分计划窗口吞吐与最终完成量。`ok` 仅表示本轮回执、对账与指标检查通过。需单独检查持续时间、P95、P99、窗口外写完数及跨进程时钟误差。该环境仅覆盖单机、单租户、同来源的普通信号创建规则，不能替代完整阶梯、跨租户、多故障域或有序告警验收。
 
+## PostgreSQL 收件存储
+
+在迁移 [0067](../migrations/0067_inbox_payload.sql) 和所有 API、后台服务、审计读端升级完成后，可将 `work.event_inbox.compress_payloads` 设为 `true`。默认关闭。新写入且带原文摘要的内联 JSON 正文至少 512 字节、Snappy 编码节省至少四分之一时，将正文存入 `payload_snappy`，元数据和摘要仍保留。SQLite、已卸载和不适合压缩的正文沿用原路径。按未压缩大小计费，去重使用原事件摘要。读取时先校验声明长度，再验证 JSON 和原文摘要。验证失败返回错误。清理正文会同时清除压缩值，限量回收跳过被锁的收件与关联记录。
+
+配置变更随服务重启生效。关闭压缩只影响后续写入。备份和恢复要包含新增列，直接读取数据库的工具需识别 Snappy 块。保留兼容 0067 的回退构建，存在压缩值时禁止切回只能读 JSONB 的旧版本。上线前用实际正文分布核对压缩收益、CPU、WAL、持久受理尾延迟、待处理数和校验错误。短期可在只读副本按时间范围抽样核对 `octet_length(payload_snappy)`。
+
 ## 积压抓取与升级
 
 PostgreSQL 迁移 [0063](../migrations/0063_inbox_dead_letters.sql) 仅为死信建立部分索引。新查询在同一快照分别统计待处理事件和死信，排除已成功处理的历史记录。计数、最早接收时间及其单位保持不变。SQLite 沿用既有表结构。

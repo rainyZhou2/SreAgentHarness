@@ -74,7 +74,7 @@ func (s *Store) claimEvents(ctx context.Context, owner string, lease, age time.D
 			args = append(args, tenant, id)
 		}
 		q += " ORDER BY " + inboxDue + ",received_at,id LIMIT ?" + s.skipLocked()
-		rows, err := tx.QueryContext(ctx, s.q(`WITH picked AS (`+q+`) UPDATE event_inbox SET lease_owner=?, lease_epoch=lease_epoch+1, lease_until=`+expiration+update+` RETURNING `+inboxCols), append(args, limit, owner, deadline)...)
+		rows, err := tx.QueryContext(ctx, s.q(`WITH picked AS (`+q+`) UPDATE event_inbox SET lease_owner=?, lease_epoch=lease_epoch+1, lease_until=`+expiration+update+` RETURNING `+s.inboxCols()), append(args, limit, owner, deadline)...)
 		if err != nil {
 			return err
 		}

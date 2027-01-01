@@ -16,11 +16,12 @@ import (
 const InboxLease = 30 * time.Second
 
 type EventAdmission struct {
-	Owner          string
-	RoutingVersion string
-	Tenant, Source eventing.IntakeLimits
-	Digest         string
-	OffloadedBytes int
+	Owner           string
+	RoutingVersion  string
+	Tenant, Source  eventing.IntakeLimits
+	Digest          string
+	OffloadedBytes  int
+	CompressPayload bool
 }
 
 func (s *Store) InsertEvent(ctx context.Context, e eventing.Envelope, at time.Time) (eventing.Record, bool, error) {
@@ -50,15 +51,17 @@ func (s *Store) AdmitEvent(ctx context.Context, e eventing.Envelope, at time.Tim
 
 const inboxInsert = `INSERT INTO event_inbox (id,tenant_id,source,external_event_id,event_type,
   subject_ref,correlation_id,dedup_key,envelope,payload_ref,payload_hash,occurred_at,observed_at,received_at,
-  processing_state,attempts,updated_at,canonical_digest,routing_version,lease_owner,lease_epoch,lease_until) VALUES `
+  processing_state,attempts,updated_at,canonical_digest,routing_version,lease_owner,lease_epoch,lease_until`
 
 type intakeRow struct {
 	index            int
 	input            EventInput
 	id, body, digest string
+	packed           []byte
+	charge           int64
 }
 
-func prepareIntake(inputs []EventInput, at time.Time) ([]intakeRow, error) {
+func (s *Store) prepareIntake(inputs []EventInput, at time.Time) ([]intakeRow, error) {
 	if len(inputs) == 0 || len(inputs) > eventing.MaxBatch {
 		return nil, eventing.ErrInvalid
 	}
@@ -87,6 +90,17 @@ func prepareIntake(inputs []EventInput, at time.Time) ([]intakeRow, error) {
 		if err != nil {
 			return nil, err
 		}
+		row.charge = int64(len(body) + opt.OffloadedBytes)
+		if s.d == Postgres && opt.CompressPayload {
+			row.packed = packPayload(e)
+			if row.packed != nil {
+				e.Payload = nil
+				body, err = json.Marshal(e)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
 		seen[e.ID] = true
 		row.id, row.body = cpkit.NewID(), string(body)
 	}
@@ -106,12 +120,13 @@ func (s *Store) insertIntake(ctx context.Context, tx *sql.Tx, batch []intakeRow,
 			until = InboxLease.Microseconds()
 		}
 	}
-	deadline := "?"
+	columns, deadline := inboxInsert, "?"
 	if s.d == Postgres {
-		deadline = "clock_timestamp() + ?::bigint * interval '1 microsecond'"
+		columns += ",payload_snappy"
+		deadline = "clock_timestamp() + ?::bigint * interval '1 microsecond',?"
 	}
 	values := "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'NEW',0,?,?,?,?,?," + deadline + ")"
-	args := make([]any, 0, 20*len(batch))
+	args := make([]any, 0, 21*len(batch))
 	count := 0
 	for _, row := range batch {
 		if row.id == "" {
@@ -120,9 +135,12 @@ func (s *Store) insertIntake(ctx context.Context, tx *sql.Tx, batch []intakeRow,
 		e := row.input.Envelope
 		args = append(args, row.id, e.TenantID, e.Source, e.ID, e.Type, e.SubjectRef, nullStr(e.CorrelationID), nullStr(e.DedupKey), row.body,
 			nullStr(e.PayloadRef), nullStr(e.PayloadHash), s.t(e.OccurredAt), s.t(e.ObservedAt), s.t(at), s.t(at), row.digest, nullStr(row.input.Options.RoutingVersion), nullStr(owner), epoch, until)
+		if s.d == Postgres {
+			args = append(args, row.packed)
+		}
 		count++
 	}
-	query := inboxInsert + values + strings.Repeat(","+values, count-1) + ` ON CONFLICT(tenant_id,source,external_event_id) DO NOTHING RETURNING ` + inboxCols
+	query := columns + ") VALUES " + values + strings.Repeat(","+values, count-1) + ` ON CONFLICT(tenant_id,source,external_event_id) DO NOTHING RETURNING ` + s.inboxCols()
 	rows, err := tx.QueryContext(ctx, s.q(query), args...)
 	if err != nil {
 		return nil, err
@@ -141,7 +159,7 @@ func (s *Store) insertIntake(ctx context.Context, tx *sql.Tx, batch []intakeRow,
 
 func (s *Store) AdmitEvents(ctx context.Context, inputs []EventInput, at time.Time) ([]eventing.Admission, error) {
 	at = workTimestamp(at)
-	batch, err := prepareIntake(inputs, at)
+	batch, err := s.prepareIntake(inputs, at)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +195,7 @@ func (s *Store) AdmitEvents(ctx context.Context, inputs []EventInput, at time.Ti
 					return eventing.ErrInvalid
 				}
 				count++
-				bytes += int64(len(row.body) + row.input.Options.OffloadedBytes)
+				bytes += row.charge
 			} else if row.id != "" && (opts.Owner != "" || rec.CanonicalDigest == "") {
 				rec, err = s.restoreExisting(ctx, tx, rec, opts.Owner, row.digest)
 				if err != nil {
@@ -223,15 +241,15 @@ func (s *Store) lockRedeliveries(ctx context.Context, tx *sql.Tx, batch []intake
 	var q string
 	switch {
 	case len(args) == 1:
-		q = "SELECT " + inboxCols + " FROM event_inbox WHERE " + inboxKey + s.forUpdate()
+		q = "SELECT " + s.inboxCols() + " FROM event_inbox WHERE " + inboxKey + s.forUpdate()
 		args = []any{scope.TenantID, scope.Source, args[0], args[0]}
 	case s.d == Postgres:
 		q = "SELECT matched.* FROM (VALUES (?)" + strings.Repeat(",(?)", len(args)-1) + `) AS retries(event_key)
- CROSS JOIN LATERAL (SELECT ` + inboxCols + ` FROM event_inbox WHERE tenant_id=? AND source=?
+ CROSS JOIN LATERAL (SELECT ` + s.inboxCols() + ` FROM event_inbox WHERE tenant_id=? AND source=?
  AND external_event_id BETWEEN retries.event_key AND retries.event_key ORDER BY external_event_id LIMIT 1 FOR UPDATE) AS matched`
 		args = append(args, scope.TenantID, scope.Source)
 	default:
-		q = "SELECT " + inboxCols + " FROM event_inbox WHERE external_event_id IN (?" + strings.Repeat(",?", len(args)-1) + ") AND tenant_id=? AND source=?"
+		q = "SELECT " + s.inboxCols() + " FROM event_inbox WHERE external_event_id IN (?" + strings.Repeat(",?", len(args)-1) + ") AND tenant_id=? AND source=?"
 		args = append(args, scope.TenantID, scope.Source)
 	}
 	rows, err := tx.QueryContext(ctx, s.q(q), args...)

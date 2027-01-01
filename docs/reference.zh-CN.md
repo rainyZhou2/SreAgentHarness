@@ -154,7 +154,7 @@ docker compose -f deploy/docker-compose.yml up --build
 
 ### PostgreSQL 运行时回滚
 
-新团队库运行 `harness migrate`，按编号依次安装 `0053_baseline` 至 `0066_inbox_coverage`。按[容量与恢复核验](operations-acceptance.zh-CN.md)检查派发投影、角色和部署预算。升级前排空旧写入者，按[评测、升级与恢复](evaluation-release.zh-CN.md)核对预算和租约。后续在 [migrations](../migrations) 追加新编号的 SQL 文件，执行 `go test ./migrations -run AppendOnly -update-checksums` 登记 SHA-256。每个版本在事务级咨询锁保护下提交结构变更和校验值。所有副本统一版本和应用 schema，运行时设置 `HARNESS_AUTO_MIGRATE=false`，仅授予迁移账本读取权限。迁移账本与调度器退役开关仅允许所有者写入。
+新团队库运行 `harness migrate`，按编号依次安装 `0053_baseline` 至 `0067_inbox_payload`。按[容量与恢复核验](operations-acceptance.zh-CN.md)检查派发投影、角色和部署预算。升级前排空旧写入者，按[评测、升级与恢复](evaluation-release.zh-CN.md)核对预算和租约。后续在 [migrations](../migrations) 追加新编号的 SQL 文件，执行 `go test ./migrations -run AppendOnly -update-checksums` 登记 SHA-256。每个版本在事务级咨询锁保护下提交结构变更和校验值。所有副本统一版本和应用 schema，运行时设置 `HARNESS_AUTO_MIGRATE=false`，仅授予迁移账本读取权限。迁移账本与调度器退役开关仅允许所有者写入。
 
 完整的 0051 或 0052 旧库需要离线切换。自动启动与 Helm 迁移任务都会拒绝直接转换旧账本。
 
