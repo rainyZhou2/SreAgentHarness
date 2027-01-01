@@ -26,6 +26,58 @@ func batchConfig(target string) Config {
 	return c
 }
 
+func TestPendingReceiptDoesNotStarveLaterReadback(t *testing.T) {
+	var second atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var e struct {
+				ID string `json:"event_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+				t.Error(err)
+				return
+			}
+			w.Header().Set("Preference-Applied", "respond-async")
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprintf(w, `{"inbox_id":%q,"state":"NEW"}`, e.ID)
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/api/events/")
+		if id == "trial-1" {
+			second.Store(true)
+		}
+		state := "NEW"
+		if second.Load() {
+			state = "IGNORED"
+		}
+		fmt.Fprintf(w, `{"inbox_id":%q,"state":%q,"decision":"no_rule","envelope":{"tenant_id":"test","event_id":%q,"source":"probe"}}`, id, state, id)
+	}))
+	defer srv.Close()
+	c := batchConfig(srv.URL)
+	c.Concurrency, c.VerifyConcurrency, c.BatchSize = 1, 1, 1
+	c.Duration, c.Rate, c.Timeout = 200*time.Millisecond, 10, time.Second
+	report, err := Run(t.Context(), c, "token", nil)
+	if err != nil || report.Verified != 2 || len(report.Failures) > 0 {
+		t.Fatalf("readback blocked behind first pending receipt: %+v %v", report, err)
+	}
+}
+
+func TestReadbackQueueKeepsBudgetAndOriginalDeadline(t *testing.T) {
+	now := time.Now()
+	q := receiptQueue{groups: make(chan []Sample, 1), slots: make(chan struct{}, 1)}
+	c := &client{Config: batchConfig("http://127.0.0.1")}
+	group := []Sample{{Sent: now.Add(-c.Timeout), Admitted: &now}}
+	if !q.submit(group) || q.submit(group) {
+		t.Fatal("readback queue did not enforce its limit")
+	}
+	close(q.groups)
+	results := make(chan Sample, 1)
+	c.verifyReceipts(t.Context(), q, results)
+	if len(q.slots) != 0 || len(results) != 1 || (<-results).Failure != "timeout_or_cancelled" {
+		t.Fatal("expired receipt did not return its slot and report timeout")
+	}
+}
+
 func TestSignedBatchMixedStatusesAndReadback(t *testing.T) {
 	var lookups atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

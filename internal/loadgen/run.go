@@ -283,21 +283,13 @@ func (c *client) startWorkers(ctx context.Context, count int64) <-chan Sample {
 	jobs := make(chan []Sample, c.senderCapacity(count, width))
 	results := make(chan Sample, c.Concurrency)
 	var senders, verifiers sync.WaitGroup
-	var checks chan []Sample
+	var checks receiptQueue
 	if c.Work == "" {
 		capacity := min(count, max(int64(c.Concurrency)*2, min(c.Rate*int64(c.Timeout/time.Second+1), maxPendingChecks)))
-		checks = make(chan []Sample, (capacity+width-1)/width)
+		limit := int((capacity+width-1)/width) + c.VerifyConcurrency
+		checks = receiptQueue{groups: make(chan []Sample, limit), slots: make(chan struct{}, limit)}
 		for range c.VerifyConcurrency {
-			verifiers.Go(func() {
-				for group := range checks {
-					op, stop := context.WithDeadline(ctx, group[0].Sent.Add(c.Timeout))
-					c.verify(op, group)
-					stop()
-					for _, s := range group {
-						results <- s
-					}
-				}
-			})
+			verifiers.Go(func() { c.verifyReceipts(ctx, checks, results) })
 		}
 	}
 	for range c.Concurrency {
@@ -315,8 +307,8 @@ func (c *client) startWorkers(ctx context.Context, count int64) <-chan Sample {
 		c.schedule(ctx, count, width, jobs)
 		close(jobs)
 		senders.Wait()
-		if checks != nil {
-			close(checks)
+		if checks.groups != nil {
+			close(checks.groups)
 		}
 		verifiers.Wait()
 		close(results)
@@ -349,7 +341,7 @@ func (c *client) schedule(ctx context.Context, count, width int64, jobs chan<- [
 	}
 }
 
-func (c *client) deliver(ctx context.Context, group []Sample, checks chan<- []Sample, results chan<- Sample) {
+func (c *client) deliver(ctx context.Context, group []Sample, checks receiptQueue, results chan<- Sample) {
 	sent := time.Now()
 	for i := range group {
 		group[i].Sent = sent
@@ -376,9 +368,7 @@ func (c *client) deliver(ctx context.Context, group []Sample, checks chan<- []Sa
 	if len(pending) == 0 {
 		return
 	}
-	select {
-	case checks <- pending:
-	default:
+	if !checks.submit(pending) {
 		for _, s := range pending {
 			s.Failure = "verification_overloaded"
 			s.Finished = time.Now()

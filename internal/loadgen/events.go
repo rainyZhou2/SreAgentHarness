@@ -246,44 +246,6 @@ func (c *client) checkReceipt(s *Sample, check receipt) string {
 	}
 }
 
-func (c *client) verify(ctx context.Context, group []Sample) {
-	pending := make([]*Sample, len(group))
-	for i := range group {
-		pending[i] = &group[i]
-	}
-	backoff := 50 * time.Millisecond
-	var wait time.Duration
-	if c.Async {
-		wait = time.Until(group[0].Admitted.Add(min(backoff, c.Timeout/10)))
-	}
-	for len(pending) > 0 {
-		if !pause(ctx, wait) {
-			for _, s := range pending {
-				s.Failure = "pending"
-				finish(ctx, s)
-			}
-			return
-		}
-		items, failure := c.lookup(ctx, pending)
-		next := pending[:0]
-		for i, s := range pending {
-			if failure != "" {
-				s.Failure = "lookup_" + failure
-			} else {
-				result := c.checkReceipt(s, items[i])
-				if result == "pending" {
-					next = append(next, s)
-					continue
-				}
-				s.Failure = result
-			}
-			finish(ctx, s)
-		}
-		pending = next
-		wait, backoff = backoff, min(backoff*2, time.Second)
-	}
-}
-
 func pause(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return ctx.Err() == nil
