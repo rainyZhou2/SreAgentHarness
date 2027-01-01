@@ -13,6 +13,22 @@ import (
 	"go-sre-harness/internal/work"
 )
 
+func TestInboxSweepDelay(t *testing.T) {
+	for _, tt := range []struct {
+		workers, limit, processed int
+		want                      time.Duration
+	}{
+		{3, 64, 0, 15 * time.Millisecond}, {3, 64, 31, 15 * time.Millisecond},
+		{3, 64, 32, 5 * time.Millisecond}, {3, 64, 64, 0},
+		{32, 64, 1, 25 * time.Millisecond}, {1, 64, 1, 5 * time.Millisecond},
+		{32, 1, 0, 5 * time.Millisecond},
+	} {
+		if got := inboxSweepDelay(tt.workers, tt.limit, tt.processed); got != tt.want {
+			t.Errorf("%+v: got %v", tt, got)
+		}
+	}
+}
+
 func TestFreshCorrelationSingleWrite(t *testing.T) {
 	postgresOrchestrationStore(t, func(t *testing.T, s *cpsql.Store) {
 		h := signalHarness(t)

@@ -341,6 +341,17 @@ func (in *Ingestor) sweep(ctx context.Context, owner string, age time.Duration, 
 	return n, errors.Join(failures...)
 }
 
+func inboxSweepDelay(workers, limit, processed int) time.Duration {
+	const interval = 5 * time.Millisecond
+	if processed >= limit {
+		return 0
+	}
+	if limit > 1 && processed*2 < limit {
+		return interval * time.Duration(min(5, workers))
+	}
+	return interval
+}
+
 func (in *Ingestor) RunInbox(ctx context.Context) error {
 	group, ctx := errgroup.WithContext(ctx)
 	group.Go(func() error { return in.auditInbox(ctx) })
@@ -349,7 +360,12 @@ func (in *Ingestor) RunInbox(ctx context.Context) error {
 	if freshLimit > 1 {
 		drainAt = min(freshLimit, drainAt)
 	}
-	for range min(32, max(1, in.Inbox.Workers)) {
+	workers := min(32, max(1, in.Inbox.Workers))
+	pollers := 1
+	if in.Inbox.Async && freshLimit > 1 {
+		pollers = workers
+	}
+	for range workers {
 		group.Go(func() error {
 			owner := cpkit.NewID()
 			for ctx.Err() == nil {
@@ -357,13 +373,12 @@ func (in *Ingestor) RunInbox(ctx context.Context) error {
 				if ctx.Err() != nil {
 					return nil
 				}
-				if err == nil && n >= drainAt {
-					continue
-				}
-				delay := 5 * time.Millisecond
+				delay := inboxSweepDelay(pollers, drainAt, n)
 				if err != nil {
 					in.log().Warn("event inbox sweep", "reason", failureClass(err))
 					delay = time.Second
+				} else if delay == 0 {
+					continue
 				}
 				timer := time.NewTimer(delay)
 				select {
