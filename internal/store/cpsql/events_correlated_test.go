@@ -142,6 +142,35 @@ func TestCorrelationCountersBeyondInt32(t *testing.T) {
 	})
 }
 
+func TestCorrelationWindowCannotRewindBehindAnotherReplica(t *testing.T) {
+	forEachStore(t, func(t *testing.T, s *Store) {
+		ctx, tn := t.Context(), tenant()
+		req := CorrelateRequest{TenantID: tn, GroupKey: "hot", Rule: "signal", Window: time.Minute, Now: t0,
+			EventID: "first"}
+		n := newWork(tn, "event:first")
+		req.Create = &n
+		w, decision, err := s.Correlate(ctx, req)
+		if err != nil || decision != CorrCreated {
+			t.Fatal(decision, err)
+		}
+		req.Create = nil
+		for i, offset := range []time.Duration{50, 5, 80} {
+			req.Now, req.EventID = t0.Add(offset*time.Second), fmt.Sprint(i)
+			got, decision, err := s.Correlate(ctx, req)
+			if err != nil || got.ID != w.ID || decision != CorrAttached {
+				t.Fatalf("offset %d: work=%s decision=%s err=%v", offset, got.ID, decision, err)
+			}
+			if i == 1 {
+				var seen, expires ts
+				if err := s.db.QueryRowContext(ctx, s.q("SELECT last_seen,expires_at FROM work_correlations WHERE tenant_id=? AND group_key=?"), tn, req.GroupKey).Scan(&seen, &expires); err != nil ||
+					!seen.T.Equal(t0.Add(50*time.Second)) || !expires.T.Equal(t0.Add(110*time.Second)) {
+					t.Fatalf("window moved backwards: %v %v %v", seen.T, expires.T, err)
+				}
+			}
+		}
+	})
+}
+
 func TestConcurrentCorrelatedBatches(t *testing.T) {
 	runStoreContract(t, true, func(t *testing.T, s *Store) {
 		ctx, tn := t.Context(), tenant()

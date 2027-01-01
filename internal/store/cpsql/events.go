@@ -200,24 +200,30 @@ func (s *Store) Correlate(ctx context.Context, req CorrelateRequest) (work.Work,
 
 func (s *Store) correlateOnce(ctx context.Context, requests []CorrelateRequest) (work.Work, []string, error) {
 	req := requests[0]
-	now := req.Now
-	if now.IsZero() {
-		now = s.now()
+	requested := req.Now
+	if requested.IsZero() {
+		requested = s.now()
 	}
 	var out work.Work
 	decisions := make([]string, len(requests))
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		now := requested
 		clear(decisions)
 		var workID string
-		var exp ts
+		var exp, lastSeen ts
 		var rawStorm jb
-		err := tx.QueryRowContext(ctx, s.q(`SELECT work_id, expires_at, storm FROM work_correlations WHERE tenant_id=? AND group_key=?`+s.forUpdate()),
-			req.TenantID, req.GroupKey).Scan(&workID, &exp, &rawStorm)
+		err := tx.QueryRowContext(ctx, s.q(`SELECT work_id, expires_at, last_seen, storm FROM work_correlations WHERE tenant_id=? AND group_key=?`+s.forUpdate()),
+			req.TenantID, req.GroupKey).Scan(&workID, &exp, &lastSeen, &rawStorm)
 		existing := err == nil
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if existing && exp.T.After(now) {
+			expires := now.Add(req.Window)
+			// Requests can take the group lock in a different order than their clocks.
+			if now.Before(lastSeen.T) {
+				now, expires = lastSeen.T, exp.T
+			}
 			w, err := s.lockWork(ctx, tx, req.TenantID, workID)
 			if err != nil {
 				return err
@@ -240,7 +246,7 @@ func (s *Store) correlateOnce(ctx context.Context, requests []CorrelateRequest) 
 					return err
 				}
 				if err := eventUpdated(tx.ExecContext(ctx, s.q(`UPDATE work_correlations SET hits=hits+?, last_seen=?, expires_at=?,storm=?
-					WHERE tenant_id=? AND group_key=?`), len(requests), s.t(now), s.t(now.Add(req.Window)), js(storm), req.TenantID, req.GroupKey)); err != nil {
+					WHERE tenant_id=? AND group_key=?`), len(requests), s.t(now), s.t(expires), js(storm), req.TenantID, req.GroupKey)); err != nil {
 					return err
 				}
 				out = w
