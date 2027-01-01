@@ -252,6 +252,7 @@ class Reconciliation:
             totals["accepted"] += 1
             totals["duplicates"] += duplicate
             self.observe(second, "intake_ms", sample["admitted_ns"] - sent)
+            self.observe(second, "planned_to_intake_ms", sample["admitted_ns"] - scheduled)
         if "failure" not in sample:
             check("admitted" in sample and self.decisions[slot] and self.groups[ref]["work"] == sample["work"]
                   and DECISIONS[self.decisions[slot]] == sample["decision"], "confirmation mismatch " + event)
@@ -315,6 +316,19 @@ def metrics(out):
     return totals
 
 
+def sustained_window(plan, reconciled, times, written):
+    intake, db = times.get("intake_ms", {}), times.get("db_ms", {})
+    planned = plan["seconds"] * plan["rate"]
+    deliveries = plan["seconds"] * sum(c["rate"] for c in plan["clients"].values())
+    checks = dict(
+        workload=plan["rate"] in (1000, 2500, 5000) and plan["seconds"] >= 900,
+        reconciled=reconciled, written_in_window=written == planned,
+        measured=intake.get("n") == deliveries and db.get("n") == planned,
+        intake_p95=intake.get("p95", 101) <= 100, intake_p99=intake.get("p99", 251) <= 250,
+        correlation_p99=db.get("p99", 5001) <= 5000)
+    return dict(passed=all(checks.values()), checks=checks)
+
+
 def audit(out):
     hashes = read(out / "hashes.json")
     expected = {"plan.json", "controls.json", "controls.sql", "config.json", "execution.json", "conditions.json",
@@ -352,7 +366,8 @@ def audit(out):
     ok = (drained and consistent and totals["planned"] == totals["verified"]
           and unique["planned"] == unique["verified"] == ledger.db["PROCESSED"]
           and totals["accepted"] - totals["duplicates"] == unique["planned"])
-    return dict(ok=ok, drained=drained, metrics_match=consistent, metrics=observed, counts=totals,
+    window = sustained_window(plan, ok, latencies, unique["written_in_window"])
+    return dict(ok=ok, sustained_window=window, drained=drained, metrics_match=consistent, metrics=observed, counts=totals,
                 start_skew_ms=round((max(starts)-min(starts))/10**6, 3), last_decision_after_window_ms=after_window,
                 unique_written_per_second=round(unique["written_in_window"]/plan["seconds"], 3),
                 unique=unique, failures=failures, database=ledger.db, controls=controls, latencies=latencies,

@@ -9,6 +9,24 @@ import hot_work
 
 
 class HotWorkTests(unittest.TestCase):
+    def test_sustained_window_requires_latency_and_complete_delivery(self):
+        plan = hot_audit.workload("hot", 5000, 900, 10)
+        times = {"intake_ms": dict(n=4950000, p95=100, p99=250), "db_ms": dict(n=4500000, p99=5000)}
+        window = hot_audit.sustained_window
+        self.assertTrue(window(plan, True, times, 4500000)["passed"])
+        self.assertFalse(window(plan, False, times, 4500000)["passed"])
+        self.assertFalse(window(plan, True, times, 4499999)["passed"])
+        self.assertFalse(window(dict(plan, seconds=899), True, times, 4500000)["passed"])
+        self.assertFalse(window(plan, True, {}, 4500000)["passed"])
+        for kind, key in [("db_ms", "p99"), ("intake_ms", "p95"), ("intake_ms", "p99"), ("intake_ms", "n")]:
+            changed = {**times, kind: {**times[kind], key: times[kind][key]+1}}
+            self.assertFalse(window(plan, True, changed, 4500000)["passed"])
+
+    def test_vacuum_pacing_bounds(self):
+        for delay in (-1, 101, 0.5, True):
+            with self.assertRaises(ValueError):
+                hot_work.disk_budget(self.plan, {}, {}, None, vacuum_ms=delay)
+
     def setUp(self):
         self.plan = hot_audit.workload("hot", 2, 1, 1)
         self.ledger = hot_audit.Reconciliation(self.plan)

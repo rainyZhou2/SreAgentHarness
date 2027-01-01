@@ -107,13 +107,14 @@ class Lab:
     def pg(self, sql):
         return run(*self.psql, "-c", sql, env=dict(self.env, PGOPTIONS="-c statement_timeout=30000"))
 
-    def start_db(self, wal_gib):
+    def start_db(self, wal_gib, vacuum_ms):
         data = self.root / "pg"
         run("initdb", "--no-locale", "-E", "UTF8", "-D", data, "-U", "dbadmin",
             "--auth-local=trust", "--auth-host=reject", env=self.env)
         opts = (f"-p {self.port} -k {self.root} -c listen_addresses='' -c shared_preload_libraries=pg_stat_statements "
                 f"-c shared_buffers=1GB -c max_wal_size={wal_gib}GB -c autovacuum_naptime=2s "
-                "-c autovacuum_vacuum_cost_delay=0 -c autovacuum_vacuum_scale_factor=0.05 -c wal_compression=lz4")
+                f"-c autovacuum_vacuum_cost_delay={vacuum_ms}ms -c log_autovacuum_min_duration=250ms "
+                "-c autovacuum_vacuum_scale_factor=0.05 -c wal_compression=lz4")
         self.cleanup.callback(self.stop_db, data)
         run("pg_ctl", "-D", data, "-l", self.out / "postgres.log", "-o", opts, "-w", "-t", "30", "start", env=self.env)
         if self.pg("SHOW data_directory") != str(data):
@@ -132,8 +133,8 @@ class Lab:
         self.cleanup.callback(stop, proc)
         return proc
 
-    def start(self, settings, wal_gib):
-        url = self.start_db(wal_gib)
+    def start(self, settings, wal_gib, vacuum_ms):
+        url = self.start_db(wal_gib, vacuum_ms)
         port, secret, key, token = free_port(), secrets.token_hex(32), secrets.token_hex(32), secrets.token_hex(32)
         nats_config = self.root / "nats.conf"
         nats_config.write_text(f'authorization {{ token: "{secret}" }}')
@@ -219,7 +220,8 @@ class Lab:
     def export(self):
         (self.out / "profile.psv").write_text(self.pg("""
             SELECT calls, rows, round(total_exec_time::numeric,2), round(mean_exec_time::numeric,3),
-                shared_blks_hit, left(regexp_replace(query,'[[:space:]]+',' ','g'),180)
+                shared_blks_hit, left(regexp_replace(query,'[[:space:]]+',' ','g'),180),
+                round(max_exec_time::numeric,3), shared_blks_read, shared_blks_dirtied, wal_bytes
             FROM pg_stat_statements WHERE userid='receiver'::regrole ORDER BY total_exec_time DESC LIMIT 50"""))
         for p in self.servers[1:]:
             stop(p)
@@ -245,7 +247,9 @@ class Lab:
                 raise RuntimeError("incomplete database export")
 
 
-def disk_budget(plan, binaries, settings, pilot, wal_gib=2):
+def disk_budget(plan, binaries, settings, pilot, wal_gib=2, vacuum_ms=0):
+    if type(vacuum_ms) is not int or not 0 <= vacuum_ms <= 100:
+        raise ValueError("vacuum-delay-ms must be an integer in 0..100")
     if type(wal_gib) is not int or not 1 <= wal_gib <= 32:
         raise ValueError("wal-gib must be an integer in 1..32")
     per_key = 6144 if plan["scenario"] == "hot" else 12288
@@ -256,6 +260,8 @@ def disk_budget(plan, binaries, settings, pilot, wal_gib=2):
         env = hot_audit.read(pilot / "conditions.json")
         if env.get("postgres_settings", [])[:1] != [f"{wal_gib}GB"]:
             raise ValueError("pilot requires matching PostgreSQL max_wal_size")
+        if env.get("vacuum_ms", 0) != vacuum_ms:
+            raise ValueError("pilot requires matching vacuum delay")
         rows = report["unique"]["persisted"]
         if (not report["ok"] or rows < 50000 or env["binaries"] != binaries or hot_audit.read(pilot / "config.json") != settings
                 or source["scenario"] != plan["scenario"] or source["redeliver_every"] != plan["redeliver_every"]):
@@ -278,7 +284,7 @@ def execute(args):
     binaries = args.bin_dir.resolve()
     tmp = "/private/tmp" if sys.platform == "darwin" else "/tmp"
     hashes = {name: hot_audit.digest(binaries / name) for name in ("harness", "harness-loadgen")}
-    budget = disk_budget(plan, hashes, settings, args.pilot, args.wal_gib)
+    budget = disk_budget(plan, hashes, settings, args.pilot, args.wal_gib, args.vacuum_delay_ms)
     save(out / "disk.json", budget)
     if min(shutil.disk_usage(path).free for path in (out, tmp)) < budget["required"]:
         raise RuntimeError(f"insufficient free space, projected requirement {budget['required']} bytes including reserve")
@@ -286,7 +292,7 @@ def execute(args):
     save(out / "plan.json", plan)
     with tempfile.TemporaryDirectory(dir=tmp, prefix="hot-work-") as root, ExitStack() as cleanup:
         lab = Lab(Path(root), out, binaries, cleanup)
-        hosts, env = lab.start(settings, args.wal_gib)
+        hosts, env = lab.start(settings, args.wal_gib, args.vacuum_delay_ms)
         safety = lab.pg("SHOW fsync; SHOW synchronous_commit; SHOW full_page_writes; "
                         "SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname='receiver'").splitlines()
         if safety != ["on", "on", "on", "f|f"]:
@@ -294,12 +300,14 @@ def execute(args):
         db_size = "SELECT pg_database_size('postgres')"
         conditions = dict(platform=platform.platform(), cpus=os.cpu_count(), postgres=lab.pg("select version()"),
                           nats=run("nats-server", "-v"), safety=safety, initial_bytes=int(lab.pg(db_size)),
-                          binaries=hashes,
+                          binaries=hashes, vacuum_ms=args.vacuum_delay_ms,
                           postgres_settings=lab.pg("SHOW max_wal_size; SHOW wal_compression; SHOW shared_buffers; "
                                                    "SHOW autovacuum_naptime; SHOW autovacuum_vacuum_cost_delay; "
                                                    "SHOW autovacuum_vacuum_scale_factor").splitlines())
         if conditions["postgres_settings"][:1] != [f"{args.wal_gib}GB"]:
             raise RuntimeError("unexpected PostgreSQL max_wal_size")
+        if conditions["postgres_settings"][4] != (f"{args.vacuum_delay_ms}ms" if args.vacuum_delay_ms else "0"):
+            raise RuntimeError("unexpected PostgreSQL vacuum delay")
         save(out / "conditions.json", conditions)
         lab.guard()
         lab.pg("SELECT pg_stat_statements_reset()")
@@ -319,6 +327,7 @@ def main():
     load.add_argument("--bin-dir", required=True, type=Path)
     load.add_argument("--workers", type=int, default=3, help="inbox workers per service replica (1..32)")
     load.add_argument("--wal-gib", type=int, default=2, help="isolated PostgreSQL max_wal_size in GiB (1..32)")
+    load.add_argument("--vacuum-delay-ms", type=int, default=0, help="isolated PostgreSQL vacuum cost delay (0..100 ms)")
     load.add_argument("--pilot", type=Path, help="calibrate disk projections from a reconciled run")
     load.add_argument("--scenario", choices=["hot", "mixed"], default="hot")
     load.add_argument("--rate", type=int, default=1000, help="unique events/s, excluding redeliveries")
@@ -326,6 +335,7 @@ def main():
     load.add_argument("--redeliver-every", type=int, default=0, help="extra copy per N unique events")
     for cmd in (load, commands.add_parser("audit")):
         cmd.add_argument("--out", type=Path, required=True)
+        cmd.add_argument("--require-sustained-window", action="store_true", help="also enforce the normal-load window thresholds")
     args = parser.parse_args()
     os.umask(0o077)
     def interrupt(signum, frame):
@@ -334,7 +344,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     result = execute(args) if args.command == "run" else hot_audit.audit(args.out)
     print(json.dumps(result, indent=2))
-    return 0 if result["ok"] else 1
+    return 0 if result["ok"] and (not args.require_sustained_window or result["sustained_window"]["passed"]) else 1
 
 
 if __name__ == "__main__":
